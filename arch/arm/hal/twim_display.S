@@ -941,7 +941,7 @@ hal_display_blit_1bit:
     str     r0, [r7]
     b       .Lblit_done
 
-    /* Type 2: ST7789 240x135 RGB565 TFT (Heltec T114: X_OFF=40, Y_OFF=52) */
+    /* Type 2: ST7789 240x135 RGB565 TFT (Heltec T114: X_OFF=40, Y_OFF=53) */
 .Lblit_st7789:
     movs    r8, #2                  /* mode = 2 (240x135 RGB565) */
     movs    r9, #135                /* rows = 135 */
@@ -1254,7 +1254,7 @@ hal_display_status:
 .Lst7735_caset: .byte 0x00, 0x00, 0x00, 0x9F   /* 0..159 */
 .Lst7735_raset: .byte 0x00, 0x18, 0x00, 0x67   /* 24..103 */
 .Lst7789_caset: .byte 0x00, 0x28, 0x01, 0x17   /* 40..279 (240w, T114) */
-.Lst7789_raset: .byte 0x00, 0x34, 0x00, 0xBA   /* 52..186 (135h, T114) */
+.Lst7789_raset: .byte 0x00, 0x35, 0x00, 0xBB   /* 53..187 (135h, T114) */
 .Lepd_zero2:    .byte 0x00, 0x00
 .Lssd1681_gate: .byte 0xC7, 0x00, 0x00
 .Lssd1681_xwin: .byte 0x00, 0x18
