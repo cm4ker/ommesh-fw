@@ -252,7 +252,7 @@ u32 mc_ui_handle_screen_bin(const NodeState *node, const u8 *in, u32 in_len, u8 
     if (kind == 1u && in_len >= 9u) {
         u8 mode = in[3];
         if (mode == 0xFFu) mode = resolve_native_surface(node);
-        if (mode > 4u) mode = 0u;
+        if (mode > 4u) return 0u;
 
         u16 sw = 128u, sh = 64u, stride = 128u;
         surface_geom(mode, &sw, &sh, &stride);
@@ -281,8 +281,9 @@ u32 mc_ui_handle_screen_bin(const NodeState *node, const u8 *in, u32 in_len, u8 
         }
 
         u32 ok = mc_ui_remote_render_band(node, mode, y0, rows, band);
+        if (ok == 0u) return 0u;
         u32 chunk = 0u;
-        if (ok != 0u && byte_off < total_bytes) {
+        if (byte_off < total_bytes) {
             chunk = total_bytes - byte_off;
             if (chunk > max_len) chunk = max_len;
         }

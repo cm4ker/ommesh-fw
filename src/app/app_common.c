@@ -535,16 +535,18 @@ i32 app_poll_button(const void *board_cfg, void *ui_btn, void *ui_st, u32 now_ms
         u32 dark = 0u;
         u32 lit_until = mc_rd_le32(us + 8u);
         if (us[0] == 0u) {
-            if (now_ms >= lit_until) dark = 1u;
+            if (lit_until == 0u || (i32)(now_ms - lit_until) >= 0) dark = 1u;
         } else if (us[0] == 1u) {
-            if (us[16] != 0u || (lit_until != 0u && now_ms >= lit_until)) {
+            if (us[16] != 0u || (lit_until != 0u && (i32)(now_ms - lit_until) >= 0)) {
                 dark = 1u;
             }
         }
         if (dark) {
+            u32 dl = now_ms + UI_DEFAULT_TIMEOUT_MS;
+            if (dl == 0u) dl = 1u;
             us[2]  = 1u;
             us[16] = 0u;
-            mc_wr_le32(us + 8u, now_ms + UI_DEFAULT_TIMEOUT_MS);
+            mc_wr_le32(us + 8u, dl);
             return -1;
         }
     }

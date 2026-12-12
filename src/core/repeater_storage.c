@@ -645,8 +645,8 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }
 
-    /* Radio (M18: never persist temporary tempradio parameters to flash!) */
-    const RadioParams *rp = (cp->temp_radio_state == 2u) ? &cp->saved_radio : &node->radio;
+    /* Radio (M18: never persist temporary tempradio parameters to flash, even during chained 2s wait!) */
+    const RadioParams *rp = (cp->temp_radio_saved != 0u) ? &cp->saved_radio : &node->radio;
     u32 freq_rem = 0u;
     u32 freq_mhz = mc_udivmod32(rp->freq_hz, 1000000u, &freq_rem);
     u32 freq_lo  = 0u;

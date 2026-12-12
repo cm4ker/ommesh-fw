@@ -715,11 +715,14 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
     /* 23. Sensors & GPS extended CLI */
     if (mc_str_eq(cmd, cmd_len, "sensor scan")) {
         mc_buf_puts(resp, cap, &pos, "> ");
-        if (hal_sensors_format_scan) {
-            u32 n = hal_sensors_format_scan(resp + pos, cap - pos);
+        u32 (*scan_fn)(u8 *, u32) = (u32 (*)(u8 *, u32))mc_weak_ptr((void *)hal_sensors_format_scan);
+        if (scan_fn) {
+            u32 n = scan_fn(resp + pos, cap - pos);
             if (n != 0u) return pos + n;
+            mc_buf_puts(resp, cap, &pos, "no i2c sensors");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "sensors unavailable");
         }
-        mc_buf_puts(resp, cap, &pos, "no i2c sensors");
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "sensors") ||

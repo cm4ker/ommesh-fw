@@ -258,6 +258,7 @@ extern u32  mc_ui_render(void *ui, const NodeState *node, u32 now_ms, u8 *fb);
  * ============================================================================ */
 NodeState g_node_state __attribute__((aligned(8)));
 u8        g_ui_gps_valid;
+u8        g_ui_gps_sats;
 
 static Packet  g_pkt        __attribute__((aligned(4)));
 static Packet  g_ack_pkt    __attribute__((aligned(4)));
@@ -534,6 +535,20 @@ static void comp_send_push(const u8 *frame, u32 total_len) {
 #endif
 }
 
+static u32 comp_iter_send_serial(const u8 *frame, u32 total_len) {
+    hal_serial_write(frame, total_len);
+    return 1u;
+}
+
+static u32 comp_iter_send_ble(const u8 *frame, u32 total_len) {
+    if (total_len <= 3u) return 1u;
+#if defined(ARCH_ARM)
+    return sd_ble_send_frame(frame + 3, total_len - 3u);
+#else
+    return hal_ble_send_frame(frame + 3, total_len - 3u);
+#endif
+}
+
 static void comp_wrap_and_reply(u32 body_len) {
     if (body_len == 0u) return;
     g_frm_out[0] = COMP_FRAME_OUT;
@@ -671,6 +686,9 @@ static void comp_mcui_load(void) {
     u8 gps_en = (u8)(flags & 1u);
     g_comp_gps_en = gps_en;
     g_ui_gps_valid = gps_en ? 0u : 0xFFu;
+    g_ui_gps_sats  = 0u;
+    g_gps_cli_cfg.enabled = gps_en;
+    g_gps_cli_cfg.hw_on   = gps_en;
 
     if (ver < 2u || n < 7) return;
     g_comp_ui_show_clock = (u8)((flags >> 1) & 1u);
@@ -1196,11 +1214,13 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
         return;
     }
 #endif
-#ifdef MC_COMP_T096_BADGE
+#if defined(ARCH_ARM)
     if (g_comp_reply_link && op == CMD_SYNC_NEXT_MESSAGE && plen <= COMP_MAX_FRAME_SIZE) {
-        (void)mc_companion_send_legacy_next(sd_ble_send_frame);
+        mc_companion_ble_sync_request(now_ms, sd_ble_send_frame);
         return;
     }
+#endif
+#ifdef MC_COMP_T096_BADGE
     const u32 pending_before = op == CMD_SYNC_NEXT_MESSAGE ? mc_companion_ui_pending_messages() : 0u;
 #endif
 
@@ -1296,11 +1316,14 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
     /* 3. Standard Companion v14 (+ MCRS v3 on ARM) */
 #if defined(ARCH_ARM)
     g_comp_cli_non_serial = (g_comp_reply_link != 0u) ? 1u : 0u;
+    g_comp_active_link    = (g_comp_reply_link != 0u) ? COMP_LINK_BLE : COMP_LINK_SERIAL;
 #else
     g_comp_cli_non_serial = 0u;
+    g_comp_active_link    = COMP_LINK_SERIAL;
 #endif
     u32 out_len = mc_companion_handle_frame(&g_node_state, g_frm_in, plen + 3u, g_frm_out, 260u);
     g_comp_cli_non_serial = 0u;
+    g_comp_active_link    = COMP_LINK_SERIAL;
     (void)mc_comp_txq_capture_pending(&g_comp_txq, &g_node_state, &g_comp_tx_pkt);
     if (out_len > 0u) {
         comp_send_reply(g_frm_out, out_len);
@@ -1332,16 +1355,21 @@ static void comp_poll_ble(u32 now_ms) {
 #ifdef MC_COMP_T096_BADGE
     const u32 pending_before = mc_companion_ui_pending_messages();
 #endif
-#ifdef MC_ALERT_TINY
     if (!sd_ble_is_connected()) {
+#ifdef MC_ALERT_TINY
         mc_alert_clear_focus();
         g_comp_ble_sync_pending = 0u;
+#endif
+        mc_companion_ble_sync_cancel();
+        mc_companion_cancel_iter(COMP_LINK_BLE);
     }
+#ifdef MC_ALERT_TINY
     mc_alert_repeat_tick(&g_node_state, sd_ble_alert_has_link());
     /* Do not reorder later replies ahead of a pending pull. The bounded
      * retry does not stall the client indefinitely on a missing subscription. */
     if (mc_alert_ble_sync_poll(now_ms, sd_ble_try_notify)) return;
 #endif
+    if (mc_companion_ble_sync_poll(now_ms, sd_ble_send_frame)) return;
     if (g_ui_ble_redraw != 0u) {
         g_ui_ble_redraw = 0u;
         comp_refresh_ui(now_ms);
@@ -1363,6 +1391,7 @@ static void comp_poll_ble(u32 now_ms) {
 #ifdef MC_ALERT_TINY
         if (g_comp_ble_sync_pending) break;
 #endif
+        if (g_comp_ble_msg_sync_pending) break;
     }
 #ifdef MC_COMP_T096_BADGE
     /* Once per drain burst; do not restart the history-driven screen wake timer. */
@@ -1370,10 +1399,17 @@ static void comp_poll_ble(u32 now_ms) {
 #endif
 #else
     hal_ble_poll(now_ms);
+    if (hal_ble_is_connected() == 0u) {
 #if defined(MC_ALERT_FEATURE) && MC_ALERT_HAS_PIEZO
-    if (hal_ble_is_connected() == 0u) mc_alert_clear_focus();
+        mc_alert_clear_focus();
+#endif
+        mc_companion_ble_sync_cancel();
+        mc_companion_cancel_iter(COMP_LINK_BLE);
+    }
+#if defined(MC_ALERT_FEATURE) && MC_ALERT_HAS_PIEZO
     mc_alert_repeat_tick(&g_node_state, hal_ble_is_connected());
 #endif
+    if (mc_companion_ble_sync_poll(now_ms, hal_ble_send_frame)) return;
 
     /* Persist BLE LESC bonds (deferred while connected on ESP32-S3) */
 #if defined(ARCH_XTENSA)
@@ -1415,13 +1451,20 @@ static void comp_poll_ble(u32 now_ms) {
             comp_flush_pending_tx();
         } else if (plen <= COMP_MAX_FRAME_SIZE) {
             comp_flush_pending_tx();
+            if (op == CMD_SYNC_NEXT_MESSAGE) {
+                mc_companion_ble_sync_request(now_ms, hal_ble_send_frame);
+                if (g_comp_ble_msg_sync_pending) break;
+                continue;
+            }
             g_frm_in[0] = COMP_FRAME_IN;
             g_frm_in[1] = (u8)(plen & 0xFFu);
             g_frm_in[2] = (u8)(plen >> 8);
             memcpy(g_frm_in + 3, g_ble_rx_frame, plen);
             g_comp_cli_non_serial = 1u;
+            g_comp_active_link    = COMP_LINK_BLE;
             u32 n = mc_companion_handle_frame(&g_node_state, g_frm_in, plen + 3u, g_frm_out, 260u);
             g_comp_cli_non_serial = 0u;
+            g_comp_active_link    = COMP_LINK_SERIAL;
             (void)mc_comp_txq_capture_pending(&g_comp_txq, &g_node_state, &g_comp_tx_pkt);
             if (n >= 4u) hal_ble_send_frame(g_frm_out + 3, n - 3u);
             comp_sync_ble_cfg();
@@ -1505,11 +1548,20 @@ static void comp_toggle_gps(void) {
     if (g_ui_gps_valid == 0xFFu) {
         g_ui_gps_valid = 0u;
         g_comp_gps_en = 1u;
+        g_gps_cli_cfg.enabled = 1u;
+        g_gps_cli_cfg.hw_on   = 1u;
+        g_gps_cli_cfg.win_start_ms = hal_millis();
+        g_gps_cli_cfg.fix_at_ms    = 0u;
     } else {
         g_ui_gps_valid = 0xFFu;
+        g_ui_gps_sats  = 0u;
         g_comp_gps_en = 0u;
+        g_gps_cli_cfg.enabled = 0u;
+        g_gps_cli_cfg.hw_on   = 0u;
+        g_gps_cli_cfg.flags  &= (u8)~0x02u;
     }
     g_comp_gps_dirty = 1u;
+    g_cli_prefs.prefs_dirty = 1u;
 }
 #endif
 
@@ -2506,18 +2558,26 @@ void app_main(void) {
         comp_poll_ble(now_ms);
         comp_mcui_poll_save(0u);
 
-        /* Stream next CMD_GET_CONTACTS iterator frame (paced to BLE TX room) */
+        /* Stream next CMD_GET_CONTACTS iterator frame strictly to its owning link */
+        if (g_comp_contact_iter != 0u) {
+            if (g_comp_iter_owner == COMP_LINK_BLE) {
 #if defined(ARCH_ARM)
-        if (g_comp_reply_link == 0u || sd_ble_tx_has_room() != 0u) {
-            u32 n = mc_companion_poll_iter_frame(g_frm_out);
-            if (n > 0u) comp_send_reply(g_frm_out, n);
-        }
+                if (sd_ble_is_connected() == 0u) {
+                    mc_companion_cancel_iter(COMP_LINK_BLE);
+                } else if (sd_ble_tx_has_room() != 0u) {
+                    (void)mc_companion_poll_iter_for_link(COMP_LINK_BLE, g_frm_out, comp_iter_send_ble);
+                }
 #else
-        if (hal_ble_is_connected() == 0u || hal_ble_tx_has_room() != 0u) {
-            u32 n = mc_companion_poll_iter_frame(g_frm_out);
-            if (n > 0u) comp_send_push(g_frm_out, n);
-        }
+                if (hal_ble_is_connected() == 0u) {
+                    mc_companion_cancel_iter(COMP_LINK_BLE);
+                } else if (hal_ble_tx_has_room() != 0u) {
+                    (void)mc_companion_poll_iter_for_link(COMP_LINK_BLE, g_frm_out, comp_iter_send_ble);
+                }
 #endif
+            } else {
+                (void)mc_companion_poll_iter_for_link(COMP_LINK_SERIAL, g_frm_out, comp_iter_send_serial);
+            }
+        }
 
         comp_poll_button(now_ms);
 
@@ -2532,17 +2592,24 @@ void app_main(void) {
                 comp_sample_telemetry(1u);
                 comp_check_batt_cutoff();
             }
-            if (g_ui_gps_valid != 0xFFu) {
+            {
                 u32 utc = mc_gps_get_fresh_utc(g_gps_st, now_ms);
                 u32 trust = mc_timesync_get_clock_state ? mc_timesync_get_clock_state() : TIME_CLOCK_UNKNOWN;
-                if (utc != 0u && mc_gps_utc_guard(utc, g_node_state.rtc_sec, trust) != 0u) {
+                u32 has_fix = (utc != 0u && mc_gps_utc_guard(utc, g_node_state.rtc_sec, trust) != 0u) ? 1u : 0u;
+                u32 gps_on = mc_gps_periodic_tick(now_ms, has_fix, (trust == TIME_CLOCK_TRUSTED) ? 1u : 0u);
+                if (!g_gps_cli_cfg.enabled && !gps_on) {
+                    g_ui_gps_valid = 0xFFu;
+                    g_ui_gps_sats  = 0u;
+                } else if (gps_on && has_fix) {
                     g_ui_gps_valid = 1u;
+                    g_ui_gps_sats  = g_gps_st[25];
                     g_node_state.rtc_sec = utc;
                     mc_timesync_note_set(&g_node_state, TIME_CLOCK_TRUSTED);
                     g_node_state.lat_udeg = (i32)mc_rd_le32(g_gps_st + 0u);
                     g_node_state.lon_udeg = (i32)mc_rd_le32(g_gps_st + 4u);
                 } else {
                     g_ui_gps_valid = 0u;
+                    g_ui_gps_sats  = 0u;
                 }
             }
             {

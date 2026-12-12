@@ -97,6 +97,7 @@ void ui_cv_center_col(CvCtx *ctx, i32 cx, i32 y, const char *s, u32 col);
 void ui_cv_kv_row(CvCtx *ctx, i32 x0, i32 x1, i32 y, const char *lbl, const char *val);
 u32  ui_cv_draw_wrapped(CvCtx *ctx, i32 x, i32 y, i32 max_w, u32 line_step, u32 max_lines, const char *text);
 u32  ui_cv_draw_wrapped_ex(CvCtx *ctx, i32 x, i32 y, i32 max_w, u32 line_step, u32 max_lines, const char *text, u32 add_ellipsis);
+u32  ui_cv_draw_wrapped_page(CvCtx *ctx, i32 x, i32 y, i32 max_w, u32 line_step, u32 max_lines, const char *text, u32 add_ellipsis, const char **out_next);
 u32  ui_cv_fits_wrapped(const char *text, i32 max_w, u32 scale, u32 max_lines);
 
 /* Widgets (ui_canvas.c) */

@@ -1694,20 +1694,37 @@ static ALIGN4 u8 g_con_scratch[4096];
 #define CFL_ERR 1u
 #endif
 
+static u32 g_cfl_fail_writes = 0u;
+static u32 g_cfl_fail_wr_lo  = 0u;
+static u32 g_cfl_fail_wr_hi  = 0u;
+static u32 g_cfl_fail_rd_len = 0u;
+static u32 g_cfl_fail_rd_hit = 0u; /* 1-based hit index to fail when len == g_cfl_fail_rd_len */
+static u32 g_cfl_rd_len_cnt  = 0u;
+static u32 g_cfl_wr_log_cnt  = 0u;
+static u32 g_cfl_wr_log_lo   = 0u;
+
 static u32 cfl_read(void *ctx, u32 addr, u8 *dst, u32 len) {
     (void)ctx;
+    if (g_cfl_fail_rd_len != 0u && len == g_cfl_fail_rd_len) {
+        g_cfl_rd_len_cnt++;
+        if (g_cfl_rd_len_cnt == g_cfl_fail_rd_hit) return CFL_ERR;
+    }
     if (addr + len > CON_SIM_FLASH_SIZE) return CFL_ERR;
     memcpy(dst, g_con_flash + addr, len);
     return CFL_OK;
 }
-static u32 g_cfl_fail_writes = 0u;
 static u32 cfl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
     (void)ctx;
+    if (g_cfl_fail_wr_hi > g_cfl_fail_wr_lo &&
+        addr < g_cfl_fail_wr_hi && addr + len > g_cfl_fail_wr_lo) {
+        return CFL_ERR;
+    }
     if (g_cfl_fail_writes != 0u) {
         g_cfl_fail_writes--;
         return CFL_ERR;
     }
     if (addr + len > CON_SIM_FLASH_SIZE) return CFL_ERR;
+    if (g_cfl_wr_log_lo != 0u && addr >= g_cfl_wr_log_lo) g_cfl_wr_log_cnt++;
     for (u32 i = 0; i < len; i++) g_con_flash[addr + i] &= src[i];
     return CFL_OK;
 }
@@ -2048,6 +2065,105 @@ static void test_sec17_persistence(void) {
         g_comp_contact_cnt = 42u;
         mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch);
         expect_cond("persist: 0 contacts restored", g_comp_contact_cnt == 0u, "0");
+
+        /* --- 17D. Contact durability: ring-tag fault, 216->217 upgrade, partial-read guard --- */
+        memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+        g_comp_contact_cnt = 0u;
+        g_comp_mclg_off = 0u;
+
+        /* 1) First write fails ring-tag -> must NOT report success or switch offset; retry commits tag only */
+        for (u32 i = 0u; i < 12u; i++) {
+            memset(fin, 0, sizeof(fin));
+            fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+            fin[4] = (u8)i; fin[5] = 0x42u; fin[36] = 1u;
+            fin[103] = 'R'; fin[104] = (u8)('A' + i);
+            mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+        }
+        g_cfl_fail_wr_lo = 0x2000u + 0xA000u;
+        g_cfl_fail_wr_hi = 0x2000u + 0xC000u;
+        expect_cond("persist: ring-tag write failure returns 0",
+                    mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 0u &&
+                    g_comp_mclg_off == 0u, "fail_tag");
+        g_cfl_fail_wr_lo = 0u;
+        g_cfl_fail_wr_hi = 0u;
+        g_cfl_wr_log_lo  = 0x2000u + 0x14000u;
+        g_cfl_wr_log_cnt = 0u;
+        expect_cond("persist: ring-tag retry succeeds without duplicating snapshot",
+                    mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u &&
+                    g_cfl_wr_log_cnt == 0u && g_comp_mclg_off == 0x14000u, "retry_tag_only");
+        g_cfl_wr_log_lo = 0u;
+        g_comp_contact_cnt = 0u;
+        g_comp_mclg_off = 0u;
+        expect_cond("persist: reload after ring-tag retry restores 12 contacts",
+                    mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                    g_comp_contact_cnt == 12u, "12");
+
+        /* 2) Legacy 0x28000 (216 contacts) -> 217 upgrade with ring-tag fault preserves legacy 216 on reboot */
+        memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+        g_comp_contact_cnt = 0u;
+        g_comp_mclg_off = 0x28000u;
+        for (u32 i = 0u; i < 216u; i++) {
+            memset(fin, 0, sizeof(fin));
+            fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+            fin[4] = (u8)(i & 0xFFu); fin[5] = (u8)(i >> 8); fin[6] = 0x77u; fin[36] = 1u;
+            fin[103] = 'L'; fin[104] = (u8)('A' + (i & 15u));
+            mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+        }
+        expect_cond("persist: legacy 216 contacts fit at 0x28000",
+                    mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u &&
+                    g_comp_mclg_off == 0x28000u, "216_legacy");
+        /* Add contacts #217..#220 -> triggers 0x28000->0x14000 upgrade AND wraps new snapshot
+         * strictly into [0x14000..0x28000); fail ring tag */
+        for (u32 i = 216u; i < 220u; i++) {
+            memset(fin, 0, sizeof(fin));
+            fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+            fin[4] = (u8)(i & 0xFFu); fin[5] = (u8)(i >> 8); fin[6] = 0x77u; fin[36] = 1u; fin[103] = 'U';
+            mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+        }
+        g_cfl_fail_wr_lo = 0x2000u + 0xA000u;
+        g_cfl_fail_wr_hi = 0x2000u + 0xC000u;
+        expect_cond("persist: 216->220 upgrade fails cleanly if ring-tag write fails",
+                    mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 0u &&
+                    g_comp_mclg_off == 0x28000u, "220_fail_tag");
+        g_cfl_fail_wr_lo = 0u;
+        g_cfl_fail_wr_hi = 0u;
+        /* Simulated reboot before retry -> legacy 216 still intact at 0x28000! */
+        g_comp_contact_cnt = 0u;
+        g_comp_mclg_off = 0u;
+        expect_cond("persist: reboot after aborted 216->220 still loads legacy 216",
+                    mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                    g_comp_contact_cnt == 216u && g_comp_mclg_off == 0x28000u, "216_safe");
+        /* Re-add #217 (exact 216->217 boundary) and commit cleanly */
+        memset(fin, 0, sizeof(fin));
+        fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+        fin[4] = 216u; fin[5] = 0u; fin[6] = 0x77u; fin[36] = 1u; fin[103] = 'U';
+        mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+        expect_cond("persist: 216->217 upgrade succeeds when ring-tag writable",
+                    mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u &&
+                    g_comp_mclg_off == 0x14000u, "217_ok");
+        g_comp_contact_cnt = 0u;
+        g_comp_mclg_off = 0u;
+        expect_cond("persist: reload after 216->217 restores all 217",
+                    mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                    g_comp_contact_cnt == 217u, "217_reloaded");
+
+        /* 3) Partial re-read fault at start(1), middle(100), end(217) must NOT truncate or allow save */
+        const u32 fail_hits[3] = { 1u, 100u, 217u };
+        for (u32 fi = 0u; fi < 3u; fi++) {
+            g_comp_contact_cnt = 0u;
+            g_cfl_fail_rd_len = 151u;
+            g_cfl_fail_rd_hit = fail_hits[fi];
+            g_cfl_rd_len_cnt  = 0u;
+            u32 lrok = mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch);
+            g_cfl_fail_rd_len = 0u;
+            u32 svok = mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u);
+            expect_cond("persist: partial-read fault blocks truncated load and save",
+                        lrok == 0u && g_comp_contact_cnt == 0u && svok == 0u, "guarded");
+        }
+        /* Clean reload after transient read faults recovers all 217 intact */
+        expect_cond("persist: clean reload after read faults recovers all 217",
+                    mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                    g_comp_contact_cnt == 217u, "217_recovered");
     }
 
     sec_end();
@@ -5072,6 +5188,249 @@ static void test_sec31_periodic_comp_adverts(void) {
     sec_end();
 }
 
+/* ============================================================================
+ * 32. BLE Message Delivery (peek->send->commit) & Contact Walk Link Ownership
+ * ============================================================================ */
+extern u32  mc_companion_push_msg(const u8 *body, u32 body_len);
+extern void mc_companion_ble_sync_request(u32 now_ms, u32 (*send)(const u8 *, u32));
+extern u32  mc_companion_ble_sync_poll(u32 now_ms, u32 (*send)(const u8 *, u32));
+extern void mc_companion_ble_sync_cancel(void);
+extern u32  mc_companion_poll_iter_for_link(u8 link, u8 *out_frame, u32 (*send_fn)(const u8 *, u32));
+extern void mc_companion_cancel_iter(u8 owner);
+extern u32  g_msgq_head;
+extern u32  g_msgq_count;
+extern u8   g_comp_ble_msg_sync_pending;
+extern u8   g_comp_active_link;
+extern u8   g_comp_iter_owner;
+extern u32  g_comp_contact_iter;
+
+static u32 s32_ble_accept;
+static u32 s32_ble_sent_cnt;
+static u8  s32_ble_last[200];
+static u32 s32_ble_last_len;
+
+static u32 s32_mock_ble_send(const u8 *buf, u32 len) {
+    if (!s32_ble_accept) return 0u;
+    if (len > sizeof(s32_ble_last)) len = sizeof(s32_ble_last);
+    memcpy(s32_ble_last, buf, len);
+    s32_ble_last_len = len;
+    s32_ble_sent_cnt++;
+    return 1u;
+}
+
+static u32 s32_ser_sent_cnt;
+static u8  s32_ser_last[220];
+static u32 s32_ser_last_len;
+
+static u32 s32_mock_ser_send(const u8 *buf, u32 len) {
+    if (len > sizeof(s32_ser_last)) len = sizeof(s32_ser_last);
+    memcpy(s32_ser_last, buf, len);
+    s32_ser_last_len = len;
+    s32_ser_sent_cnt++;
+    return 1u;
+}
+
+static void test_sec32_ble_sync_and_iter_owner(void) {
+    sec_begin("32. BLE Peek-Commit Delivery & Dual-Interface Contact Walk");
+    init_nodes();
+    g_msgq_head = 0u;
+    g_msgq_count = 0u;
+    mc_companion_ble_sync_cancel();
+    mc_companion_cancel_iter(0u);
+
+    /* Push 3 distinct messages M1, M2, M3 */
+    const u8 m1[5] = { 0x07u, 'M', 'S', 'G', '1' };
+    const u8 m2[5] = { 0x07u, 'M', 'S', 'G', '2' };
+    const u8 m3[5] = { 0x07u, 'M', 'S', 'G', '3' };
+    expect_cond("ble_sync: enqueue 3 messages",
+                mc_companion_push_msg(m1, 5u) == 1u &&
+                mc_companion_push_msg(m2, 5u) == 1u &&
+                mc_companion_push_msg(m3, 5u) == 1u &&
+                g_msgq_count == 3u, "3");
+
+    /* BLE TX busy -> message MUST stay at head, pending retry active */
+    s32_ble_accept = 0u;
+    s32_ble_sent_cnt = 0u;
+    mc_companion_ble_sync_request(1000u, s32_mock_ble_send);
+    expect_cond("ble_sync: busy BLE keeps head intact",
+                g_msgq_count == 3u && g_comp_ble_msg_sync_pending == 1u && s32_ble_sent_cnt == 0u,
+                "kept");
+    expect_cond("ble_sync: poll while still busy stays pending",
+                mc_companion_ble_sync_poll(1200u, s32_mock_ble_send) == 1u && g_msgq_count == 3u,
+                "still_pending");
+
+    /* BLE TX frees -> M1 delivered once, FIFO preserved */
+    s32_ble_accept = 1u;
+    expect_cond("ble_sync: poll delivers M1 when BLE frees",
+                mc_companion_ble_sync_poll(1250u, s32_mock_ble_send) == 0u &&
+                g_msgq_count == 2u && s32_ble_sent_cnt == 1u &&
+                s32_ble_last_len == 5u && memcmp(s32_ble_last, m1, 5u) == 0,
+                "M1");
+
+    /* M2, M3, then NO_MORE_MSGS in exact order */
+    mc_companion_ble_sync_request(1300u, s32_mock_ble_send);
+    expect_cond("ble_sync: M2 delivered in order",
+                g_msgq_count == 1u && s32_ble_sent_cnt == 2u && memcmp(s32_ble_last, m2, 5u) == 0,
+                "M2");
+    mc_companion_ble_sync_request(1350u, s32_mock_ble_send);
+    expect_cond("ble_sync: M3 delivered in order",
+                g_msgq_count == 0u && s32_ble_sent_cnt == 3u && memcmp(s32_ble_last, m3, 5u) == 0,
+                "M3");
+    mc_companion_ble_sync_request(1400u, s32_mock_ble_send);
+    expect_cond("ble_sync: empty queue sends NO_MORE_MSGS",
+                s32_ble_sent_cnt == 4u && s32_ble_last_len == 1u &&
+                s32_ble_last[0] == RESP_CODE_NO_MORE_MSGS, "none");
+
+    /* Retry timeout expires pending flag WITHOUT dropping queued message */
+    mc_companion_push_msg(m1, 5u);
+    s32_ble_accept = 0u;
+    mc_companion_ble_sync_request(0xFFFFFF00u, s32_mock_ble_send);
+    expect_cond("ble_sync: timeout across u32 wrap clears pending but keeps M1",
+                mc_companion_ble_sync_poll(0xFFFFFF00u + 500u, s32_mock_ble_send) == 0u &&
+                g_comp_ble_msg_sync_pending == 0u && g_msgq_count == 1u, "wrap_safe");
+
+    /* Dual-interface contact walk isolation */
+    g_comp_contact_cnt = 0u;
+    u8 fin[140], fout[260];
+    for (u32 i = 0u; i < 3u; i++) {
+        memset(fin, 0, sizeof(fin));
+        fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+        fin[4] = (u8)(0xC0u + i); fin[36] = 1u; fin[103] = (u8)('A' + i);
+        mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+    }
+    u8 gc[4] = { '<', 1u, 0u, CMD_GET_CONTACTS };
+    g_comp_active_link = 2u; /* COMP_LINK_BLE */
+    u32 rn = mc_companion_handle_frame(t_node_c, gc, 4u, fout, sizeof(fout));
+    expect_cond("iter: BLE starts contact walk",
+                rn >= 8u && fout[3] == RESP_CODE_CONTACTS_START &&
+                g_comp_iter_owner == 2u && g_comp_contact_iter == 1u, "ble_owner");
+
+    /* Serial attempting concurrent walk MUST be refused without clobbering BLE cursor */
+    g_comp_active_link = 1u; /* COMP_LINK_SERIAL */
+    rn = mc_companion_handle_frame(t_node_c, gc, 4u, fout, sizeof(fout));
+    expect_cond("iter: concurrent Serial walk rejected with BAD_STATE",
+                rn >= 5u && fout[3] == RESP_CODE_ERR && fout[4] == ERR_CODE_BAD_STATE &&
+                g_comp_iter_owner == 2u && g_comp_contact_iter == 1u, "rejected");
+
+    /* Polling Serial link MUST NOT emit BLE-owned contacts */
+    s32_ser_sent_cnt = 0u;
+    expect_cond("iter: Serial poll does not hijack BLE walk",
+                mc_companion_poll_iter_for_link(1u, fout, s32_mock_ser_send) == 0u &&
+                s32_ser_sent_cnt == 0u && g_comp_contact_iter == 1u, "isolated");
+
+    /* Busy BLE TX MUST NOT advance contact cursor */
+    s32_ble_accept = 0u;
+    s32_ble_sent_cnt = 0u;
+    expect_cond("iter: busy BLE does not skip contact 0",
+                mc_companion_poll_iter_for_link(2u, fout, s32_mock_ble_send) == 0u &&
+                g_comp_contact_iter == 1u, "no_skip");
+
+    /* Free BLE TX -> drains all 3 contacts + END_OF_CONTACTS and releases ownership */
+    s32_ble_accept = 1u;
+    u32 got = 0u;
+    for (u32 step = 0u; step < 3u; step++) {
+        u32 n = mc_companion_poll_iter_for_link(2u, fout, s32_mock_ble_send);
+        if (n > 0u && s32_ble_last[3] == RESP_CODE_CONTACT && s32_ble_last[4] == (u8)(0xC0u + step)) got++;
+    }
+    u32 end_n = mc_companion_poll_iter_for_link(2u, fout, s32_mock_ble_send);
+    expect_cond("iter: BLE receives all 3 contacts in order + END_OF_CONTACTS",
+                got == 3u && end_n > 0u && s32_ble_last[3] == RESP_CODE_END_OF_CONTACTS &&
+                g_comp_contact_iter == 0u && g_comp_iter_owner == 0u, "drained");
+
+    /* Cancel on BLE disconnect frees walk for Serial */
+    g_comp_active_link = 2u;
+    mc_companion_handle_frame(t_node_c, gc, 4u, fout, sizeof(fout));
+    mc_companion_cancel_iter(2u);
+    g_comp_active_link = 1u;
+    rn = mc_companion_handle_frame(t_node_c, gc, 4u, fout, sizeof(fout));
+    expect_cond("iter: BLE disconnect cancel lets Serial start walk",
+                rn >= 8u && fout[3] == RESP_CODE_CONTACTS_START && g_comp_iter_owner == 1u,
+                "serial_ok");
+    mc_companion_cancel_iter(0u);
+    g_comp_active_link = 1u;
+    sec_end();
+}
+
+/* ============================================================================
+ * 33. Chained tempradio Save Safety, Unified GPS State & Read-Only Dirty Guard
+ * ============================================================================ */
+static void test_sec33_tempradio_gps_readonly(void) {
+    sec_begin("33. Chained tempradio, GPS Consistency & Read-Only Dirty Guard");
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    init_nodes();
+    mc_cli_prefs_reset();
+
+    /* 1) Chained tempradio: save during 2s pending phase (state==1, saved==1) must keep permanent freq */
+    rptr_cmd("set radio 869.525,250,11,5");
+    rptr_cmd("tempradio 868.1,125,9,5,10");
+    mc_cli_tempradio_tick(t_node_r, 1000u); /* arm 2s deadline */
+    mc_cli_tempradio_tick(t_node_r, 3100u); /* apply temp #1: state=2, saved=1 */
+    expect_cond("tempradio: #1 applied (868.1 MHz)",
+                rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ) == 868100000u, "868.1");
+    /* Issue second tempradio -> enters state=1 while node->radio is still 868.1 MHz */
+    rptr_cmd("tempradio 915.0,125,8,5,10");
+    rptr_cmd("set name ChainSafe");
+    expect_cond("tempradio: save prefs during chained state==1 succeeds",
+                mc_repeater_save_prefs(t_node_r, &k_con_fl, 0u, g_con_scratch) == 1u, "saved");
+    /* Simulated reboot -> reload from flash must restore permanent 869.525 MHz, NOT 868.1 MHz! */
+    init_nodes();
+    mc_cli_prefs_reset();
+    mc_repeater_save_identity(t_node_r, &k_con_fl, 0u);
+    mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0u, g_con_scratch);
+    expect_cond("tempradio: reboot keeps permanent 869.525 MHz (not temp 868.1)",
+                rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ) == 869525000u, "869.525");
+
+    /* 2) GPS CLI <-> custom var consistency and OFF != fix:1 */
+    init_nodes();
+    mc_cli_prefs_reset();
+    u32 n = comp_cmd("gps off");
+    expect_eq("gps: cli gps off", t_resp, n, "OK");
+    n = comp_cmd("gps diag");
+    expect_eq("gps: diag while OFF reports req:0 fix:0 sats:0", t_resp, n, "req:0 fix:0 sats:0");
+    n = comp_cmd("gps setloc");
+    expect_eq("gps: setloc while OFF reports no fix", t_resp, n, "no fix");
+    {
+        u8 cv_get[4] = { '<', 1u, 0u, CMD_GET_CUSTOM_VARS };
+        u8 cv_out[160];
+        u32 cn = mc_companion_handle_frame(t_node_c, cv_get, 4u, cv_out, sizeof(cv_out));
+        expect_cond("gps: custom vars reflects gps:0 after cli gps off",
+                    cn > 8u && memcmp(cv_out + 4u, "gps:0", 5u) == 0, "gps:0");
+        u8 cv_set[10] = { '<', 6u, 0u, CMD_SET_CUSTOM_VAR, 'g', 'p', 's', ':', '1', 0u };
+        cn = mc_companion_handle_frame(t_node_c, cv_set, 9u, cv_out, sizeof(cv_out));
+        expect_cond("gps: custom var gps:1 accepted", cn >= 4u && cv_out[3] == RESP_CODE_OK, "ok");
+    }
+    n = comp_cmd("gps");
+    expect_eq("gps: cli reflects custom var gps:1", t_resp, n, "> on (active)");
+    n = comp_cmd("gps diag");
+    expect_eq("gps: diag while ON no-fix reports req:1 fix:0 sats:0", t_resp, n, "req:1 fix:0 sats:0");
+
+    /* 3) Read-only CLI commands MUST NOT dirty prefs or trigger flash writes */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    TestPersistRetry retry = { 0u, 0u };
+    (void)mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, NULL);
+    comp_cmd("gps");
+    comp_cmd("gps advert");
+    comp_cmd("gps period");
+    comp_cmd("gps firstfix");
+    comp_cmd("gps diag");
+    comp_cmd("gps setloc");
+    comp_cmd("get radio");
+    comp_cmd("get name");
+    expect_cond("readonly: read commands leave prefs clean (0 flash writes)",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 2000u, &retry, NULL) == 0u,
+                "clean");
+
+    /* 4) Companion 6-digit Hz frequency persistence (500 Hz remainder survives reboot) */
+    wr_le32(t_node_c + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ, 869618500u);
+    expect_cond("freq6: comp save 869.618500 MHz",
+                mc_companion_save_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u, "saved");
+    wr_le32(t_node_c + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ, 869525000u);
+    expect_cond("freq6: comp reload restores exact 869618500 Hz",
+                mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u &&
+                rd_le32(t_node_c + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ) == 869618500u, "869618500");
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -5108,6 +5467,8 @@ void test_main(void) {
     test_sec30_gps_guard();
     test_sec26_comp_full_persistence();
     test_sec31_periodic_comp_adverts();
+    test_sec32_ble_sync_and_iter_owner();
+    test_sec33_tempradio_gps_readonly();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

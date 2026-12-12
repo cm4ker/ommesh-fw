@@ -49,6 +49,7 @@ extern u32  mc_gps_utc_guard(u32 utc, u32 rtc_now, u32 clock_state);
 extern u32  mc_timesync_rx_packet(NodeState *node, const Packet *pkt);
 extern u32  mc_timesync_poll(const NodeState *node, Packet *out_pkt);
 extern u32  mc_timesync_get_clock_state(void);
+extern void mc_timesync_note_set(NodeState *node, u32 state);
 extern u32  mc_timeserve_poll(const NodeState *node, Packet *out_pkt) __attribute__((weak));
 extern u32  mc_fwstate_boot_trial(void *st);
 extern void mc_fwstate_confirm(void *st);
@@ -277,6 +278,8 @@ extern u32  mc_ui_render(void *ui, const NodeState *node, u32 now_ms, u8 *fb);
  * Repeater Application State (BSS)
  * ============================================================================ */
 NodeState g_node_state __attribute__((aligned(8)));
+u8        g_ui_gps_valid;
+u8        g_ui_gps_sats;
 
 static Packet  g_pkt         __attribute__((aligned(4)));
 static Packet  g_reply_pkt   __attribute__((aligned(4)));
@@ -2186,6 +2189,26 @@ void app_main(void) {
                 if (rssi_fn) {
                     i32 inst = rssi_fn();
                     if (inst < 0) mc_noise_floor_update(g_nf_st, (i16)inst);
+                }
+            }
+            {
+                u32 utc = mc_gps_get_fresh_utc(g_gps_st, now_ms);
+                u32 trust = mc_timesync_get_clock_state();
+                u32 has_fix = (utc != 0u && mc_gps_utc_guard(utc, g_node_state.rtc_sec, trust) != 0u) ? 1u : 0u;
+                u32 gps_on = mc_gps_periodic_tick(now_ms, has_fix, (trust == TIME_CLOCK_TRUSTED) ? 1u : 0u);
+                if (!g_gps_cli_cfg.enabled && !gps_on) {
+                    g_ui_gps_valid = 0xFFu;
+                    g_ui_gps_sats  = 0u;
+                } else if (gps_on && has_fix) {
+                    g_ui_gps_valid = 1u;
+                    g_ui_gps_sats  = g_gps_st[25];
+                    g_node_state.rtc_sec = utc;
+                    mc_timesync_note_set(&g_node_state, TIME_CLOCK_TRUSTED);
+                    g_node_state.lat_udeg = (i32)mc_rd_le32(g_gps_st + 0u);
+                    g_node_state.lon_udeg = (i32)mc_rd_le32(g_gps_st + 4u);
+                } else {
+                    g_ui_gps_valid = 0u;
+                    g_ui_gps_sats  = 0u;
                 }
             }
             rep_refresh_ui(now_ms);

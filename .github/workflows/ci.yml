@@ -44,8 +44,11 @@ jobs:
           restore-keys: |
             objcache-${{ env.CI_IMAGE }}-
 
-      - name: Test autonomous ota_sign.py
-        run: python3 -m unittest discover -s tools -p "test_ota_sign.py" -v
+      - name: Test autonomous ota_sign.py, installer & release tooling
+        run: |
+          python3 -m unittest discover -s tools -p "test_ota_sign.py" -v
+          python3 -m unittest discover -s tools -p "test_release_tools.py" -v
+          python3 tools/test_comp_alerts.py
 
       - name: Run full verification suite & build all firmware images
         env:

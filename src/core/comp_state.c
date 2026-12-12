@@ -19,6 +19,9 @@ u32          g_comp_contact_cnt;
 u32          g_comp_contact_iter;
 u32          g_comp_contact_since;
 u32          g_comp_contact_max_ts;
+u8           g_comp_active_link;
+u8           g_comp_iter_owner;
+u32          g_comp_iter_session;
 CompContact  g_comp_contacts[COMP_MAX_CONTACTS];
 
 u32          g_msgq_head;
@@ -465,10 +468,10 @@ u32 mc_companion_pop_msg(u8 *out_body) {
     return len;
 }
 
-#ifdef MC_COMP_T096_BADGE
-/* Stock BLE has no application ACK; do not remove a record when local
- * notification admission fails (e.g. TX queue full or disconnected). */
-u32 mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32)) {
+/* Peek-send-commit for BLE/lossy transports: NEVER drop head message when
+ * transport admission fails (e.g. TX ring full or link disconnected). */
+u32 mc_companion_send_next_msg(u32 (*queue)(const u8 *, u32)) {
+    if (!queue) return 0u;
     if (!g_msgq_count) {
         const u8 empty = RESP_CODE_NO_MORE_MSGS;
         return queue(&empty, 1u);
@@ -478,6 +481,35 @@ u32 mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32)) {
     if (!len || len > COMP_MAX_FRAME_SIZE || !queue(s->data, len)) return 0u;
     cmp_drop_message_head();
     return 1u;
+}
+
+u8 g_comp_ble_msg_sync_pending;
+static u32 s_ble_msg_sync_start_ms;
+
+void mc_companion_ble_sync_request(u32 now_ms, u32 (*send)(const u8 *, u32)) {
+    if (mc_companion_send_next_msg(send)) {
+        g_comp_ble_msg_sync_pending = 0u;
+    } else {
+        g_comp_ble_msg_sync_pending = 1u;
+        s_ble_msg_sync_start_ms = now_ms;
+    }
+}
+
+u32 mc_companion_ble_sync_poll(u32 now_ms, u32 (*send)(const u8 *, u32)) {
+    if (!g_comp_ble_msg_sync_pending) return 0u;
+    if (mc_companion_send_next_msg(send) || (u32)(now_ms - s_ble_msg_sync_start_ms) >= 500u) {
+        g_comp_ble_msg_sync_pending = 0u;
+    }
+    return g_comp_ble_msg_sync_pending;
+}
+
+void mc_companion_ble_sync_cancel(void) {
+    g_comp_ble_msg_sync_pending = 0u;
+}
+
+#ifdef MC_COMP_T096_BADGE
+u32 mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32)) {
+    return mc_companion_send_next_msg(queue);
 }
 #endif
 

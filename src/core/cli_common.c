@@ -6,6 +6,7 @@
 #include "mc_core.h"
 
 extern u8   g_ui_gps_valid __attribute__((weak));
+extern u8   g_ui_gps_sats __attribute__((weak));
 extern u32  g_fem_lna_en   __attribute__((weak));
 extern u32  g_fem_kind     __attribute__((weak));
 extern void hal_radio_fem_mode(u32 mode) __attribute__((weak));
@@ -453,7 +454,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             return pos;
         }
         node->radio.freq_hz = f;
-        if (cp->temp_radio_state == 2u) cp->saved_radio.freq_hz = f;
+        if (cp->temp_radio_saved != 0u) cp->saved_radio.freq_hz = f;
         node->flags        |= NODE_FLAG_RADIO_DIRTY;
         mc_buf_puts(resp, cap, &pos, "OK - reboot to apply");
         return pos;
@@ -476,7 +477,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             return pos;
         }
         node->radio.tx_power = (i8)tx;
-        if (cp->temp_radio_state == 2u) cp->saved_radio.tx_power = (i8)tx;
+        if (cp->temp_radio_saved != 0u) cp->saved_radio.tx_power = (i8)tx;
         node->flags         |= NODE_FLAG_RADIO_DIRTY;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
@@ -568,7 +569,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         cp->rx_boosted_gain = on;
         if (on) node->radio.flags |= 0x01u;
         else    node->radio.flags &= (u8)~0x01u;
-        if (cp->temp_radio_state == 2u) {
+        if (cp->temp_radio_saved != 0u) {
             if (on) cp->saved_radio.flags |= 0x01u;
             else    cp->saved_radio.flags &= (u8)~0x01u;
         }
@@ -930,7 +931,7 @@ u32 mc_cli_gps_ext(NodeState *node, u32 is_comp,
     /* gps setloc */
     if (mc_str_eq(cmd, len, "gps setloc")) {
         u8 *gv = (u8 *)mc_weak_ptr(&g_ui_gps_valid);
-        if (gv && *gv) {
+        if (gv && *gv == 1u) {
             mc_buf_puts(resp, cap, &pos, "ok");
         } else {
             mc_buf_puts(resp, cap, &pos, "no fix");
@@ -941,11 +942,15 @@ u32 mc_cli_gps_ext(NodeState *node, u32 is_comp,
     /* gps diag */
     if (mc_str_eq(cmd, len, "gps diag")) {
         u8 *gv = (u8 *)mc_weak_ptr(&g_ui_gps_valid);
+        u8 *gs = (u8 *)mc_weak_ptr(&g_ui_gps_sats);
+        u32 has_fix = (gv && *gv == 1u) ? 1u : 0u;
+        u32 sats = (has_fix && gs) ? (u32)(*gs) : 0u;
         mc_buf_puts(resp, cap, &pos, "req:");
         mc_buf_putc(resp, cap, &pos, g_gps_cli_cfg.enabled ? '1' : '0');
         mc_buf_puts(resp, cap, &pos, " fix:");
-        mc_buf_putc(resp, cap, &pos, (gv && *gv) ? '1' : '0');
-        mc_buf_puts(resp, cap, &pos, " sats:0");
+        mc_buf_putc(resp, cap, &pos, has_fix ? '1' : '0');
+        mc_buf_puts(resp, cap, &pos, " sats:");
+        mc_buf_put_u32(resp, cap, &pos, sats);
         return pos;
     }
 

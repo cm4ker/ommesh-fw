@@ -360,11 +360,11 @@ u32 mc_storage_log_append_stream(const void *fl_ptr, u32 start, u32 end,
 i32 mc_storage_log_find_latest(const void *fl_ptr, u32 start, u32 end, u32 *out_data_addr) {
     const SfsFlashOps *fl = (const SfsFlashOps *)fl_ptr;
     u32 hdr[4];
-    if (!fl || !out_data_addr || end <= start) return -1;
+    if (!fl || !out_data_addr || end <= start) return -2;
     LogCore lc = { start, end, 0, 0, 0, 0, 0, 0 };
-    if (!log_core_scan(fl, &lc)) return -1;
+    if (!log_core_scan(fl, &lc)) return -2;
     if (lc.latest_s == lc.latest_e) return -1;
-    if (!fl_read(fl, lc.latest_s, (u8 *)hdr, SFS_HEADER)) return -1;
+    if (!fl_read(fl, lc.latest_s, (u8 *)hdr, SFS_HEADER)) return -2;
     *out_data_addr = lc.latest_s + SFS_HEADER;
     return (i32)hdr[2];
 }

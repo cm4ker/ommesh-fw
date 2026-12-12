@@ -290,10 +290,11 @@ void ui_cv_kv_row(CvCtx *ctx, i32 x0, i32 x1, i32 y, const char *lbl, const char
 
 static u32 cv_wrap_core(CvCtx *ctx, i32 x, i32 y, i32 max_w, u32 sc,
                         u32 line_step, u32 max_lines, const char *text,
-                        u32 add_ellipsis, u32 *out_overflow) {
+                        u32 add_ellipsis, u32 *out_overflow, const char **out_next) {
     char line_buf[128];
     u32 line_idx = 0;
     if (out_overflow) *out_overflow = 0u;
+    if (out_next) *out_next = NULL;
     if (!text) return 0u;
     if (sc == 0u) sc = 1u;
 
@@ -391,15 +392,24 @@ static u32 cv_wrap_core(CvCtx *ctx, i32 x, i32 y, i32 max_w, u32 sc,
     }
 
     while (*text == ' ' || *text == '\r' || *text == '\n') text++;
-    if (*text != '\0' && out_overflow) *out_overflow = 1u;
+    if (*text != '\0') {
+        if (out_overflow) *out_overflow = 1u;
+        if (out_next) *out_next = text;
+    }
     return line_idx;
+}
+
+u32 ui_cv_draw_wrapped_page(CvCtx *ctx, i32 x, i32 y, i32 max_w,
+                            u32 line_step, u32 max_lines, const char *text,
+                            u32 add_ellipsis, const char **out_next) {
+    u32 sc = (ctx && ctx->scale) ? (u32)ctx->scale : 1u;
+    return cv_wrap_core(ctx, x, y, max_w, sc, line_step, max_lines, text, add_ellipsis, NULL, out_next);
 }
 
 u32 ui_cv_draw_wrapped_ex(CvCtx *ctx, i32 x, i32 y, i32 max_w,
                           u32 line_step, u32 max_lines, const char *text,
                           u32 add_ellipsis) {
-    u32 sc = (ctx && ctx->scale) ? (u32)ctx->scale : 1u;
-    return cv_wrap_core(ctx, x, y, max_w, sc, line_step, max_lines, text, add_ellipsis, NULL);
+    return ui_cv_draw_wrapped_page(ctx, x, y, max_w, line_step, max_lines, text, add_ellipsis, NULL);
 }
 
 u32 ui_cv_draw_wrapped(CvCtx *ctx, i32 x, i32 y, i32 max_w,
@@ -409,7 +419,7 @@ u32 ui_cv_draw_wrapped(CvCtx *ctx, i32 x, i32 y, i32 max_w,
 
 u32 ui_cv_fits_wrapped(const char *text, i32 max_w, u32 scale, u32 max_lines) {
     u32 ovf = 0u;
-    cv_wrap_core(NULL, 0, 0, max_w, scale, 0u, max_lines, text, 0u, &ovf);
+    cv_wrap_core(NULL, 0, 0, max_w, scale, 0u, max_lines, text, 0u, &ovf, NULL);
     return ovf ? 0u : 1u;
 }
 
@@ -660,7 +670,17 @@ char *ui_fmt_msg_ts_ex(char *p, const NodeState *node, u32 msg_ts, u32 compact) 
         *p = '\0';
         return p;
     }
+    /* If clock was synced after an unsynced message arrived, do not subtract
+     * mismatched epochs (which would turn a fresh message into a multi-year age). */
+    if (node->rtc_sec >= 1735689600u) {
+        *p = '\0';
+        return p;
+    }
     u32 diff = node->rtc_sec - msg_ts;
+    if (diff >= 86400u * 365u) {
+        *p = '\0';
+        return p;
+    }
     if (diff < 60u) return ui_fmt_cstr(p, "<1\xD0\xBC"); /* <1м */
     if (compact) *p++ = '-';
     if (diff < 3600u) {
@@ -809,19 +829,23 @@ u32 ui_gps_info(const NodeState *node, char *status_buf) {
         ui_fmt_cstr(status_buf, "GPS \xD0\xB2\xD1\x8B\xD0\xBA\xD0\xBB"); /* GPS выкл */
         return 2;
     }
-    if ((node->lat_udeg | node->lon_udeg | (i32)valid) == 0) {
-        ui_fmt_cstr(status_buf, "\xD0\x9F\xD0\xBE\xD0\xB8\xD1\x81\xD0\xBA..."); /* Поиск... */
-        return 0;
+    if (valid == 1u) {
+        const u8 *sp = (const u8 *)mc_weak_ptr((void *)&g_ui_gps_sats);
+        u32 sats = sp ? (u32)(*sp) : 0u;
+        if (sats != 0) {
+            char *p = ui_fmt_u32(status_buf, sats);
+            ui_fmt_cstr(p, " \xD1\x81\xD0\xBF\xD1\x83\xD1\x82\xD0\xBD. \xC2\xB7 3D"); /*  спутн. · 3D */
+        } else {
+            ui_fmt_cstr(status_buf, "\xD0\xA4\xD0\xB8\xD0\xBA\xD1\x81 3D"); /* Фикс 3D */
+        }
+        return 1;
     }
-    const u8 *sp = (const u8 *)mc_weak_ptr((void *)&g_ui_gps_sats);
-    u32 sats = sp ? (u32)(*sp) : 0u;
-    if (sats != 0) {
-        char *p = ui_fmt_u32(status_buf, sats);
-        ui_fmt_cstr(p, " \xD1\x81\xD0\xBF\xD1\x83\xD1\x82\xD0\xBD. \xC2\xB7 3D"); /*  спутн. · 3D */
-    } else {
-        ui_fmt_cstr(status_buf, "\xD0\xA4\xD0\xB8\xD0\xBA\xD1\x81 3D"); /* Фикс 3D */
+    if ((node->lat_udeg | node->lon_udeg) != 0) {
+        ui_fmt_cstr(status_buf, "\xD0\x9F\xD0\xBE\xD0\xB8\xD1\x81\xD0\xBA (\xD0\xBF\xD0\xBE\xD1\x81\xD0\xBB.)"); /* Поиск (посл.) */
+        return 3;
     }
-    return 1;
+    ui_fmt_cstr(status_buf, "\xD0\x9F\xD0\xBE\xD0\xB8\xD1\x81\xD0\xBA..."); /* Поиск... */
+    return 0;
 }
 
 const char *ui_ota_info(u32 ota_state, u32 *done_out, u32 *total_out, const char **ver_out) {

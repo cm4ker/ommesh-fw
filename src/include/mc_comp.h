@@ -125,10 +125,18 @@ extern u32          g_comp_ch_inited;
 extern CompChannel  g_comp_channels[COMP_MAX_CHANNELS];
 extern u32          g_comp_channels_dirty;
 
+#define COMP_LINK_NONE   0u
+#define COMP_LINK_SERIAL 1u
+#define COMP_LINK_BLE    2u
+
 extern u32          g_comp_contact_cnt;
 extern u32          g_comp_contact_iter;
 extern u32          g_comp_contact_since;
 extern u32          g_comp_contact_max_ts;
+extern u8           g_comp_active_link;
+extern u8           g_comp_iter_owner;
+extern u32          g_comp_iter_session;
+extern u8           g_comp_contacts_load_err;
 extern CompContact  g_comp_contacts[COMP_MAX_CONTACTS];
 
 extern u32          g_msgq_head;
@@ -211,6 +219,11 @@ void mc_companion_set_channel(u32 idx, const u8 *name, const u8 *key, u32 key_le
 void mc_companion_init_channels(void);
 u32  mc_companion_push_msg(const u8 *body, u32 body_len);
 u32  mc_companion_pop_msg(u8 *out_body);
+u32  mc_companion_send_next_msg(u32 (*queue)(const u8 *, u32));
+void mc_companion_ble_sync_request(u32 now_ms, u32 (*send)(const u8 *, u32));
+u32  mc_companion_ble_sync_poll(u32 now_ms, u32 (*send)(const u8 *, u32));
+void mc_companion_ble_sync_cancel(void);
+extern u8 g_comp_ble_msg_sync_pending;
 #if defined(ARCH_ARM) && defined(ROLE_COMPANION) && defined(TARGET_BOARD_T096)
 #define MC_COMP_T096_BADGE 1
 u32  mc_companion_ui_pending_messages(void);
@@ -224,6 +237,8 @@ void mc_companion_periodic_advert_poll(NodeState *node, u32 now_ms, Packet *scra
 u32  mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
                                u8 *out_frame, u32 out_cap);
 u32  mc_companion_poll_iter_frame(u8 *out_frame);
+u32  mc_companion_poll_iter_for_link(u8 link, u8 *out_frame, u32 (*send_fn)(const u8 *, u32));
+void mc_companion_cancel_iter(u8 owner);
 u32  mc_companion_rx_packet(NodeState *node, const Packet *rx_pkt,
                             u8 *out_push_frame, Packet *out_ack_pkt);
 void mc_companion_upsert_advert(NodeState *node, const Packet *pkt);

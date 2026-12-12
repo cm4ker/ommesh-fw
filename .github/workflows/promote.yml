@@ -93,9 +93,14 @@ jobs:
           STABLE_TAG: ${{ steps.promote.outputs.stable_tag }}
           STABLE_VER: ${{ steps.promote.outputs.stable_version }}
           COUNTER: ${{ steps.promote.outputs.counter }}
+          DEV_SHA: ${{ steps.promote.outputs.dev_sha }}
         run: |
           set -euo pipefail
           shopt -s nullglob
+          if [[ ! "$DEV_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid or missing dev_sha '$DEV_SHA' from promote step"
+            exit 1
+          fi
           files=(build/stable-release/*)
           if [[ "${#files[@]}" -eq 0 ]]; then
             echo "::error::No promoted release files staged"
@@ -104,4 +109,11 @@ jobs:
           gh release create "$STABLE_TAG" "${files[@]}" \
             --title "ommesh-fw ${STABLE_VER} (release #${COUNTER}, stable)" \
             --notes-file build/stable-notes.md \
+            --target "$DEV_SHA" \
             --latest
+          actual_sha="$(gh api "repos/${GH_REPO}/git/ref/tags/${STABLE_TAG}" --jq '.object.sha')"
+          if [[ "${actual_sha,,}" != "${DEV_SHA,,}" ]]; then
+            echo "::error::Created tag ${STABLE_TAG} points to ${actual_sha}, expected ${DEV_SHA}"
+            exit 1
+          fi
+          echo "[OK] Verified ${STABLE_TAG} -> ${actual_sha}"

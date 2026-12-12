@@ -25,6 +25,13 @@ __attribute__((weak)) extern const u8 board_config[];
 OtaPolicy g_comp_ota_policy;
 u8        g_comp_ota_roots[128];
 u8        g_comp_ota_owners[128];
+u8        g_comp_contacts_load_err;
+
+static u8  s_ring_tag_pending;
+static u32 s_ring_tag_base;
+static u32 s_ring_tag_size;
+static u32 s_ring_tag_cnt;
+static u32 s_ring_tag_hash;
 
 static const char *match_pfx(const char *line, const char *pfx) {
     while (*pfx) {
@@ -407,6 +414,11 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
                 gps->enabled = en;
                 gps->hw_on   = en;
             }
+            g_comp_gps_en = en;
+            {
+                u8 *gv = (u8 *)mc_weak_ptr((void *)&g_ui_gps_valid);
+                if (gv) *gv = en ? 0u : 0xFFu;
+            }
         } else if ((v = match_pfx(p, "gps_period=")) != 0) {
             u32 ps = parse_scaled(v, 1u);
             if (ps <= 86400u) {
@@ -561,17 +573,30 @@ static void load_clock_journal(NodeState *node, const FlashOps *fl, u32 addr0, u
     if (cand > node->rtc_sec) node->rtc_sec = cand;
 }
 
-static void load_mclg_contacts(const FlashOps *fl, u32 base, u32 end, u8 *scratch_4k) {
+static u32 load_mclg_contacts(const FlashOps *fl, u32 base, u32 end, u8 *scratch_4k) {
     u32 best_data = 0u, best_len = 0u;
     if (mc_storage_log_find_latest) {
         i32 n = mc_storage_log_find_latest(fl, base, end, &best_data);
-        if (n < 0) return;
+        if (n == -1) {
+            /* Legitimately empty log (no snapshots written yet) */
+            g_comp_contact_cnt = 0u;
+            g_comp_contacts_load_err = 0u;
+            return 1u;
+        }
+        if (n < -1) {
+            /* Flash I/O read failure: refuse to publish partial/empty state */
+            g_comp_contacts_load_err = 1u;
+            return 0u;
+        }
         best_len = (u32)n;
     } else {
         u32 best_seq = 0u;
         u32 at = base;
         while (at + 16u <= end) {
-            if (fl->read(fl->ctx, at, scratch_4k, 16u) != MC_FL_OK) break;
+            if (fl->read(fl->ctx, at, scratch_4k, 16u) != MC_FL_OK) {
+                g_comp_contacts_load_err = 1u;
+                return 0u;
+            }
             if (mc_rd_le32(scratch_4k) != 0x474C434Du) { /* "MCLG" */
                 at = ((at >> 12) + 1u) << 12;
                 continue;
@@ -590,20 +615,33 @@ static void load_mclg_contacts(const FlashOps *fl, u32 base, u32 end, u8 *scratc
             }
             at += (len + 19u) & ~3u;
         }
+        if (best_seq == 0u) {
+            g_comp_contact_cnt = 0u;
+            g_comp_contacts_load_err = 0u;
+            return 1u;
+        }
     }
 
     if (best_len < COMP_CONT_DISK_LEN) {
         g_comp_contact_cnt = 0u;
-        return;
+        g_comp_contacts_load_err = 0u;
+        return 1u;
     }
-    u32 cnt = 0;
+    u32 cnt = 0u;
     while (best_len >= COMP_CONT_DISK_LEN && cnt < COMP_MAX_CONTACTS) {
-        if (fl->read(fl->ctx, best_data, scratch_4k, COMP_CONT_DISK_LEN) != MC_FL_OK) break;
+        if (fl->read(fl->ctx, best_data, scratch_4k, COMP_CONT_DISK_LEN) != MC_FL_OK) {
+            /* Mid-snapshot flash read error: NEVER publish a truncated prefix as loaded! */
+            g_comp_contact_cnt = 0u;
+            g_comp_contacts_load_err = 1u;
+            return 0u;
+        }
         commit_one_contact(scratch_4k, &cnt);
         best_data += COMP_CONT_DISK_LEN;
         best_len  -= COMP_CONT_DISK_LEN;
     }
     g_comp_contact_cnt = cnt;
+    g_comp_contacts_load_err = 0u;
+    return 1u;
 }
 
 #ifdef MC_ALERT_FEATURE
@@ -971,12 +1009,13 @@ static u32 comp_load_mcrs_flash(NodeState *node, const FlashOps *fl,
         memcpy(g_comp_bonds_buf, scratch_4k, blen);
     }
 
+    s_ring_tag_pending = 0u;
     u32 log_off = 0x28000u;
     n = mc_storage_load_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, scratch_4k, 32u);
     if (n == 4 && mc_rd_le32(scratch_4k) == 0x676E6972u) log_off = 0x14000u; /* "ring" */
     g_comp_mclg_off = log_off;
     if (log_off < comp_size) {
-        load_mclg_contacts(fl, comp_base + log_off, comp_base + comp_size, scratch_4k);
+        (void)load_mclg_contacts(fl, comp_base + log_off, comp_base + comp_size, scratch_4k);
     }
     return got_id;
 }
@@ -1288,12 +1327,13 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     g_comp_mcrs_base = comp_base;
     g_comp_mcrs_size = comp_size;
 
+    s_ring_tag_pending = 0u;
     u32 log_off = 0x28000u;
     n = mc_storage_load_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, scratch_4k, 32u);
     if (n == 4 && mc_rd_le32(scratch_4k) == 0x676E6972u) log_off = 0x14000u; /* "ring" */
     g_comp_mclg_off = log_off;
     if (log_off < comp_size) {
-        load_mclg_contacts(fl, comp_base + log_off, comp_base + comp_size, scratch_4k);
+        (void)load_mclg_contacts(fl, comp_base + log_off, comp_base + comp_size, scratch_4k);
     }
     return 1u;
 }
@@ -1343,12 +1383,16 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }
 
+    const RadioParams *rp = (cp->temp_radio_saved != 0u) ? &cp->saved_radio : &node->radio;
     u32 freq_rem = 0u;
-    u32 freq_mhz = mc_udivmod32(node->radio.freq_hz, 1000000u, &freq_rem);
+    u32 freq_mhz = mc_udivmod32(rp->freq_hz, 1000000u, &freq_rem);
+    u32 freq_lo  = 0u;
+    u32 freq_hi  = mc_udivmod32(freq_rem, 1000u, &freq_lo);
     mc_buf_puts(scratch_4k, cap, &pos, "freq=");
     mc_buf_put_u32(scratch_4k, cap, &pos, freq_mhz);
     mc_buf_putc(scratch_4k, cap, &pos, '.');
-    mc_buf_put_3dig(scratch_4k, cap, &pos, mc_udiv32(freq_rem, 1000u));
+    mc_buf_put_3dig(scratch_4k, cap, &pos, freq_hi);
+    mc_buf_put_3dig(scratch_4k, cap, &pos, freq_lo);
     mc_buf_putc(scratch_4k, cap, &pos, '\n');
 
     if ((node->flags & NODE_FLAG_FLOOD_MAX_SET) != 0u) {
@@ -1378,13 +1422,13 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     mc_buf_putc(scratch_4k, cap, &pos, '\n');
 
     mc_buf_puts(scratch_4k, cap, &pos, "bw=");
-    mc_cli_put_fixed(scratch_4k, cap, &pos, node->radio.bw_hz, 1000u, 1u);
+    mc_cli_put_fixed(scratch_4k, cap, &pos, rp->bw_hz, 1000u, 1u);
     mc_buf_putc(scratch_4k, cap, &pos, '\n');
 
-    mc_buf_puts(scratch_4k, cap, &pos, "sf="); mc_buf_put_u32(scratch_4k, cap, &pos, node->radio.sf); mc_buf_putc(scratch_4k, cap, &pos, '\n');
-    mc_buf_puts(scratch_4k, cap, &pos, "cr="); mc_buf_put_u32(scratch_4k, cap, &pos, node->radio.cr); mc_buf_putc(scratch_4k, cap, &pos, '\n');
-    mc_buf_puts(scratch_4k, cap, &pos, "tx="); mc_buf_put_i32(scratch_4k, cap, &pos, (i32)node->radio.tx_power); mc_buf_putc(scratch_4k, cap, &pos, '\n');
-    mc_buf_puts(scratch_4k, cap, &pos, "rxgain="); mc_buf_put_u32(scratch_4k, cap, &pos, (node->radio.flags & 1u) ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "sf="); mc_buf_put_u32(scratch_4k, cap, &pos, rp->sf); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "cr="); mc_buf_put_u32(scratch_4k, cap, &pos, rp->cr); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "tx="); mc_buf_put_i32(scratch_4k, cap, &pos, (i32)rp->tx_power); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "rxgain="); mc_buf_put_u32(scratch_4k, cap, &pos, (rp->flags & 1u) ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "fem_rxgain="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->fem_rxgain); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "fem_txgain="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->fem_txgain); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "pin="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_ble_pin); mc_buf_putc(scratch_4k, cap, &pos, '\n');
@@ -1600,12 +1644,41 @@ static void pack_contacts_stream(void *sctx, u32 offset, u8 *dst, u32 len) {
     }
 }
 
+static u32 contacts_snapshot_hash(u32 cnt) {
+    u32 h = 2166136261u;
+    for (u32 i = 0u; i < cnt; i++) {
+        const u8 *raw = (const u8 *)&g_comp_contacts[i];
+        for (u32 ro = 0u; ro < COMP_CONT_DISK_LEN; ro++) {
+            u8 b = (ro < 67u) ? raw[ro] : raw[ro + 1u];
+            h ^= (u32)b;
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
 u32 mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size) {
     if (!fl || comp_base == 0u || comp_size <= 0x14000u || !mc_storage_log_append_stream) return 0u;
+    if (g_comp_contacts_load_err != 0u) return 0u;
     u32 cnt = g_comp_contact_cnt;
     if (cnt > COMP_MAX_CONTACTS) cnt = COMP_MAX_CONTACTS;
     u32 len = cnt * COMP_CONT_DISK_LEN;
     u32 total = (16u + len + 3u) & ~3u;
+    u32 cur_hash = contacts_snapshot_hash(cnt);
+    static const u8 ring_tag[4] = { 'r', 'i', 'n', 'g' };
+
+    /* Finish a previously interrupted ring-tag commit without appending a duplicate snapshot */
+    if (s_ring_tag_pending != 0u &&
+        s_ring_tag_base == comp_base && s_ring_tag_size == comp_size &&
+        s_ring_tag_cnt == cnt && s_ring_tag_hash == cur_hash) {
+        if (!mc_storage_save_pair_safe) return 0u;
+        if (!mc_storage_save_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, ring_tag, 4u)) {
+            return 0u;
+        }
+        s_ring_tag_pending = 0u;
+        g_comp_mclg_off = 0x14000u;
+        return 1u;
+    }
 
     u32 log_off = g_comp_mclg_off;
     u32 need_ring_tag = 0u;
@@ -1620,21 +1693,31 @@ u32 mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size)
         need_ring_tag = 1u;
     }
     if (log_off >= comp_size) return 0u;
+    if (need_ring_tag && !mc_storage_save_pair_safe) return 0u;
 
     if (!mc_storage_log_append_stream(fl, comp_base + log_off, comp_base + comp_size,
                                       len, pack_contacts_stream, &cnt)) {
         return 0u;
     }
-    if (need_ring_tag && mc_storage_save_pair_safe) {
-        static const u8 ring_tag[4] = { 'r', 'i', 'n', 'g' };
-        mc_storage_save_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, ring_tag, 4u);
+    if (need_ring_tag) {
+        if (!mc_storage_save_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, ring_tag, 4u)) {
+            /* Snapshot bytes are already written at 0x14000; retry will commit tag only */
+            s_ring_tag_pending = 1u;
+            s_ring_tag_base = comp_base;
+            s_ring_tag_size = comp_size;
+            s_ring_tag_cnt  = cnt;
+            s_ring_tag_hash = cur_hash;
+            return 0u;
+        }
     }
+    s_ring_tag_pending = 0u;
     g_comp_mclg_off = log_off;
     return 1u;
 }
 
 u32 mc_companion_load_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size, u8 *scratch_4k) {
     if (!fl || comp_base == 0u || comp_size <= 0x14000u || !scratch_4k) return 0u;
+    s_ring_tag_pending = 0u;
     u32 log_off = 0x28000u;
     if (mc_storage_load_pair_safe) {
         i32 n = mc_storage_load_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, scratch_4k, 32u);
@@ -1642,8 +1725,7 @@ u32 mc_companion_load_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size,
     }
     g_comp_mclg_off = log_off;
     if (log_off >= comp_size) return 0u;
-    load_mclg_contacts(fl, comp_base + log_off, comp_base + comp_size, scratch_4k);
-    return 1u;
+    return load_mclg_contacts(fl, comp_base + log_off, comp_base + comp_size, scratch_4k);
 }
 
 u32 mc_companion_find_pub_by_prefix6(const u8 *prefix6, u8 *out_pub32) {

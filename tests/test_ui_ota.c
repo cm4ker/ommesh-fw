@@ -538,6 +538,108 @@ int test_main(void) {
     CHECK_EQ(t_fnv1a(t_surf, 3904), h_newest, "msg_cycle_wraps_to_newest");
     t_pass("ui_messages_adaptive_layout_ts_emoji_and_history");
 
+    /* 10. P2 Audit Regressions: show_clock on all surfaces, u32 timer wrap, immutable remote snap, long scroll, stale GPS */
+    reset_all();
+    ui_set_mode(t_ui, 1); /* MANUAL lit */
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+    ui_set_page(t_ui, 0);
+    g_ui_msg_count = 2;
+    if (&g_ui_msg_seen) g_ui_msg_seen = 0;
+
+    /* 10a. show_clock=0 hides clock across ALL 5 surfaces (OLED, TFT160, TFT240, EPD200, EPD250) */
+    g_comp_ui_show_clock = 0;
+    for (u32 m = 0; m < 5u; m++) {
+        u32 nb = surf_bytes[m];
+        wr_le32(t_node + NODE_OFF_RTC_SEC, 1797078840u);
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, m) != 0, "noclk_t0");
+        u32 h_t0 = t_fnv1a(t_surf, nb);
+        wr_le32(t_node + NODE_OFF_RTC_SEC, 1797078900u); /* +60s */
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, m) != 0, "noclk_t1");
+        CHECK_EQ(t_fnv1a(t_surf, nb), h_t0, "noclk_minute_change_invisible_all_surfaces");
+    }
+    g_comp_ui_show_clock = 1;
+    for (u32 m = 0; m < 5u; m++) {
+        u32 nb = surf_bytes[m];
+        wr_le32(t_node + NODE_OFF_RTC_SEC, 1797078840u);
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, m) != 0, "clk_t0");
+        u32 h_t0 = t_fnv1a(t_surf, nb);
+        wr_le32(t_node + NODE_OFF_RTC_SEC, 1797078900u); /* +60s */
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, m) != 0, "clk_t1");
+        CHECK(t_fnv1a(t_surf, nb) != h_t0, "clk_minute_change_visible_all_surfaces");
+    }
+    t_pass("ui_show_clock_all_5_surfaces");
+
+    /* 10b. 32-bit unsigned auto-dim timer wraparound (256 ms before 49.71-day wrap) */
+    reset_all();
+    ui_set_mode(t_ui, 0); /* AUTO */
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+    ui_set_page(t_ui, 2);
+    /* Arm lit_until at 0xFFFFFF00 + 60000 = 59744 via button wake */
+    ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 0xFFFFFF00u);
+    CHECK(ui_call_render(t_ui, t_node, 0xFFFFFF00u, t_fb1) != 0, "wrap_lit_at_start");
+    CHECK(ui_call_render(t_ui, t_node, 0xFFFFFFFFu, t_fb1) != 0, "wrap_lit_before_zero");
+    CHECK(ui_call_render(t_ui, t_node, 0u, t_fb1) != 0, "wrap_lit_at_zero");
+    CHECK(ui_call_render(t_ui, t_node, 59743u, t_fb1) != 0, "wrap_lit_1ms_before_expiry");
+    CHECK_EQ(ui_call_render(t_ui, t_node, 59744u, t_fb1), 0u, "wrap_dark_at_exact_expiry");
+    /* Indefinite MANUAL (E-Paper, lit_until=0) stays lit across wrap; idle home returns across wrap */
+    ui_set_mode(t_ui, 1); /* MANUAL */
+    ui_set_lit_until(t_ui, 0u);
+    ui_set_page(t_ui, 2);
+    CHECK(ui_call_render(t_ui, t_node, 59743u, t_fb1) != 0, "epd_indefinite_lit_before_home");
+    CHECK_EQ(ui_get_page(t_ui), 2u, "home_timer_not_expired_at_59743");
+    CHECK(ui_call_render(t_ui, t_node, 59744u, t_fb1) != 0, "epd_indefinite_lit_after_wrap");
+    CHECK_EQ(ui_get_page(t_ui), 0u, "home_timer_returns_home_across_wrap");
+    t_pass("ui_u32_wrap_timer_and_idle_home");
+
+    /* 10c. Immutable remote screenshot (does NOT clear unread or mutate live page/mode) + invalid surface reject */
+    reset_all();
+    ui_set_mode(t_ui, 2); /* OFF */
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+    ui_set_page(t_ui, 1); /* Messages */
+    g_ui_msg_count = 3;
+    if (&g_ui_msg_seen) g_ui_msg_seen = 0;
+    wr_le32(g_ui_msg_ring + 2u * UI_MSG_STRIDE + 0, 1797078840u);
+    strcpy((char *)(g_ui_msg_ring + 2u * UI_MSG_STRIDE + 4), "Alice");
+    strcpy((char *)(g_ui_msg_ring + 2u * UI_MSG_STRIDE + 36), "Unread test message");
+    /* Register live state pointer via normal render (returns 0 because OFF, does not mark seen) */
+    CHECK_EQ(ui_call_render(t_ui, t_node, 5000, t_fb1), 0u, "local_off_returns_0");
+    extern u32 mc_ui_remote_render_band(const void *node, u32 mode, u32 y0, u32 bh, u8 *buf);
+    CHECK(mc_ui_remote_render_band(t_node, 0u, 0u, 64u, t_fb1) != 0u, "remote_snap_renders_while_off");
+    CHECK_EQ(ui_get_page(t_ui), 1u, "remote_snap_preserves_page");
+    if (&g_ui_msg_seen) CHECK_EQ(g_ui_msg_seen, 0u, "remote_snap_preserves_unread_seen");
+    CHECK_EQ(mc_ui_remote_render_band(t_node, 99u, 0u, 64u, t_fb1), 0u, "remote_snap_rejects_bad_mode");
+    t_pass("ui_remote_immutable_and_surface_validation");
+
+    /* 10d. Long Cyrillic message continuation scroll on OLED + post-sync unsynced timestamp guard + stale GPS */
+    reset_all();
+    ui_set_mode(t_ui, 1);
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+    ui_set_page(t_ui, 1);
+    wr_le32(t_node + NODE_OFF_RTC_SEC, 1797078840u);
+    g_ui_msg_count = 1;
+    wr_le32(g_ui_msg_ring + 0, 1797078840u);
+    strcpy((char *)(g_ui_msg_ring + 4), "Ivan");
+    strcpy((char *)(g_ui_msg_ring + 36),
+           "\xD0\x9E\xD1\x87\xD0\xB5\xD0\xBD\xD1\x8C \xD0\xB4\xD0\xBB\xD0\xB8\xD0\xBD\xD0\xBD\xD0\xBE\xD0\xB5 \xD1\x81\xD0\xBE\xD0\xBE\xD0\xB1\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xBD\xD0\xB0 \xD0\xBA\xD0\xB8\xD1\x80\xD0\xB8\xD0\xBB\xD0\xBB\xD0\xB8\xD1\x86\xD0\xB5 \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBF\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBA\xD0\xB8 \xD0\xBF\xD1\x80\xD0\xBE\xD0\xBA\xD1\x80\xD1\x83\xD1\x82\xD0\xBA\xD0\xB8 \xD1\x81\xD1\x82\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB8\xD1\x86 \xD0\xBD\xD0\xB0 OLED!");
+    CHECK(ui_call_render(t_ui, t_node, 100, t_fb1) != 0, "long_cyr_page1");
+    u32 h_p1 = t_fnv1a(t_fb1, 1024);
+    mc_ui_msg_next();
+    CHECK(ui_call_render(t_ui, t_node, 200, t_fb2) != 0, "long_cyr_page2");
+    CHECK(t_fnv1a(t_fb2, 1024) != h_p1, "long_cyr_scrolls_to_continuation");
+    /* Unsynced message ts (<2025) after clock sync (>=2025) must NOT produce multi-year age */
+    ui_fmt_msg_ts_ex(tsbuf, t_node, 1700000000u, 1u);
+    CHECK_EQ((u8)tsbuf[0], 0u, "unsynced_ts_after_sync_not_multiyear");
+    /* Stale GPS coords (valid=0, lat/lon!=0) must NOT render as fresh 3D fix (valid=1) */
+    ui_set_page(t_ui, 4);
+    wr_le32(t_node + NODE_OFF_LAT, 54987650u);
+    wr_le32(t_node + NODE_OFF_LON, 73368800u);
+    g_ui_gps_valid = 1;
+    CHECK(ui_call_render(t_ui, t_node, 300, t_fb1) != 0, "gps_fresh_fix");
+    g_ui_gps_valid = 0;
+    CHECK(ui_call_render(t_ui, t_node, 400, t_fb2) != 0, "gps_stale_coords");
+    CHECK(t_fnv1a(t_fb1, 1024) != t_fnv1a(t_fb2, 1024), "gps_stale_differs_from_fresh_3d");
+    t_pass("ui_long_scroll_ts_guard_and_stale_gps");
+
     t_puts("=== ALL UI + OTA TESTS PASSED ===\n");
     return 0;
 }

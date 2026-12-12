@@ -179,8 +179,27 @@ def cmd_content_build(args: argparse.Namespace) -> int:
 # =============================================================================
 # 2. check-counter: enforce monotonic release counter + typo guard
 # =============================================================================
+def _resolve_tag_commit_sha(repo: str, tag: str) -> str:
+    """Resolve a GitHub tag to its exact 40-char commit SHA (dereferencing annotated tags)."""
+    qtag = tag.replace("/", "%2F")
+    ref = _gh_json(["api", f"repos/{repo}/git/ref/tags/{qtag}"], repo=None)
+    obj = ref.get("object") if isinstance(ref, dict) else None
+    if not isinstance(obj, dict) or not obj.get("sha"):
+        raise RuntimeError(f"Could not resolve git ref for tag '{tag}' in {repo}")
+    sha = str(obj["sha"]).lower()
+    if obj.get("type") == "tag":
+        tag_obj = _gh_json(["api", f"repos/{repo}/git/tags/{sha}"], repo=None)
+        inner = tag_obj.get("object") if isinstance(tag_obj, dict) else None
+        if not isinstance(inner, dict) or not inner.get("sha"):
+            raise RuntimeError(f"Could not dereference annotated tag '{tag}' ({sha})")
+        sha = str(inner["sha"]).lower()
+    if not re.match(r"^[0-9a-f]{40}$", sha):
+        raise RuntimeError(f"Unexpected commit SHA '{sha}' for tag '{tag}'")
+    return sha
+
+
 def cmd_check_counter(args: argparse.Namespace) -> int:
-    rels = _list_signed_releases(args.repo, limit=100)
+    rels = _list_signed_releases(args.repo, limit=100, strict=True)
     last = max((r["counter"] for r in rels), default=0)
     raw = (args.counter or "").strip()
     if raw:
@@ -363,6 +382,20 @@ def cmd_promote(args: argparse.Namespace) -> int:
                 "refusing to re-promote a non-dev release"
             )
 
+        manifest_commit = str(source_manifest.get("commit", "") or "").strip().lower()
+        if args.local_dev_dir:
+            dev_sha = manifest_commit
+        else:
+            if not args.repo:
+                raise RuntimeError("--repo is required to resolve the source dev tag commit SHA")
+            dev_sha = _resolve_tag_commit_sha(args.repo, args.tag)
+            if manifest_commit and re.match(r"^[0-9a-f]{7,40}$", manifest_commit):
+                if not dev_sha.startswith(manifest_commit):
+                    raise RuntimeError(
+                        f"Dev tag '{args.tag}' resolves to {dev_sha}, which does not match "
+                        f"manifest.json commit '{manifest_commit}'"
+                    )
+
         # Inspect dev manifest to extract exact counter and dev version
         first_env, _ = ota_sign._open_mcfw(dev_mcfws[0])
         counter = first_env.manifest.counter
@@ -540,7 +573,7 @@ def cmd_promote(args: argparse.Namespace) -> int:
             "version": stable_version,
             "counter": counter,
             "channel": "stable",
-            "commit": source_manifest.get("commit", ""),
+            "commit": dev_sha or source_manifest.get("commit", ""),
             "built_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "root_fingerprint": root_fp,
             "owner_fingerprint": None,
@@ -620,7 +653,12 @@ def cmd_promote(args: argparse.Namespace) -> int:
 
         if args.github_output:
             with Path(args.github_output).open("a", encoding="utf-8") as f:
-                f.write(f"stable_tag={stable_tag}\nstable_version={stable_version}\ncounter={counter}\n")
+                f.write(
+                    f"stable_tag={stable_tag}\n"
+                    f"stable_version={stable_version}\n"
+                    f"counter={counter}\n"
+                    f"dev_sha={dev_sha}\n"
+                )
 
         print(f"[OK] Promoted {args.tag} -> {stable_tag} ({len(promoted_map)} .mcfw + {len(delta_jobs)} .mcfd)")
     return 0

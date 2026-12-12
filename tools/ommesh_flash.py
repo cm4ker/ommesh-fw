@@ -19,11 +19,13 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -36,11 +38,16 @@ BOARDS: dict[str, dict] = {
     "heltec-paper":       {"kind": "esp", "chip": "esp32s3", "roles": ("repeater", "companion")},
     "t3s3":               {"kind": "esp", "chip": "esp32s3", "roles": ("repeater", "companion")},
     "xiao-c6":            {"kind": "esp", "chip": "esp32c6", "roles": ("repeater", "companion")},
-    "t-echo":             {"kind": "uf2", "chip": "nrf52840", "roles": ("repeater", "companion")},
-    "promicro":           {"kind": "uf2", "chip": "nrf52840", "roles": ("repeater", "companion")},
-    "heltec-t114":        {"kind": "uf2", "chip": "nrf52840", "roles": ("repeater", "companion")},
-    "heltec-t096":        {"kind": "uf2", "chip": "nrf52840", "roles": ("companion",)},
-    "heltec-mesh-pocket": {"kind": "uf2", "chip": "nrf52840", "roles": ("companion",)},
+    "t-echo":             {"kind": "uf2", "chip": "nrf52840", "roles": ("repeater", "companion"),
+                           "uf2_tokens": ("t-echo", "techo", "lilygo")},
+    "promicro":           {"kind": "uf2", "chip": "nrf52840", "roles": ("repeater", "companion"),
+                           "uf2_tokens": ("nice!nano", "nicenano", "promicro", "pro micro", "supermini")},
+    "heltec-t114":        {"kind": "uf2", "chip": "nrf52840", "roles": ("repeater", "companion"),
+                           "uf2_tokens": ("t114", "ht-n5262", "heltec")},
+    "heltec-t096":        {"kind": "uf2", "chip": "nrf52840", "roles": ("companion",),
+                           "uf2_tokens": ("t096", "ht-n5262", "heltec")},
+    "heltec-mesh-pocket": {"kind": "uf2", "chip": "nrf52840", "roles": ("companion",),
+                           "uf2_tokens": ("mesh", "pocket", "ht-n5262", "heltec")},
 }
 
 BOARD_ALIASES = {
@@ -48,6 +55,14 @@ BOARD_ALIASES = {
     "t096": "heltec-t096",
     "mesh-pocket": "heltec-mesh-pocket",
 }
+
+ESP_PART_TABLE_OFF = 0x8000
+ESP_PART_TABLE_LEN = 0x1000
+ESP_OTADATA_LEN = 0x2000
+ESP_OTA_STATE_NEW = 0x0
+ESP_OTA_STATE_PENDING_VERIFY = 0x1
+ESP_OTA_STATE_VALID = 0x2
+ESP_OTA_STATE_UNDEFINED = 0xFFFFFFFF
 
 
 def _http_json(url: str) -> object:
@@ -132,25 +147,295 @@ def _find_esptool() -> list[str]:
 
 
 def _fetch_releases(repo: str) -> list[dict]:
-    rels = _http_json(f"https://api.github.com/repos/{repo}/releases?per_page=20")
+    rels = _http_json(f"https://api.github.com/repos/{repo}/releases?per_page=30")
     return [r for r in rels if not r.get("draft")]
 
 
+def _fetch_release_by_tag(repo: str, tag: str) -> dict:
+    qtag = urllib.parse.quote(tag, safe="")
+    try:
+        rel = _http_json(f"https://api.github.com/repos/{repo}/releases/tags/{qtag}")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise RuntimeError(f"Release tag '{tag}' not found in {repo}") from exc
+        raise
+    if not isinstance(rel, dict) or rel.get("draft"):
+        raise RuntimeError(f"Release tag '{tag}' is draft or unavailable in {repo}")
+    return rel
+
+
 def _pick_release(repo: str, channel: str, tag: str | None) -> dict:
+    if tag:
+        return _fetch_release_by_tag(repo, tag)
     rels = _fetch_releases(repo)
     if not rels:
         raise RuntimeError(f"No published releases found in {repo}")
-    if tag:
-        for r in rels:
-            if r["tag_name"] == tag:
-                return r
-        raise RuntimeError(f"Release tag '{tag}' not found in {repo}")
     if channel == "stable":
         for r in rels:
             if not r.get("prerelease"):
                 return r
         raise RuntimeError(f"No stable release found in {repo} (use --channel dev)")
-    return rels[0]
+    if channel == "dev":
+        for r in rels:
+            if r.get("prerelease"):
+                return r
+        raise RuntimeError(f"No dev prerelease found in {repo} (use --channel stable or --tag)")
+    raise RuntimeError(f"Unknown release channel '{channel}'")
+
+
+def _esp_ota_crc32(seq: int) -> int:
+    """Exact ESP-IDF esp_ota_select_entry_t CRC-32 (init=0, poly=0xEDB88320, xor=~0)."""
+    crc = 0
+    for b in struct.pack("<I", seq & 0xFFFFFFFF):
+        crc ^= b
+        for _ in range(8):
+            crc = ((crc >> 1) ^ 0xEDB88320) if (crc & 1) else (crc >> 1)
+    return (~crc) & 0xFFFFFFFF
+
+
+def _parse_esp_partitions(table_bytes: bytes) -> dict[str, dict]:
+    """Parse an ESP-IDF 4 KiB partition table and validate its MD5 block if present."""
+    if len(table_bytes) < 64:
+        raise RuntimeError("ESP partition table read is truncated")
+    parts: dict[str, dict] = {}
+    md5_hasher = hashlib.md5()
+    seen_entries = 0
+    for off in range(0, len(table_bytes), 32):
+        entry = table_bytes[off : off + 32]
+        if len(entry) < 32:
+            break
+        magic = entry[:2]
+        if magic == b"\xFF\xFF":
+            break
+        if magic == b"\xEB\xEB":
+            expected_md5 = entry[16:32]
+            if md5_hasher.digest() != expected_md5:
+                raise RuntimeError(
+                    "ESP partition table MD5 mismatch — refusing --mode app on unrecognized flash layout"
+                )
+            break
+        if magic != b"\xAA\x50":
+            raise RuntimeError(
+                f"Invalid ESP partition table entry magic 0x{magic.hex()} at +0x{off:x} — "
+                "use --mode merged for a clean install"
+            )
+        md5_hasher.update(entry)
+        seen_entries += 1
+        ptype, subtype, poff, psize = struct.unpack_from("<BBII", entry, 2)
+        name = entry[12:28].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        rec = {"name": name, "type": ptype, "subtype": subtype, "offset": poff, "size": psize}
+        parts[name] = rec
+        if ptype == 1 and subtype == 0:
+            parts.setdefault("__otadata__", rec)
+        elif ptype == 0 and subtype == 0x10:
+            parts.setdefault("__ota_0__", rec)
+        elif ptype == 0 and subtype == 0x11:
+            parts.setdefault("__ota_1__", rec)
+    if seen_entries == 0 or "__ota_0__" not in parts:
+        raise RuntimeError(
+            "ESP partition table at 0x8000 does not contain an ota_0 partition — "
+            "use --mode merged to install bootloader and partition table"
+        )
+    return parts
+
+
+def _select_esp_active_slot(parts: dict[str, dict], otadata_bytes: bytes | None) -> tuple[str, int, int]:
+    """Determine which OTA app slot (ota_0 or ota_1) the ESP-IDF bootloader will boot."""
+    ota_slots: list[tuple[str, dict]] = [("ota_0", parts["__ota_0__"])]
+    if "__ota_1__" in parts:
+        ota_slots.append(("ota_1", parts["__ota_1__"]))
+
+    if otadata_bytes is None:
+        slot_name, slot = ota_slots[0]
+        return slot_name, slot["offset"], slot["size"]
+
+    if len(otadata_bytes) < ESP_OTADATA_LEN:
+        raise RuntimeError(f"ESP otadata read too short ({len(otadata_bytes)} B < {ESP_OTADATA_LEN} B)")
+
+    valid_entries: list[tuple[int, int]] = []
+    all_erased = True
+    for sector_idx in (0, 1):
+        sec = otadata_bytes[sector_idx * 0x1000 : (sector_idx + 1) * 0x1000]
+        hdr = sec[:32]
+        if any(b != 0xFF for b in hdr):
+            all_erased = False
+        seq, _label, state, crc = struct.unpack_from("<I20sII", hdr, 0)
+        if seq in (0, 0xFFFFFFFF):
+            continue
+        if crc != _esp_ota_crc32(seq):
+            continue
+        if state in (
+            ESP_OTA_STATE_NEW,
+            ESP_OTA_STATE_PENDING_VERIFY,
+            ESP_OTA_STATE_VALID,
+            ESP_OTA_STATE_UNDEFINED,
+        ):
+            valid_entries.append((seq, sector_idx))
+
+    if valid_entries:
+        best_seq, _ = max(valid_entries, key=lambda x: x[0])
+        slot_idx = (best_seq - 1) % len(ota_slots)
+        slot_name, slot = ota_slots[slot_idx]
+        return slot_name, slot["offset"], slot["size"]
+
+    if all_erased:
+        slot_name, slot = ota_slots[0]
+        return slot_name, slot["offset"], slot["size"]
+
+    raise RuntimeError(
+        "ESP otadata partition contains unrecognized/invalid entries — refusing --mode app; "
+        "use --mode merged to reset bootloader/partition table cleanly"
+    )
+
+
+def _resolve_esp_app_target(
+    base_cmd: list[str], baud: int, app_size: int, tmp_dir: Path
+) -> tuple[str, int]:
+    """Read the connected ESP32 partition table + otadata to pick the active boot slot."""
+    pt_path = tmp_dir / "esp_part_table.bin"
+    subprocess.run(
+        [*base_cmd, "--baud", str(baud), "read_flash", hex(ESP_PART_TABLE_OFF), hex(ESP_PART_TABLE_LEN), str(pt_path)],
+        check=True,
+    )
+    parts = _parse_esp_partitions(pt_path.read_bytes())
+
+    otadata_bytes: bytes | None = None
+    otadata = parts.get("__otadata__")
+    if otadata is not None:
+        if otadata["size"] < ESP_OTADATA_LEN:
+            raise RuntimeError(f"ESP otadata partition size 0x{otadata['size']:x} is smaller than 0x2000")
+        od_path = tmp_dir / "esp_otadata.bin"
+        subprocess.run(
+            [*base_cmd, "--baud", str(baud), "read_flash", hex(otadata["offset"]), hex(ESP_OTADATA_LEN), str(od_path)],
+            check=True,
+        )
+        otadata_bytes = od_path.read_bytes()
+
+    slot_name, slot_off, slot_size = _select_esp_active_slot(parts, otadata_bytes)
+    if app_size > slot_size:
+        raise RuntimeError(
+            f"App image ({app_size:,} B) exceeds target {slot_name} partition size ({slot_size:,} B)"
+        )
+    return slot_name, slot_off
+
+
+def _read_uf2_info(drive: Path) -> str:
+    info_path = drive / "INFO_UF2.TXT"
+    if not info_path.is_file():
+        raise RuntimeError(f"UF2 path '{drive}' does not contain INFO_UF2.TXT")
+    return info_path.read_text(encoding="utf-8", errors="ignore")
+
+
+def _uf2_drive_summary(drive: Path) -> str:
+    try:
+        lines = _read_uf2_info(drive).splitlines()
+        model = next((ln.strip() for ln in lines if "Model:" in ln or "Board-ID:" in ln), "")
+        return f"{drive} ({model})" if model else str(drive)
+    except Exception:
+        return str(drive)
+
+
+def _check_uf2_drive_board(drive: Path, board: str, force: bool = False) -> tuple[bool, str]:
+    """Validate INFO_UF2.TXT against target nRF52840 board.
+
+    Returns (specific_match, info_text). Raises RuntimeError on incompatible MCU or conflicting board.
+    """
+    info_text = _read_uf2_info(drive)
+    low = info_text.lower()
+    if not force:
+        for foreign_mcu in ("rp2040", "rp2350", "esp32", "samd21", "samd51", "stm32"):
+            if foreign_mcu in low:
+                raise RuntimeError(
+                    f"UF2 drive {drive} reports non-nRF52840 target ({foreign_mcu}) in INFO_UF2.TXT"
+                )
+        if "nrf52840" not in low and "nrf52" not in low:
+            raise RuntimeError(
+                f"UF2 drive {drive} does not identify as nRF52840 in INFO_UF2.TXT "
+                "(pass --force to override)"
+            )
+
+    target_tokens = BOARDS[board].get("uf2_tokens", ())
+    specific_match = any(tok in low for tok in target_tokens)
+
+    if not force and not specific_match:
+        for other_board, ocfg in BOARDS.items():
+            if other_board == board or ocfg.get("kind") != "uf2":
+                continue
+            other_exclusive = [
+                tok for tok in ocfg.get("uf2_tokens", ()) if tok not in target_tokens
+            ]
+            if any(tok in low for tok in other_exclusive):
+                raise RuntimeError(
+                    f"UF2 drive {drive} looks like '{other_board}' rather than '{board}' "
+                    f"(INFO_UF2.TXT mismatch; pass --force to override)"
+                )
+    return specific_match, info_text
+
+
+def _select_uf2_drive(
+    board: str,
+    explicit_drive: str | None,
+    port: str | None,
+    force: bool = False,
+    timeout_s: float = 15.0,
+) -> Path:
+    """Unambiguously select and verify a UF2 bootloader target drive."""
+    if explicit_drive:
+        drive = Path(explicit_drive)
+        _check_uf2_drive_board(drive, board, force=force)
+        return drive
+
+    if port:
+        before = {d.resolve() for d in _find_uf2_drives()}
+        _touch_1200_baud(port)
+        deadline = time.time() + timeout_s
+        new_drives: list[Path] = []
+        while time.time() < deadline:
+            cur = _find_uf2_drives()
+            new_drives = [d for d in cur if d.resolve() not in before]
+            if new_drives:
+                break
+            time.sleep(0.5)
+        if not new_drives:
+            existing_msg = (
+                f" (ignored {len(before)} pre-existing UF2 drive(s); use --drive to select one explicitly)"
+                if before
+                else ""
+            )
+            raise RuntimeError(
+                f"No new UF2 bootloader drive appeared after 1200-baud touch on {port}{existing_msg}."
+            )
+        candidates = new_drives
+    else:
+        candidates = _find_uf2_drives()
+        if not candidates:
+            raise RuntimeError(
+                "No UF2 bootloader drive detected. Double-tap RST on the board (or pass --port for 1200-baud touch) and retry."
+            )
+
+    if len(candidates) == 1:
+        _check_uf2_drive_board(candidates[0], board, force=force)
+        return candidates[0]
+
+    # Multiple UF2 drives mounted: allow auto-selection ONLY if exactly one specifically matches `board`
+    # and does not conflict with other drives matching the same board.
+    specific_matches: list[Path] = []
+    for d in candidates:
+        try:
+            is_match, _ = _check_uf2_drive_board(d, board, force=force)
+            if is_match:
+                specific_matches.append(d)
+        except RuntimeError:
+            continue
+
+    if len(specific_matches) == 1:
+        return specific_matches[0]
+
+    listing = ", ".join(_uf2_drive_summary(d) for d in candidates)
+    raise RuntimeError(
+        f"Multiple UF2 drives detected ({listing}); cannot unambiguously select target for '{board}'. "
+        "Pass --drive <path> or --port <serial> to specify the exact board."
+    )
 
 
 def cmd_list(_args: argparse.Namespace) -> int:
@@ -177,6 +462,8 @@ def cmd_releases(args: argparse.Namespace) -> int:
     rels = _fetch_releases(args.repo)
     if args.channel == "stable":
         rels = [r for r in rels if not r.get("prerelease")]
+    elif args.channel == "dev":
+        rels = [r for r in rels if r.get("prerelease")]
     for r in rels[:15]:
         ch = "dev" if r.get("prerelease") else "stable"
         pub = (r.get("published_at") or "")[:10]
@@ -192,6 +479,14 @@ def cmd_install(args: argparse.Namespace) -> int:
     if args.role not in cfg["roles"]:
         raise SystemExit(f"Board '{board}' supports roles: {', '.join(cfg['roles'])}")
 
+    if cfg["kind"] == "esp" and args.erase and args.mode == "app":
+        raise SystemExit(
+            "Error: --erase cannot be combined with --mode app "
+            "(erasing flash removes bootloader and partition table; use --mode merged for a clean install)."
+        )
+    if cfg["kind"] == "uf2" and args.erase:
+        raise SystemExit("Error: --erase is only supported for ESP32 boards, not nRF52840 UF2 targets.")
+
     rel = _pick_release(args.repo, args.channel, args.tag)
     tag = rel["tag_name"]
     assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
@@ -199,10 +494,8 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     if cfg["kind"] == "esp":
         fname = f"{board}-{args.role}-merged.bin" if args.mode == "merged" else f"{board}-{args.role}.bin"
-        offset = "0x0" if args.mode == "merged" else "0x10000"
     else:
         fname = f"{board}-{args.role}.uf2"
-        offset = None
 
     if fname not in assets:
         raise RuntimeError(f"Asset '{fname}' not found in release {tag}")
@@ -250,31 +543,29 @@ def cmd_install(args: argparse.Namespace) -> int:
             base_cmd = [*esptool, "--chip", cfg["chip"]]
             if args.port:
                 base_cmd += ["--port", args.port]
-            if args.erase:
-                print("[INFO] Erasing entire ESP32 flash...")
-                subprocess.run([*base_cmd, "erase_flash"], check=True)
+            if args.mode == "merged":
+                offset = "0x0"
+                if args.erase:
+                    print("[INFO] Erasing entire ESP32 flash...")
+                    subprocess.run([*base_cmd, "erase_flash"], check=True)
+            else:
+                slot_name, slot_off = _resolve_esp_app_target(
+                    base_cmd, args.baud, fw_path.stat().st_size, td_p
+                )
+                offset = hex(slot_off)
+                print(f"[INFO] Active ESP OTA boot slot: {slot_name} @ {offset}")
             print(f"[INFO] Flashing {fname} to {offset}...")
             subprocess.run([*base_cmd, "--baud", str(args.baud), "write_flash", offset, str(fw_path)], check=True)
-            print("[OK] ESP32 flash complete!")
+            print(f"[OK] ESP32 flash complete! (target {offset}; verify booted version via serial CLI `ver`)")
             return 0
 
         # nRF52840 UF2 flow
-        drive = Path(args.drive) if args.drive else None
-        if drive is None:
-            drives = _find_uf2_drives()
-            if not drives and args.port:
-                _touch_1200_baud(args.port)
-                deadline = time.time() + 15.0
-                while time.time() < deadline:
-                    drives = _find_uf2_drives()
-                    if drives:
-                        break
-                    time.sleep(0.5)
-            if not drives:
-                raise RuntimeError(
-                    "No UF2 bootloader drive detected. Double-tap RST on the board (or pass --port for 1200-baud touch) and retry."
-                )
-            drive = drives[0]
+        drive = _select_uf2_drive(
+            board=board,
+            explicit_drive=args.drive,
+            port=args.port,
+            force=getattr(args, "force", False),
+        )
         dst_uf2 = drive / fname
         print(f"[INFO] Copying {fname} -> {dst_uf2} ...")
         shutil.copyfile(fw_path, dst_uf2)
@@ -328,8 +619,9 @@ def main() -> int:
     p.add_argument("--tag", default=None, help="Explicit GitHub release tag")
     p.add_argument("--port", default=None, help="Serial port (ESP32 esptool or nRF52 1200-baud touch)")
     p.add_argument("--drive", default=None, help="Explicit UF2 mount path (nRF52840)")
+    p.add_argument("--force", action="store_true", help="Override UF2 INFO_UF2.TXT board-model validation")
     p.add_argument("--mode", choices=("merged", "app"), default="merged",
-                   help="ESP32 mode: 'merged' (0x0 fresh install) or 'app' (0x10000 keep keys/settings)")
+                   help="ESP32 mode: 'merged' (0x0 fresh install) or 'app' (active OTA slot, keeps keys/settings)")
     p.add_argument("--erase", action="store_true", help="Erase entire ESP32 flash before writing")
     p.add_argument("--baud", type=int, default=921600, help="ESP32 flash baud rate (default 921600)")
     p.add_argument("--download-only", default=None, help="Save verified firmware to path without flashing")

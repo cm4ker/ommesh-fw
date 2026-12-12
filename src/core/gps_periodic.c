@@ -3,6 +3,11 @@
  * ============================================================================ */
 #include "mc_core.h"
 
+extern u8 g_ui_gps_valid __attribute__((weak));
+extern u8 g_comp_gps_en __attribute__((weak));
+extern u8 g_comp_gps_dirty __attribute__((weak));
+extern u8 g_comp_ts_dirty __attribute__((weak));
+
 #define GPS_FLAG_FIRST_FIX_DONE 0x01u
 #define GPS_FLAG_ONCE_ACTIVE    0x02u
 #define GPS_FLAG_SYNC_NEEDED    0x04u
@@ -147,6 +152,16 @@ u32 mc_v119_gps_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
         cfg->flags       |= GPS_FLAG_SYNC_NEEDED;
         cfg->win_start_ms = node->uptime_ms;
         cfg->fix_at_ms    = 0u;
+        {
+            u8 *ce = (u8 *)mc_weak_ptr(&g_comp_gps_en);
+            u8 *gv = (u8 *)mc_weak_ptr(&g_ui_gps_valid);
+            u8 *gd = (u8 *)mc_weak_ptr(&g_comp_gps_dirty);
+            u8 *td = (u8 *)mc_weak_ptr(&g_comp_ts_dirty);
+            if (ce) *ce = 1u;
+            if (gv && *gv == 0xFFu) *gv = 0u;
+            if (gd) *gd = 1u;
+            if (td) *td = 1u;
+        }
         mc_buf_puts(resp, resp_cap, &pos, "OK");
         return pos;
     }
@@ -155,6 +170,16 @@ u32 mc_v119_gps_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
         cfg->enabled = 0u;
         cfg->hw_on   = 0u;
         cfg->flags  &= (u8)~GPS_FLAG_ONCE_ACTIVE;
+        {
+            u8 *ce = (u8 *)mc_weak_ptr(&g_comp_gps_en);
+            u8 *gv = (u8 *)mc_weak_ptr(&g_ui_gps_valid);
+            u8 *gd = (u8 *)mc_weak_ptr(&g_comp_gps_dirty);
+            u8 *td = (u8 *)mc_weak_ptr(&g_comp_ts_dirty);
+            if (ce) *ce = 0u;
+            if (gv) *gv = 0xFFu;
+            if (gd) *gd = 1u;
+            if (td) *td = 1u;
+        }
         mc_buf_puts(resp, resp_cap, &pos, "OK");
         return pos;
     }
