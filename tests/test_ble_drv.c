@@ -736,6 +736,7 @@ extern void s3_hci_on_rx_from_ctrl(const u8 *data, u32 len);
 extern u32 hal_s3_ble_rearm_idle(void);
 extern u32 hal_s3_ble_link_info(void);
 extern volatile u32 g_s3_supervision_ms;
+extern volatile u32 g_s3_phase_stats[8];
 extern u32 hal_s3_ble_snapshot_bonds(const u8 **out_ptr, u32 *dirty);
 extern void hal_s3_ble_mark_bonds_dirty(void);
 
@@ -877,6 +878,30 @@ static const void *const rf_phy[] = {
     [0x190 / 4] = rf_write, [0x194 / 4] = rf_read_mask, [0x198 / 4] = rf_mask
 };
 const void *g_s3_phy_funs = rf_phy;
+
+extern u32 s3_ble_phase_budget(u32 ble, u32 boost, u32 connected);
+static u32 test_idle_sta, idle_checks;
+u32 mc_wifi_rt_idle_for_ble(void) {
+    ++idle_checks;
+    return test_idle_sta;
+}
+static void xtensa_test_idle_station_budget(void) {
+    for (u32 idle = 0u; idle <= 1u; ++idle) {
+        test_idle_sta = idle;
+        for (u32 bt = 0u; bt <= 1u; ++bt) {
+            idle_checks = 0u;
+            CHECK_EQ(s3_ble_phase_budget(bt,0u,0u),bt ? 47u : 32u,"preserve advertising budget");
+            CHECK_EQ(s3_ble_phase_budget(bt,1u,0u),bt ? 160u : 25u,"discovery boost before link");
+            CHECK_EQ(s3_ble_phase_budget(bt,1u,1u),bt ? 160u : 25u,"discovery boost after link");
+            CHECK_EQ(idle_checks,0u,"no STA query on advertising or discovery");
+            CHECK_EQ(s3_ble_phase_budget(bt,0u,1u),
+                     idle ? (bt ? 67u : 12u) : (bt ? 47u : 32u),"use idle STA grant only with link");
+            CHECK_EQ(idle_checks,1u,"reevaluate network demand");
+        }
+    }
+    test_idle_sta = 0u;
+    t_pass("S3 connected BLE budget follows idle STA and preserves discovery");
+}
 
 static void xtensa_test_rfpll_timeout(void) {
     mock_rf_ctrl = 0x41000000u;
@@ -1310,24 +1335,33 @@ static void xtensa_test_link_parameters(void) {
     s3_sim_reset();
     CHECK_EQ(hal_ble_start("T3S3",0,0,0,0),1u,"start test controller");
     wr_le16(conn+19,500);
+    wr_le16(conn+15,24);
+    wr_le16(conn+17,1);
     s3_hci_on_rx_from_ctrl(conn,sizeof(conn));
     CHECK_EQ(g_s3_supervision_ms,5000u,"legacy timeout in milliseconds");
+    CHECK_EQ(g_s3_phase_stats[0],24u,"legacy connection interval");
+    CHECK_EQ(g_s3_phase_stats[1],1u,"legacy connection latency");
     wr_le16(update+11,700);
+    wr_le16(update+7,320);
     s3_hci_on_rx_from_ctrl(update,sizeof(update));
     CHECK_EQ(g_s3_supervision_ms,5000u,"ignore foreign connection update");
     update[6]=1;
     update[4]=1;
     s3_hci_on_rx_from_ctrl(update,sizeof(update));
     CHECK_EQ(g_s3_supervision_ms,5000u,"ignore failed update");
+    CHECK_EQ(g_s3_phase_stats[0],24u,"ignore unconfirmed interval");
     update[4]=0;
     s3_hci_on_rx_from_ctrl(update,sizeof(update));
     CHECK_EQ(g_s3_supervision_ms,7000u,"new timeout replaces old");
+    CHECK_EQ(g_s3_phase_stats[0],320u,"update preserves both bytes");
     s3_hci_on_rx_from_ctrl(disc,sizeof(disc));
     CHECK_EQ(g_s3_supervision_ms,0u,"old timer cleared");
     CHECK_EQ(hal_s3_ble_link_info(),0u,"no stale diagnostics");
     wr_le16(enhanced+31,3200);
+    wr_le16(enhanced+27,36);
     s3_hci_on_rx_from_ctrl(enhanced,sizeof(enhanced));
     CHECK_EQ(g_s3_supervision_ms,32000u,"enhanced event includes two RPAs");
+    CHECK_EQ(g_s3_phase_stats[0],36u,"enhanced link interval");
     CHECK_EQ(hal_s3_ble_link_info() & 65535u,23u,"default MTU");
     s3_inject_acl_att(0x140,cccd,sizeof(cccd),0);
     CHECK_EQ(hal_ble_send_frame(reply,sizeof(reply)),0u,"no partial DEVICE_INFO");
@@ -1418,6 +1452,7 @@ void test_main(void) {
     rv32_test_1_start_names_and_bonds();
     rv32_test_2_l2cap_frag_att_nus_io_and_readv();
 #elif defined(ARCH_XTENSA)
+    xtensa_test_idle_station_budget();
     xtensa_test_rfpll_timeout();
     xtensa_test_1_start_conn_ltk_and_enc();
     xtensa_test_2_acl_frag_nus_io_disc_and_stop();

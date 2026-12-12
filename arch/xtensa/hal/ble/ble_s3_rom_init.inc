@@ -1365,7 +1365,8 @@ s3_ble_ctrl_poll:
     /* Two-phase TDM coexistence scheduler:
      *   - Wi-Fi OFF (g_s3_wifi_up == 0): hold Phase 1 (100% pristine BLE RF).
      *   - Wi-Fi ON  (g_s3_wifi_up != 0):
-     *     * Steady-state: 47ms BLE / 32ms Wi-Fi. With no LE connection,
+     *     * Steady-state: 47ms BLE / 32ms Wi-Fi. Use 67/12 for connected
+     *       LE with an idle Companion station. With no LE connection,
      *       allow longer Wi-Fi RX after Companion TCP or DHCP submissions.
      *     * GATT discovery boost (up to 3.5s on LE Connection Complete, cleared early on CCCD):
      *       160ms BLE / 25ms Wi-Fi (86% BLE for fast MTU+GATT while keeping Wi-Fi/MQTT alive!).
@@ -1400,21 +1401,28 @@ s3_ble_ctrl_poll:
     s32i    a12, a10, 0
 
 .Ltdm_chk_phase:
-    bnez    a7, .Ltdm_in_bt
-
-    /* Currently in Phase 0 (Wi-Fi): 32ms steady-state, 25ms during GATT boost (defer if TXQ0 busy) */
-    movi    a10, 32
-    beqz    a13, 1f
-    movi    a10, 25
+    /* Skip the policy check until even the shortest grant can end. */
+    movi    a10, 12
+    beqz    a7, 1f
+    movi    a10, 47
 1:  bltu    a9, a10, .Ltdm_done
+    movi    a12, g_s3_hci_conn_valid
+    l32i    a12, a12, 0
+    or      a4, a12, a13                  /* guard against RX extension */
+    mov     a11, a13
+    mov     a10, a7
+    call8   s3_ble_phase_budget
+    movi    a8, g_s3_coex_last_us
+    l32i    a9, a8, 0
+    sub     a9, a5, a9
+    bltu    a9, a10, .Ltdm_done
+    bnez    a7, .Ltdm_enter_wifi
+    mov     a12, a4
     /* Only defer the phase switch. Keep servicing the ROM scheduler.
      * callx8 preserves a5..a7, reload the phase timestamp pointer in a8. */
     .weak mc_wifi_rt_rx_hold
     movi    a4, mc_wifi_rt_rx_hold
     beqz    a4, .Ltdm_wifi_dma
-    movi    a12, g_s3_hci_conn_valid
-    l32i    a12, a12, 0
-    or      a12, a12, a13                  /* connected or GATT discovery boost */
     mov     a10, a5
     mov     a11, a9
     callx8  a4
@@ -1428,6 +1436,14 @@ s3_ble_ctrl_poll:
     bany    a11, a12, .Ltdm_done
 
 .Ltdm_enter_bt:
+    /* Count actual grants, including any hold for a busy TX descriptor. */
+    movi    a4, g_s3_phase_stats
+    l32i    a9, a8, 0
+    sub     a9, a5, a9
+    s32i    a9, a4, 8
+    l32i    a10, a4, 12
+    add     a10, a10, a9
+    s32i    a10, a4, 12
     /* Enter Phase 1 (Pristine BLE window — clear 0x60035084 bit 1 so Wi-Fi never steals T_IFS!) */
     s32i    a5, a8, 0
     movi    a7, 1
@@ -1447,12 +1463,21 @@ s3_ble_ctrl_poll:
     memw
     j       .Ltdm_done
 
-.Ltdm_in_bt:
-    /* Currently in Phase 1 (BLE): 47ms steady-state (79ms prime period), 160ms during GATT boost */
-    movi    a10, 47
-    beqz    a13, 1f
-    movi    a10, 160
-1:  bltu    a9, a10, .Ltdm_done
+.Ltdm_enter_wifi:
+    movi    a4, g_s3_phase_stats
+    s32i    a9, a4, 16
+    l32i    a11, a4, 20
+    add     a11, a11, a9
+    s32i    a11, a4, 20
+    l32i    a11, a4, 24
+    addi    a11, a11, 1
+    s32i    a11, a4, 24
+    movi    a11, 67
+    bne     a10, a11, 1f
+    l32i    a11, a4, 28
+    addi    a11, a11, 1
+    s32i    a11, a4, 28
+1:
     /* Enter Phase 0 (Pristine Wi-Fi window — mute BLE TX via PTI=0 + WLCOEX=1!) */
     s32i    a5, a8, 0
     movi    a7, 0

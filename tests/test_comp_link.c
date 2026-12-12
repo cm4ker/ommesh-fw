@@ -4,6 +4,7 @@
 #include "../src/app/app_companion.c"
 
 volatile u32 g_s3_link_epoch, g_s3_supervision_ms;
+volatile u32 g_s3_phase_stats[8], g_s3_rf_track_ms, g_s3_rf_track_timeouts;
 volatile u32 g_s3_att_diag[3] = { 1u, 0x00f70205u, 0x00000116u };
 const u8 g_board_cfg[128] = { [BCFG_OFF_BOARD_ID] = BOARD_HELTEC_V4 };
 static u32 link, room, sent, size, serial_n;
@@ -151,6 +152,12 @@ int test_main(void) {
     CHECK_EQ(app_tcp_inbox_depth(), 1u, "WMSG does not consume any messages");
     CHECK_MEM(serial+7u+18u*9u, "00000003", 8u, "WMSG counts all three BLE sync attempts");
     CHECK_MEM(serial+7u+19u*9u, "00000000", 8u, "BLE pulls are not USB sync requests");
+    g_s3_phase_stats[0] = 24u;
+    g_s3_phase_stats[7] = 125u;
+    comp_report_wifi_serial(5u);
+    CHECK_EQ(serial_n, 188u, "20 COEX words");
+    CHECK_MEM(serial, "[COEX] 00000001 00000018 ", 25u, "COEX interval in units of 1.25ms");
+    CHECK_MEM(serial+7u+8u*9u, "0000007d", 8u, "COEX preferred grant count");
     t_pass("S3 USB LINK diagnostic layout");
     return 0;
 }

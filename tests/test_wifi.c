@@ -8,6 +8,9 @@
  *      timefetch, ESP-NOW bridge, CLI/Prefs)
  * ============================================================================ */
 #include "test_harness.h"
+#if defined(ARCH_XTENSA)
+#include "../src/include/mc_ota.h"
+#endif
 
 /* --- Part 1: WPA2 Crypto prototypes --- */
 extern void mc_sha1(const u8 *data, u32 len, u8 *out20);
@@ -165,6 +168,20 @@ static u32 g_wifi_ota_calls = 0;
 static u32 g_test_txq_busy, g_test_txq_ticket, g_test_wmac_resets;
 u32 g_s3_ble_running, g_s3_coex_phase;
 extern u32 mc_wifi_rt_rx_hold(u32 now, u32 phase_age, u32 connected);
+extern u32 mc_wifi_rt_idle_for_ble(void);
+extern u32 mc_wifi_rt_start_tcp_ota(u32 now_ms);
+extern u32 mc_wifi_rt_fwfetch_progress(u32 *done, u32 *total);
+static void test_s3_idle_for_ble(void *node);
+u32 g_ui_ota_state;
+static u32 g_test_fw_pending;
+u32 mc_fwstore_take_pending_fetch(FwFetchJob *out) {
+    if (!g_test_fw_pending) return 0u;
+    g_test_fw_pending = 0u;
+    memset(out, 0, sizeof(*out));
+    /* A LAN target without an ARP entry holds the fetch before TCP. */
+    memcpy(out->server, "192.168.4.99", sizeof("192.168.4.99"));
+    return 1u;
+}
 static u32 g_test_wifi_channel, g_test_init_fail, g_test_init_calls;
 static u8 g_test_nonce_seed;
 static u32 g_test_noise_before, g_test_revoke_grant;
@@ -2148,6 +2165,7 @@ static void test_wifi_apps(void) {
             g_hal_rx_len = g_hal_tx_qn = 0u;
             t_pass("S3 unicast DHCP after DMA retries and TCP only after binding");
         }
+        test_s3_idle_for_ble(test_comp_node);
 #endif
     }
 
@@ -2312,6 +2330,97 @@ static void test_s3_coex_window(void) {
 
 extern u8 g_rptr_wifi_ssid[], g_rptr_wifi_pwd[];
 extern u32 g_rptr_wifi_en;
+
+static void test_s3_idle_for_ble(void *node) {
+    const u32 now = 300000u, ip = 0x0204A8C0u, gw = 0x0104A8C0u;
+    mc_wifi_rt_stop();
+    mc_wifi_rt_set_node(NULL);
+    g_hal_rx_len = g_hal_tx_qn = g_s3_coex_phase = 0u;
+    g_s3_ble_running = 1u;
+    test_set_wifi_app_rs(0u);
+    CHECK_EQ(mc_wifi_rt_start_sta(g_rptr_wifi_ssid, 8u, g_rptr_wifi_pwd, 0u), 0u, "idle STA startup");
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "scan needs normal window");
+    g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+    g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+    wr_le32(g_wifi_net + NET_OFF_IP, ip);
+    wr_le32(g_wifi_net + NET_OFF_MASK, 0x00FFFFFFu);
+    wr_le32(g_wifi_net + NET_OFF_GW, gw);
+    wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, gw);
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "gateway ARP outstanding");
+    wr_le32(g_wifi_net + NET_OFF_ARP_TBL + ARP_ENT_IP, gw);
+    g_wifi_net[NET_OFF_ARP_TBL + ARP_ENT_VALID] = 1u;
+    g_test_noise_before = 1u;
+    mc_wifi_rt_poll(now);
+    CHECK_EQ(g_test_noise_before, 0u, "idle Wi-Fi still processes beacons");
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 1u, "bound STA with listener can yield to LE");
+    g_rptr_wifi_en = 0u;
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "disabled Wi-Fi excluded");
+    g_rptr_wifi_en = 1u;
+    g_wifi_mac[WIFI_OFF_MODE] = WIFI_MODE_AP;
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "AP excluded");
+    g_wifi_mac[WIFI_OFF_MODE] = WIFI_MODE_STA;
+    g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_AUTH;
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "reassociation despite old IP");
+    g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+    g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_REQUEST;
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "DHCP awaiting ACK despite old IP");
+    g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+    wr_le32(g_wifi_net + NET_OFF_IP, 0u);
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "no address");
+    wr_le32(g_wifi_net + NET_OFF_IP, ip);
+    g_wifi_net[NET_OFF_DNS_STATUS] = 1u;
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "outstanding DNS with cached IP");
+    g_wifi_net[NET_OFF_DNS_STATUS] = 2u;
+    test_set_wifi_app_rs(1u);
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "available RS access needs normal Wi-Fi");
+    test_set_wifi_app_rs(0u);
+    CHECK_EQ(mc_wifi_rt_grant_companion("192.168.4.3"), 1u, "temporary access granted");
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "pending temporary access");
+    CHECK_EQ(mc_wifi_rt_grant_companion("off"), 1u, "temporary access revoked");
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 1u, "idle after revocation");
+    for (u32 i = 0u; i < TCPSOCK_MAX; ++i) {
+        u8 *st = g_wifi_net + NET_OFF_SOCKS + i * TCPSOCK_SIZE + TCP_OFF_STATE;
+        u8 old = *st;
+        for (u32 s = TCP_ST_SYN_SENT; s <= TCP_ST_CLOSE_WAIT; ++s) {
+            *st = (u8)s;
+            CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "all live TCP states keep normal Wi-Fi");
+        }
+        *st = old;
+    }
+    g_wifi_app[WAPP_OFF_OTA_ACTIVE] = 1u;
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "Wi-Fi OTA in progress");
+    g_wifi_app[WAPP_OFF_OTA_ACTIVE] = 0u;
+    g_ui_ota_state = OTA_UI_RECEIVING;
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "OTA session in progress");
+    g_ui_ota_state = OTA_UI_IDLE;
+    g_test_fw_pending = 1u;
+    mc_wifi_rt_poll(now + 1u);
+    CHECK_EQ(mc_wifi_rt_fwfetch_progress(NULL, NULL), 1u, "firmware fetch waiting for ARP");
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "pending fetch before opening a socket");
+    mc_wifi_rt_poll(now + 5001u);
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 1u, "idle after firmware ARP timeout");
+    mc_wifi_rt_set_node(node);
+    mc_wifi_rt_poll(now + 5002u);
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "initial SNTP reply pending");
+    g_s3_coex_phase = 1u;
+    mc_wifi_rt_poll(now + 7001u);
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "SNTP receives its full retry interval");
+    mc_wifi_rt_poll(now + 7002u);
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 1u, "expired SNTP wait does not pin Wi-Fi");
+    g_s3_coex_phase = 0u;
+    mc_wifi_rt_set_node(NULL);
+    const u8 nonce[8] = {0};
+    CHECK_EQ(mc_wifi_rt_timefetch_start(nonce, "nw.ommesh.ru"), 1u, "queue HTTP TimeFetch");
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "queued TimeFetch before TCP");
+    g_wifi_app[WAPP_OFF_TF_STATE] = 0u;
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 1u, "idle again after TimeFetch cancellation");
+    CHECK_EQ(mc_wifi_rt_start_tcp_ota(now + 7002u), ip, "open TCP OTA window");
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "TCP OTA waiting for client");
+    mc_wifi_rt_stop();
+    CHECK_EQ(mc_wifi_rt_idle_for_ble(), 0u, "stopped Wi-Fi excluded");
+    g_hal_rx_len = g_hal_tx_qn = g_s3_ble_running = 0u;
+    t_pass("S3 short Wi-Fi window only for an idle bound Companion STA");
+}
 extern u32 mc_wifi_rt_is_active(void);
 
 static void test_s3_pmk_restart(void) {

@@ -16,3 +16,4 @@
 #define S3_RFPLL_I2CRD  mock_rf_i2crd
 #include "../arch/xtensa/hal/ble/ble_s3_rf_freq.inc"
 #include "../arch/xtensa/hal/ble/ble_s3_hci.inc"
+    .globl s3_ble_phase_budget

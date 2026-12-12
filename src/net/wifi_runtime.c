@@ -2264,6 +2264,38 @@ static u32 wrt_rs_companion_station(void) {
 }
 
 #if defined(ARCH_XTENSA)
+/* A shorter periodic Wi-Fi window is safe only for an idle Companion STA.
+ * The BLE scheduler checks the live LE handle, discovery boost and DMA.
+ * Do not change the grant or consume a pending job from this predicate. */
+u32 mc_wifi_rt_idle_for_ble(void) {
+    if (!wrt_rs_companion_station() || !g_rptr_wifi_en || !g_rptr_wifi_ssid[0] ||
+        !mc_wifi_rt_get_ip() || g_wifi_ps_asleep || g_s3_restart_pending ||
+        g_sta_retry_wait || g_sta_m4_len || g_sta_dhcp_started || g_sta_dhcp_requeue ||
+        g_cli_prefs.wifi_app_rs || g_wifi_app_peer || g_wifi_app_grant_pending ||
+        g_capp_count || g_wifi_comp_rx_len || g_wifi_comp_discard ||
+        g_wifi_app.tf_state || g_wifi_sntp_http_inflight ||
+        !mc_wifi_rt_ble_recovery_safe(g_wifi_app_clock)) return 0u;
+    extern u32 g_ui_ota_state __attribute__((weak));
+    const u32 *ota = (const u32 *)mc_weak_ptr(&g_ui_ota_state);
+    if (ota && *ota) return 0u;
+    for (u32 i = 0u; i < TCPSOCK_MAX; ++i) {
+        u8 state = g_wifi_net.socks[i].state;
+        if (state != TCP_ST_CLOSED && state != TCP_ST_LISTEN) return 0u;
+    }
+    if (!g_wifi_net.dns_result || g_wifi_net.dns_status == 1u ||
+        (g_wifi_net.gw && !mc_net_arp_lookup(&g_wifi_net, g_wifi_net.gw))) return 0u;
+    /* Initial SNTP uses the DNS retry clock. A later refresh uses its
+     * own clock. Give replies the normal 2 s retry interval, including
+     * when the clock is already set and the server is unreachable. */
+    if (g_wifi_node_ptr &&
+        ((!g_wifi_net.sntp_epoch && (!g_wifi_sntp_tries ||
+          (u32)(g_wifi_app_clock - g_wifi_dns_ms) < 2000u)) ||
+         (g_wifi_sntp_ms && (u32)(g_wifi_app_clock - g_wifi_sntp_ms) < 2000u))) return 0u;
+    return 1u;
+}
+#endif
+
+#if defined(ARCH_XTENSA)
 /* Only the clear outer 802.11 frame carrying a WPA2-CCMP pairwise
  * M3 is eligible. Reuse MAC validation without consuming a CCMP PN.
  * This is called after normal RX and only for a consumed M3 or a

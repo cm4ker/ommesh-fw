@@ -86,6 +86,8 @@ g_s3_bonds_dirty:       .space 4        /* 1 -> new/updated bond ready to persis
 g_s3_hci_rx_cnt:        .space 4        /* Diagnostic counter: C2H packets seen */
     .globl g_s3_supervision_ms
 g_s3_supervision_ms:    .space 4        /* Active link only, 0 = unknown */
+    .globl g_s3_phase_stats
+g_s3_phase_stats:       .space 32       /* Last LE interval/latency, grant observations */
     .globl g_s3_link_epoch
 g_s3_link_epoch:        .space 4        /* Never reset by a controller restart */
     .globl g_s3_att_diag
@@ -96,6 +98,7 @@ g_s3_last_disc_reason:  .space 4        /* Persistent last HCI Disconnect reason
 g_s3_smp_trace:         .space 4        /* Diagnostic: [smp_rx|smp_tx<<8|flags<<16] */
 g_s3_hci_log_idx:       .space 4        /* Ring index into 16-entry compact HCI/ACL log */
 g_s3_hci_log:           .space 64       /* 16 x 4B entries */
+    .globl g_s3_rf_track_ms
 g_s3_rf_track_ms:       .space 4        /* Last s3_bt_track_rfpll() timestamp */
     .globl g_ui_ble_pin
 g_ui_ble_pin:           .space 4        /* Live 6-digit passkey for scr_ble_pin */
@@ -1139,6 +1142,20 @@ s3_hci_on_rx_from_ctrl:
     .align 4
 _s3_supervision:
     entry   sp, 16
+    /* All three callers provide a validated legacy, enhanced or update
+     * event. Preserve last negotiated values across a controller reset. */
+    addi    a6, a2, -4
+    movi    a7, g_s3_phase_stats
+    l8ui    a4, a6, 0
+    l8ui    a5, a6, 1
+    slli    a5, a5, 8
+    or      a4, a4, a5
+    s32i    a4, a7, 0
+    l8ui    a4, a6, 2
+    l8ui    a5, a6, 3
+    slli    a5, a5, 8
+    or      a4, a4, a5
+    s32i    a4, a7, 4
     l8ui    a4, a2, 0
     l8ui    a5, a2, 1
     slli    a5, a5, 8
@@ -1834,6 +1851,39 @@ hal_s3_ble_diag_coex:
     s32i    a5, a2, 24
     retw.n
     .size hal_s3_ble_diag_coex, .-hal_s3_ble_diag_coex
+    .popsection
+
+/* a2 = BLE phase, a3 = GATT boost, a4 = LE connected. Return minimum
+ * phase time in milliseconds. Wi-Fi still gets service each 79 ms cycle.
+ * The caller separately checks TX DMA before leaving the Wi-Fi phase. */
+    .pushsection .text.s3_ble_phase_budget, "ax", @progbits
+    .align 4
+    .literal_position
+    .weak mc_wifi_rt_idle_for_ble
+    .type s3_ble_phase_budget, @function
+s3_ble_phase_budget:
+    entry   sp, 32
+    beqz    a3, .Lbudget_normal
+    movi    a5, 25
+    beqz    a2, .Lbudget_ret
+    movi    a5, 160
+    j       .Lbudget_ret
+.Lbudget_normal:
+    movi    a5, 32
+    beqz    a2, 1f
+    movi    a5, 47
+1:  beqz    a4, .Lbudget_ret
+    movi    a8, mc_wifi_rt_idle_for_ble
+    beqz    a8, .Lbudget_ret
+    callx8  a8
+    beqz    a10, .Lbudget_ret
+    movi    a5, 12
+    beqz    a2, .Lbudget_ret
+    movi    a5, 67
+.Lbudget_ret:
+    mov     a2, a5
+    retw.n
+    .size s3_ble_phase_budget, .-s3_ble_phase_budget
     .popsection
 
 /* void hal_ble_log(u32 *out16=a2)

@@ -2086,7 +2086,26 @@ static void comp_report_wifi_serial(u32 link) {
     u32 count = link ? 20u : 16u;
     u8 out[7u + 20u * 9u + 2u];
     u32 pos = 7u;
-    if (link == 4u) {
+    if (link == 5u) {
+        extern volatile u32 g_s3_phase_stats[8], g_s3_rf_track_ms;
+        extern volatile u32 g_s3_rf_track_timeouts;
+        /* Last negotiated interval (1.25 ms units) and latency, last and
+         * total durations (ms) per radio, all and BLE-favoured grants. */
+        words[0] = 1u;
+        for (u32 i = 0u; i < 8u; ++i) words[1u+i] = g_s3_phase_stats[i];
+        words[9] = g_s3_rf_track_ms;
+        words[10] = g_s3_rf_track_timeouts;
+        words[11] = g_comp_ble_restarts;
+        words[12] = g_comp_ble_rearms;
+        words[13] = g_comp_ble_last_recovery;
+        words[14] = g_comp_ble_recovery.last_progress_ms;
+        words[15] = g_comp_ble_recovery.last_irq_ms;
+        words[16] = g_s3_link_epoch;
+        words[17] = g_s3_supervision_ms;
+        words[18] = hal_s3_ble_link_info();
+        words[19] = g_comp_ble_irq_before_recovery;
+        memcpy(out, "[COEX] ", 7u);
+    } else if (link == 4u) {
         mc_wifi_rt_inbox_diag(words);
         memcpy(words + 15u, g_inbox_events, sizeof(g_inbox_events));
         memcpy(out, "[WMSG] ", 7u);
@@ -2202,6 +2221,10 @@ static void comp_poll_serial(u32 now_ms) {
                         }
                         if (mc_str_eq(g_line_buf, n, "$OMMESH,WMSG")) {
                             comp_report_wifi_serial(4u);
+                            return;
+                        }
+                        if (mc_str_eq(g_line_buf, n, "$OMMESH,COEX")) {
+                            comp_report_wifi_serial(5u);
                             return;
                         }
 #endif
