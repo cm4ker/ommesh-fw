@@ -246,7 +246,15 @@ static u32 mt_activate(void *c, u32 sz, u32 allow_no_rb) {
     (void)c; (void)allow_no_rb; g_activated_size = sz; return OTA_ERR_OK;
 }
 static u32 mt_rcap(void *c) { (void)c; return sizeof(g_running); }
+#if defined(ARCH_XTENSA)
+static u32 running_reads, fail_running_read;
+extern void mc_ota_prime_running_info(void *session);
+#endif
 static u32 mt_rread(void *c, u32 off, u8 *b, u32 len) {
+#if defined(ARCH_XTENSA)
+    ++running_reads;
+    if (fail_running_read) return 0u;
+#endif
     (void)c; if (off + len > sizeof(g_running)) return 0;
     memcpy(b, g_running + off, len); return 1;
 }
@@ -454,6 +462,45 @@ int test_main(void) {
     t_pass("inplace_plan_install_and_reverse");
 
     /* 6. OTA 0xF0..0xF6 state machine (INFO, BEGIN, DATA + CRC, STATUS, COMMIT) */
+#if defined(ARCH_XTENSA)
+    {
+        OtaVtable esp = g_vt;
+        esp.format_type = 0u;
+        memset(g_running, 0, sizeof(g_running));
+        g_running[0] = 0xe9u;
+        g_running[1] = 1u;
+        g_running[23] = 1u;
+        wr_le32(g_running + 28u, 32u);
+        u8 before[72], after[72], expected[32];
+        mc_sha256(g_running, 112u, expected);
+        mc_ota_init(g_ota_sess, &esp, 0);
+        u32 n = mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_INFO, NULL, 0, before, sizeof(before));
+        CHECK(n >= 26u && rd_le32(before + n - 20u) == 112u, "ESP image includes appended hash");
+        CHECK_MEM(before + n - 16u, expected, 8u, "ESP full-image prefix");
+        running_reads = 0u;
+        mc_ota_prime_running_info(g_ota_sess);
+        CHECK(running_reads > 0u, "boot reads active image");
+        running_reads = 0u;
+        for (u32 i = 0u; i < 16u; ++i) {
+            CHECK_EQ(mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_INFO, NULL, 0, after, sizeof(after)),
+                     n, "unchanged INFO size");
+            CHECK_MEM(after, before, n, "unchanged INFO bytes");
+        }
+        CHECK_EQ(running_reads, 0u, "no flash reads for repeated metadata");
+        mc_ota_init(g_ota_sess, &esp, 0);
+        g_running[36] ^= 1u;
+        fail_running_read = 1u;
+        mc_ota_prime_running_info(g_ota_sess);
+        fail_running_read = 0u;
+        running_reads = 0u;
+        CHECK_EQ(mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_INFO, NULL, 0, after, sizeof(after)),
+                 n, "INFO recovers after failed boot probe");
+        CHECK(running_reads > 0u, "new session never reuses prior image");
+        mc_sha256(g_running, 112u, expected);
+        CHECK_MEM(after + n - 16u, expected, 8u, "new image prefix");
+        t_pass("S3 OTA_INFO avoids repeated flash scans only after successful boot probe");
+    }
+#endif
     memset(g_stage, 0xFF, sizeof(g_stage));
     memset(g_running, 0xAA, sizeof(g_running));
     g_activated_size = 0;

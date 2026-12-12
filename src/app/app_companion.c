@@ -2835,6 +2835,13 @@ static void comp_boot_init(void) {
     comp_refresh_ui(0u);
     mc_fwstate_confirm(g_fw_st);
     hal_esp_ota_confirm();
+    /* One metadata scan before starting either radio. The active OTA
+     * partition on bare-metal S3 is immutable until the next boot. */
+    if (!g_esp_sim_flash_ptr) {
+        hal_wdt_feed();
+        mc_ota_prime_running_info(g_ota_sess);
+        hal_wdt_feed();
+    }
 #endif
 
     comp_esp_start_ble();

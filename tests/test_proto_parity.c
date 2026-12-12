@@ -67,6 +67,7 @@ extern u32  mc_fwpull_poll(void *node, void *ota_sess, u32 now_ms, void *out_tx_
 extern u32  mc_fwpull_rx_response(void *node, void *ota_sess, const void *pkt, u32 now_ms);
 extern u32  mc_fwpull_format_status(u8 *out, u32 cap);
 extern u32  mc_fwpull_is_ready(void);
+extern u32  mc_fwpull_transfer_busy(void);
 
 extern void mc_stats_reset(void *node);
 extern void mc_stats_note_rx_radio(i16 rssi_dbm, i8 snr_x4, u32 air_ms);
@@ -2367,6 +2368,26 @@ static void t16_run_lora_pull(u8 *client_node, u8 is_rptr, u8 board, u8 role,
     mc_fwstore_sync(0u, "nw.ommesh.ru", 10u); /* client has no Wi-Fi -> forces LoRa 0x1C/0x1D */
     wr_le32(client_node + NODE_OFF_UPTIME_MS, now_ms);
     mc_fwpull_init(now_ms, is_rptr);
+#if defined(ARCH_XTENSA)
+    if (!is_rptr && scenario == T16_MANUAL) {
+        /* Offline with a configured STA enters the 20 s Wi-Fi grace
+         * period, before any fetch job has been submitted. */
+        extern u32 g_rptr_wifi_en;
+        extern u8 g_rptr_wifi_ssid[];
+        u32 old_en = g_rptr_wifi_en;
+        u8 old_ssid = g_rptr_wifi_ssid[0];
+        g_rptr_wifi_en = 1u;
+        g_rptr_wifi_ssid[0] = 'T';
+        CHECK_EQ(mc_fwpull_trigger(client_node, t_ota_sess, now_ms, 0u), 1u, "t16_wait_wifi_trigger");
+        u8 status[64];
+        u32 len = mc_fwpull_format_status(status, sizeof(status));
+        CHECK(len >= 16u && !memcmp(status, "waiting for wifi", 16u), "t16_wait_wifi_entered");
+        CHECK_EQ(mc_fwpull_transfer_busy(), 0u, "t16_wait_wifi_allows_ble_recovery");
+        g_rptr_wifi_ssid[0] = old_ssid;
+        g_rptr_wifi_en = old_en;
+        mc_fwpull_init(now_ms, is_rptr);
+    }
+#endif
     if (scenario <= T16_MANUAL || scenario == T16_FLASH_FAIL || scenario == T16_MANUAL_OFF) {
         mc_repeater_cli(client_node, (const u8 *)"fw update", 9u, t_out, 64u);
         CHECK(memcmp(t_out, "OK", 2u) == 0, "t16_update_cli");
@@ -2395,7 +2416,16 @@ static void t16_run_lora_pull(u8 *client_node, u8 is_rptr, u8 board, u8 role,
         mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
         if (mc_fwpull_poll(client_node, t_ota_sess, now_ms, t_pkt1)) {
             lora_pkts++;
+            if (lora_pkts == 1u && !is_rptr) {
+#if defined(ARCH_XTENSA)
+                CHECK_EQ(mc_fwpull_transfer_busy(), 0u, "t16_metadata_query_allows_ble_recovery");
+#else
+                CHECK_EQ(mc_fwpull_transfer_busy(), 1u, "t16_other_arch_query_unchanged");
+#endif
+            }
             if (scenario == T16_RESUME && t16_stage_writes && pauses < 2u) {
+                CHECK_EQ(mc_fwpull_transfer_busy(), 1u,
+                         pauses ? "t16_resumed_query_protected" : "t16_piece_transfer_protected");
                 paused = 0u;
                 continue;
             }
@@ -2561,6 +2591,7 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
             mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
             T16FwFetchJob job;
             if (!fetched && mc_fwstore_take_pending_fetch(&job)) {
+                CHECK_EQ(mc_fwpull_transfer_busy(), 1u, "t16d_wifi_fetch_protected");
                 memcpy(t16_fwcache + job.flash_addr, mcfd, mcfd_len);
                 mc_fwstore_complete_fetch(&job, mcfd_len, t_udivmod(now_ms, 1000u, 0));
                 fetched = 1u;
@@ -2570,6 +2601,7 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
         CHECK_EQ(t16_activated_sz, 0u, "t16d_check_no_auto_activate");
         CHECK_EQ((rd_le16(t_node_b + NODE_OFF_FLAGS) & 0x0200u), 0u, "t16d_check_no_auto_reboot");
         CHECK_EQ(mc_fwpull_is_ready(), 1u, "t16d_check_is_ready");
+        CHECK_EQ(mc_fwpull_transfer_busy(), 1u, "t16d_staged_image_protected");
         CHECK_EQ(g_ui_ota_done, mcfd_len, "t16d_check_progress_100");
         CHECK_EQ(g_ui_ota_total, mcfd_len, "t16d_check_total_full");
         CHECK_EQ(g_ui_ota_state, OTA_UI_PROMPT, "t16d_check_ui_prompt");
@@ -2606,6 +2638,7 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
         wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
         mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
         CHECK_EQ(g_ui_ota_state, OTA_UI_VERIFYING, "t16d_ui_accept_verifying");
+        CHECK_EQ(mc_fwpull_transfer_busy(), 1u, "t16d_commit_delay_protected");
         CHECK_EQ(t16_activated_sz, 0u, "t16d_ui_accept_deferred");
         now_ms += 1600u;
         wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
