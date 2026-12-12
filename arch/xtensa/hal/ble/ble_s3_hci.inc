@@ -40,6 +40,7 @@
 .equ S3_BLE_OFF_LTK,            220
 .equ S3_BLE_OFF_RX_LEN,         252
 .equ S3_BLE_OFF_RX_BUF,         256
+.equ S3_BLE_OFF_PREP_LEN,       612
 .equ S3_BLE_OFF_BONDS,          436
 .equ S3_BLE_HOST_SIZE,          640
 
@@ -578,6 +579,7 @@ s3_hci_on_rx_from_ctrl:
     s8i     a5, a4, S3_BLE_OFF_SMP_STAGE
     s8i     a5, a4, S3_BLE_OFF_SMP_ROUND
     s32i    a5, a4, S3_BLE_OFF_RX_LEN
+    s32i    a5, a4, S3_BLE_OFF_PREP_LEN
 
     /* Set peer address (sets BLE_OFF_KEYED=1 if bonded) */
     l8ui    a11, a2, 8
@@ -717,6 +719,7 @@ s3_hci_on_rx_from_ctrl:
 
     movi    a5, g_s3_ble_host
     s8i     a4, a5, BLE_OFF_AUTH
+    s32i    a4, a5, S3_BLE_OFF_PREP_LEN
     s8i     a4, a5, BLE_OFF_KEYED
     s16i    a4, a5, BLE_OFF_CCCD
     s8i     a4, a5, S3_BLE_OFF_SMP_STAGE
@@ -762,6 +765,9 @@ s3_hci_on_rx_from_ctrl:
 .Lenc_auth:
     s8i     a7, a6, BLE_OFF_AUTH
     movi    a7, 0
+    bnez    a5, 1f
+    s32i    a7, a6, S3_BLE_OFF_PREP_LEN
+1:
     s8i     a7, a6, BLE_OFF_KEYED
     beqz    a5, .Lhrx_ret
     movi    a6, g_s3_smp_trace; l32i a8, a6, 0; movi a9, 0x00100000; or a8, a8, a9; s32i a8, a6, 0
@@ -994,6 +1000,29 @@ s3_hci_on_rx_from_ctrl:
     or      a5, a5, a7
     s32i    a5, a6, 8
 .Latt_send:
+    /* Refuse a write before acknowledging it if the RX ring is full.
+       The receive callback is the sole producer of this ring. */
+    movi    a4, g_s3_ble_host
+    l32i    a5, a4, S3_BLE_OFF_RX_LEN
+    beqz    a5, .Latt_submit
+    movi    a6, g_s3_rxq_count
+    l32i    a6, a6, 0
+    bltui   a6, S3_RXQ_SLOTS, .Latt_submit
+    movi    a5, 0
+    s32i    a5, a4, S3_BLE_OFF_RX_LEN
+    movi    a4, g_s3_l2_tx_buf
+    movi    a6, 1                    /* ATT Error Response */
+    s8i     a6, a4, 0
+    movi    a6, g_s3_l2_rx_buf
+    l8ui    a6, a6, 0
+    s8i     a6, a4, 1
+    movi    a6, 9                    /* NUS RX */
+    s8i     a6, a4, 2
+    s8i     a5, a4, 3
+    movi    a6, 0x11                 /* Insufficient Resources */
+    s8i     a6, a4, 4
+    movi    a10, 5
+.Latt_submit:
     mov     a12, a10                /* rsp_len */
     movi    a10, 4                  /* CID = ATT */
     movi    a11, g_s3_l2_tx_buf

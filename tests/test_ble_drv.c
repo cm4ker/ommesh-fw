@@ -1334,15 +1334,15 @@ static void xtensa_test_link_parameters(void) {
     CHECK_EQ(hal_s3_ble_link_info() >> 24,0u,"short MTU does not poison queue");
     extern volatile u32 g_s3_att_diag[3];
     u32 before = g_s3_att_diag[0], unsupported = g_s3_att_diag[2] >> 8;
-    const u8 prepare[] = { 0x16, 9, 0, 0, 0, 1, 0 };
-    s3_inject_acl_att(0x140,prepare,sizeof(prepare),0);
-    CHECK_EQ(g_s3_att_diag[2], ((unsupported+1u)<<8)|0x16u, "unsupported long write recorded");
+    const u8 unknown[] = { 0x20, 9, 0 };
+    s3_inject_acl_att(0x140,unknown,sizeof(unknown),0);
+    CHECK_EQ(g_s3_att_diag[2], ((unsupported+1u)<<8)|0x20u, "unsupported request recorded");
     s3_inject_acl_att(0x140,mtu,sizeof(mtu),0);
     CHECK_EQ(g_s3_att_diag[0], before+1u, "one MTU response built");
     CHECK_EQ(g_s3_att_diag[1], (ATT_MTU_MAX<<16)|517u, "517 requested, capped at server MTU");
     CHECK_EQ(g_s3.acl_l2cap[4],3u,"MTU response opcode");
     CHECK_EQ(rd_le16(g_s3.acl_l2cap+5),ATT_MTU_MAX,"S3 server advertises correct MTU");
-    t_pass("S3 Android MTU 517 exchange and unsupported PREPARE_WRITE diagnosis");
+    t_pass("S3 Android MTU 517 exchange and unsupported ATT diagnosis");
     CHECK_EQ(hal_s3_ble_link_info() & 0x3ffffu,0x30000u|ATT_MTU_MAX,"MTU, auth, notifications");
     CHECK_EQ(hal_ble_send_frame(reply,sizeof(reply)),1u,"full DEVICE_INFO admitted");
     CHECK_EQ(g_s3.acl_l2cap_len,89u,"untruncated DEVICE_INFO + ATT + L2CAP");
@@ -1355,6 +1355,41 @@ static void xtensa_test_link_parameters(void) {
     t_pass("S3 HCI supervision, MTU and ACL credit ownership");
 }
 
+static void xtensa_test_android_queued_write(void) {
+    const u8 conn[22] = {4,0x3e,19,1,0,0x40,1,1};
+    const u8 disc[7] = {4,5,4,0,0x40,1,0x13};
+    const u8 prepare[23] = {0x16,9,0,0,0,1,3};
+    const u8 last[] = {0x16,9,0,18,0,0x6d,0x65,0x73,0x68};
+    const u8 execute[] = {0x18,1};
+    const u8 write[] = {0x52,9,0,42};
+    u8 got[180];
+    s3_sim_reset();
+    CHECK_EQ(hal_ble_start("S3",0,0,0,0),1u,"start test controller");
+    s3_hci_on_rx_from_ctrl(conn,sizeof(conn));
+    s3_inject_acl_att(0x140,prepare,sizeof(prepare),1);
+    CHECK_EQ(g_s3.acl_l2cap[4],0x17u,"prepare echoed");
+    s3_inject_acl_att(0x140,last,sizeof(last),0);
+    CHECK_EQ(hal_ble_recv_frame(got,sizeof(got)),0u,"nothing until execute");
+    s3_inject_acl_att(0x140,execute,sizeof(execute),0);
+    CHECK_EQ(g_s3.acl_l2cap[4],0x19u,"execute acknowledged");
+    CHECK_EQ(hal_ble_recv_frame(got,sizeof(got)),22u,"one complete APP_START");
+    CHECK_EQ(got[21],0x68u,"tail delivered");
+    s3_inject_acl_att(0x140,prepare,sizeof(prepare),0);
+    s3_hci_on_rx_from_ctrl(disc,sizeof(disc));
+    s3_hci_on_rx_from_ctrl(conn,sizeof(conn));
+    s3_inject_acl_att(0x140,execute,sizeof(execute),0);
+    CHECK_EQ(hal_ble_recv_frame(got,sizeof(got)),0u,"no stale write after reconnect");
+    for (u32 i=0;i<4;i++) s3_inject_acl_att(0x140,write,sizeof(write),0);
+    s3_inject_acl_att(0x140,prepare,sizeof(prepare),0);
+    s3_inject_acl_att(0x140,execute,sizeof(execute),0);
+    CHECK_EQ(g_s3.acl_l2cap[4],1u,"full queue rejects execute");
+    CHECK_EQ(g_s3.acl_l2cap[8],0x11u,"insufficient resources");
+    for (u32 i=0;i<4;i++) CHECK_EQ(hal_ble_recv_frame(got,sizeof(got)),1u,"existing frames intact");
+    s3_inject_acl_att(0x140,execute,sizeof(execute),0);
+    CHECK_EQ(hal_ble_recv_frame(got,sizeof(got)),0u,"failed execute cannot replay");
+    hal_ble_stop();
+    t_pass("S3 queued APP_START, reconnect and RX ring admission");
+}
 
 #endif
 
@@ -1378,6 +1413,7 @@ void test_main(void) {
     xtensa_test_link_progress();
     xtensa_test_recurrent_stall();
     xtensa_test_link_parameters();
+    xtensa_test_android_queued_write();
 #endif
     t_puts("=== ALL BLE DRIVER TESTS PASSED ===\n");
     sys_exit(0);
