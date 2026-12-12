@@ -159,7 +159,9 @@ u32 mc_net_build_dhcp(NetState *net, u32 msg_type, u8 *eth_out) {
     memset(dhcp, 0, sizeof(dhcp));
     dhcp[0] = 1u; dhcp[1] = 1u; dhcp[2] = 6u;
     mc_wr_le32(dhcp + 4u, net->dhcp_xid);
-    dhcp[10] = 0x80u;
+    /* RFC 2131 section 4.1. The request itself remains a broadcast.
+     * Our DHCP input accepts a reply to yiaddr before the lease binds. */
+    dhcp[10] = net->dhcp_unicast_reply ? 0u : 0x80u;
     memcpy(dhcp + 28u, net->mac, 6u);
     memcpy(dhcp + 236u, k_dhcp_magic, 4u);
     dhcp[240] = 53u; dhcp[241] = 1u; dhcp[242] = (u8)msg_type;

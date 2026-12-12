@@ -81,6 +81,7 @@ static u32        g_sta_attempt_at;
 static u8         g_sta_retry_wait, g_sta_link_was_up, g_sta_attempt_started;
 static u32        g_sta_dhcp_at;
 static u8         g_sta_dhcp_started, g_sta_dhcp_step, g_sta_dhcp_requeue;
+static u8         g_sta_discover_timeouts;
 static u32        g_sta_m4_deadline;
 static u16        g_sta_m4_len;
 static u8         g_sta_scan_timed;
@@ -648,6 +649,7 @@ static void wrt_reset_session_vars(u32 ps_enable) {
     g_sta_dhcp_started    = 0u;
     g_sta_dhcp_step       = 0u;
     g_sta_dhcp_requeue    = 0u;
+    g_sta_discover_timeouts = 0u;
     g_sta_m4_len          = 0u;
 #if defined(ARCH_XTENSA)
     g_sta_m4_left         = 0u;
@@ -2654,7 +2656,17 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                     send_dhcp = 1u;
                 } else if (dst == DHCP_ST_DISCOVER) {
                     if ((u32)(now_ms - g_sta_dhcp_at) >= 10000u) {
+                        /* A station can still hear beacons and unicast data
+                         * while every broadcast OFFER goes missing. Alternate
+                         * reply delivery only on a fresh transaction. Bound a
+                         * silent association without resetting the radio inbox,
+                         * BLE, a pending REQUEST or an assigned address. */
+                        if (++g_sta_discover_timeouts >= 6u) {
+                            wrt_rs_station_lost(now_ms);
+                            return 0;
+                        }
                         mc_net_restart_dhcp(&g_wifi_net, now_ms);
+                        g_wifi_net.dhcp_unicast_reply ^= 1u;
                         g_sta_dhcp_at = now_ms;
                         send_dhcp = 1u;
                     }
@@ -2663,6 +2675,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                     if ((u32)(now_ms - g_sta_dhcp_at) >= due[g_sta_dhcp_step]) {
                         if (g_sta_dhcp_step == 4u) {
                             mc_net_restart_dhcp(&g_wifi_net, now_ms);
+                            g_wifi_net.dhcp_unicast_reply ^= 1u;
                             g_sta_dhcp_at = now_ms;
                             g_sta_dhcp_step = 0u;
                             dst = DHCP_ST_DISCOVER;
@@ -2691,6 +2704,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                 g_sta_dhcp_requeue = rs_sta && !local_retry && rc < 0;
             }
         } else if (dst == DHCP_ST_BOUND) {
+            g_sta_discover_timeouts = 0u;
             g_sta_dhcp_requeue = 0u;
             g_sta_dhcp_started = 0u;
             NodeState *nd = g_wifi_node_ptr;
@@ -2961,6 +2975,13 @@ rx_poll:;
         g_wifi_eth_cnt++;
         u32 net_tx_len = 0, app_len = 0, app_sock = TCPSOCK_MAX;
         u8 before_dhcp = g_wifi_net.dhcp_state;
+        /* Traffic for a previous lease can arrive while DHCP is still
+         * pending. Never occupy the only listener or send a SYN-ACK from
+         * 0.0.0.0 before the station has a usable address. */
+        if (rs_sta && before_dhcp != DHCP_ST_BOUND && eth_len >= 34u &&
+            mc_rd_be16(g_wifi_eth_rx + 12u) == ETHERTYPE_IPV4 &&
+            g_wifi_eth_rx[23] == IP_PROTO_TCP)
+            goto rx_poll;
         ev = mc_net_rx_eth(&g_wifi_net, g_wifi_eth_rx, eth_len, now_ms,
                            g_wifi_eth_tx, &net_tx_len, g_wifi_app_rx, &app_len, &app_sock);
 #if defined(ARCH_XTENSA)
@@ -2972,6 +2993,7 @@ rx_poll:;
 #endif
         if (rs_sta && before_dhcp != g_wifi_net.dhcp_state &&
             g_wifi_net.dhcp_state != DHCP_ST_BOUND) {
+            g_sta_discover_timeouts = 0u;
             g_sta_dhcp_at = now_ms;
             g_sta_dhcp_step = 0u;
             g_sta_dhcp_started = 1u;

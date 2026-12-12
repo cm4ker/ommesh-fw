@@ -2000,6 +2000,154 @@ static void test_wifi_apps(void) {
         CHECK_EQ(g_test_reject_tx, 1u, "at most one local retry per submission");
         g_test_tx_success_zero = g_test_reject_tx = 0u;
         t_pass("S3 local DMA refusal distinct from on-air DHCP response timeout");
+
+        /* Keep 802.11 RX alive while the AP ignores DHCP. Only six full
+         * OFFER timeouts may trigger a fresh association, not RX silence. */
+        {
+            const u32 start = 100000u, ip = 0x0204A8C0u;
+            g_hal_rx_len = g_hal_tx_qn = 0u;
+            CHECK_EQ(mc_wifi_rt_start_sta((const u8 *)"TEST", 4u, (const u8 *)"", 0u),
+                     0u, "silent DHCP STA startup");
+            mc_wifi_init(ap_mac_st, ap_mac, WIFI_MODE_AP, (const u8 *)"TEST", 4u, (const u8 *)"", 0u);
+            ap_mac_st[WIFI_OFF_FLAGS] = 0u;
+            memcpy(ap_mac_st + WIFI_OFF_PEER_MAC, sta_mac, 6u);
+            mc_net_init(ap_net, ap_mac, 1u);
+            g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+            g_wifi_mac[WIFI_OFF_FLAGS] = 0u;
+            memcpy(g_wifi_mac + WIFI_OFF_BSSID, ap_mac, 6u);
+            g_hal_tx_qn = 0u;
+            g_test_tx_success_zero = 1u;
+            mc_wifi_rt_link_stats(prev_link);
+            for (u32 i = 0u; i < 6u; ++i) {
+                u32 now = start + i * 10000u;
+                mc_wifi_rt_poll(now);
+                CHECK_EQ(g_hal_tx_qn, 1u, "one DISCOVER per interval");
+                el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+                CHECK_EQ(el, 342u, "valid DISCOVER on silent AP");
+                CHECK_EQ(eth_tmp[284], DHCP_MSG_DISCOVER, "no REQUEST before OFFER");
+                CHECK_EQ(rd_le32(eth_tmp + 30u), 0xFFFFFFFFu, "DISCOVER itself remains broadcast");
+                CHECK_EQ(rd_le16(eth_tmp + 52u), (i & 1u) ? 0u : 0x80u, "alternate BOOTP reply flag");
+                CHECK(!i || rd_le32(eth_tmp + 46u) != xid, "fresh XID after OFFER timeout");
+                xid = rd_le32(eth_tmp + 46u);
+                g_hal_tx_qn = 0u;
+                g_test_noise_before = 1u; /* beacon */
+                mc_wifi_rt_poll(now + 9999u);
+                CHECK_EQ(g_test_noise_before, 0u, "beacon received during OFFER wait");
+                CHECK_EQ(g_hal_tx_qn, 0u, "no early DISCOVER");
+                CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "allow the entire OFFER interval");
+            }
+            mc_wifi_rt_poll(start + 60000u);
+            CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_SCAN, "six missing OFFERs reset association");
+            mc_wifi_rt_poll(start + 64999u);
+            CHECK_EQ(g_hal_tx_qn, 0u, "five-second backoff before rejoining");
+            mc_wifi_rt_poll(start + 65000u);
+            CHECK_EQ(g_hal_tx_qn, 1u, "one fresh scan after DHCP backoff");
+            CHECK_EQ(g_hal_tx_q[0][0], WLAN_SUB_PROBE_REQ, "recovery sends probe");
+            mc_wifi_rt_link_stats(link);
+            CHECK_EQ(link[0] - prev_link[0], 6u, "no seventh DISCOVER on old association");
+            CHECK_EQ(link[1], prev_link[1], "all six submissions accepted locally");
+            t_pass("S3 alternating DHCP reply flags and bounded silent AP recovery");
+
+            /* Rejoin the same AP. Reject one DISCOVER and REQUEST locally,
+             * then complete the exchange with real unicast OFFER and ACK. */
+            const u32 joined = start + 65100u;
+            g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+            g_wifi_mac[WIFI_OFF_FLAGS] = 0u;
+            memcpy(g_wifi_mac + WIFI_OFF_BSSID, ap_mac, 6u);
+            g_hal_tx_qn = 0u;
+            mc_wifi_rt_link_stats(prev_link);
+            mc_wifi_rt_poll(joined);
+            CHECK_EQ(g_hal_tx_qn, 1u, "new association starts DHCP immediately");
+            el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+            CHECK_EQ(el, 342u, "first new DISCOVER");
+            CHECK_EQ(rd_le16(eth_tmp + 52u), 0x80u, "new association starts with broadcast reply");
+            xid = rd_le32(eth_tmp + 46u);
+            g_hal_tx_qn = 0u;
+            g_test_reject_tx = 1u;
+            mc_wifi_rt_poll(joined + 10000u);
+            CHECK_EQ(g_test_reject_tx, 0u, "second DISCOVER refused locally");
+            CHECK(rd_le32(g_wifi_net + NET_OFF_DHCP_XID) != xid, "new XID before local refusal");
+            xid = rd_le32(g_wifi_net + NET_OFF_DHCP_XID);
+            mc_wifi_rt_poll(joined + 10099u);
+            CHECK_EQ(g_hal_tx_qn, 0u, "respect DISCOVER local backoff");
+            mc_wifi_rt_poll(joined + 10100u);
+            CHECK_EQ(g_hal_tx_qn, 1u, "unicast-reply DISCOVER resubmitted once");
+
+            /* A client remembers this station's previous lease. Replay
+             * the same SYN after binding to verify the positive path. */
+            u8 old_syn[54] ALIGN4;
+            wr_le32(ap_net + NET_OFF_ARP_TBL + ARP_ENT_IP, ip);
+            memcpy(ap_net + NET_OFF_ARP_TBL + ARP_ENT_MAC, sta_mac, 6u);
+            ap_net[NET_OFF_ARP_TBL + ARP_ENT_VALID] = 1u;
+            cli_sk = mc_tcp_connect(ap_net, ip, TCP_PORT_COMPANION, TCP_ROLE_COMPANION, eth_rep, &syn_len);
+            CHECK(cli_sk >= 0 && syn_len == sizeof(old_syn), "previous lease SYN built");
+            memcpy(old_syn, eth_rep, sizeof(old_syn));
+            mc_wifi_rt_comp_diag(diag_before);
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, old_syn, sizeof(old_syn), g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(joined + 10101u);
+            mc_wifi_rt_comp_diag(diag_after);
+            CHECK_EQ(g_hal_rx_len, 0u, "old lease SYN consumed");
+            CHECK_EQ(g_hal_tx_qn, 1u, "no SYN-ACK from unbound address");
+            CHECK_EQ(diag_after[3], diag_before[3], "WTCP ignores SYN before OFFER");
+            lsk = g_wifi_app[WAPP_OFF_COMP_LISTEN_SOCK];
+            CHECK_EQ(g_wifi_net[NET_OFF_SOCKS + (u32)lsk * TCPSOCK_SIZE + TCP_OFF_STATE],
+                     TCP_ST_LISTEN, "unbound SYN leaves listener free");
+
+            const u32 offer_at = joined + 10102u;
+            for (u32 i = 0u; i < 2u; ++i) {
+                u32 now = offer_at + i * 101u;
+                el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+                CHECK_EQ(el, 342u, "DHCP local retry valid");
+                CHECK_EQ(eth_tmp[284], i ? DHCP_MSG_REQUEST : DHCP_MSG_DISCOVER, "DHCP retry type");
+                CHECK_EQ(rd_le32(eth_tmp + 46u), xid, "DISCOVER and REQUEST keep XID");
+                CHECK_EQ(rd_le16(eth_tmp + 52u), 0u, "local retry preserves unicast reply flag");
+                CHECK_EQ(rd_le32(eth_tmp + 30u), 0xFFFFFFFFu, "DHCP client still broadcasts");
+                mc_net_rx_eth(ap_net, eth_tmp, (u32)el, now, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+                CHECK_EQ(tx_l, 318u, "AP built DHCP reply");
+                CHECK_EQ(eth_rep[284], i ? DHCP_MSG_ACK : DHCP_MSG_OFFER, "AP reply type");
+                CHECK_MEM(eth_rep, sta_mac, 6u, "DHCP reply addressed to STA MAC");
+                CHECK_EQ(rd_le32(eth_rep + 30u), ip, "DHCP reply addressed to offered IP");
+                g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+                g_hal_tx_qn = 0u;
+                if (!i) g_test_reject_tx = 1u;
+                mc_wifi_rt_poll(now);
+                if (!i) {
+                    CHECK_EQ(g_wifi_net[NET_OFF_DHCP_STATE], DHCP_ST_REQUEST, "unicast OFFER accepted");
+                    CHECK_EQ(g_test_reject_tx, 0u, "REQUEST refused locally");
+                    mc_wifi_rt_poll(now + 99u);
+                    CHECK_EQ(g_hal_tx_qn, 0u, "respect REQUEST local backoff");
+                    mc_wifi_rt_poll(now + 100u);
+                    CHECK_EQ(g_hal_tx_qn, 1u, "unicast-reply REQUEST resubmitted once");
+                }
+            }
+            const u32 bound = offer_at + 101u;
+            CHECK_EQ(g_wifi_net[NET_OFF_DHCP_STATE], DHCP_ST_BOUND, "unicast ACK accepted");
+            CHECK_EQ(mc_wifi_rt_get_ip(), ip, "unicast lease installed");
+            wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, 0x0104A8C0u);
+            for (u32 i = 1u; i <= 7u; ++i) {
+                g_test_noise_before = 1u;
+                mc_wifi_rt_poll(bound + i * 10000u);
+                CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "bound STA stays associated");
+                CHECK_EQ(mc_wifi_rt_get_ip(), ip, "no recovery while lease is active");
+            }
+            mc_wifi_rt_link_stats(link);
+            CHECK_EQ(link[0] - prev_link[0], 2u, "no new DISCOVER after binding");
+            for (u32 i = 1u; i <= 5u; ++i)
+                CHECK_EQ(link[i] - prev_link[i], 1u, "one refusal per type, one REQUEST, OFFER and ACK");
+            g_hal_tx_qn = 0u;
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, old_syn, sizeof(old_syn), g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(bound + 70001u);
+            mc_wifi_rt_comp_diag(diag_after);
+            CHECK_EQ(diag_after[3] - diag_before[3], 1u, "WTCP accepts SYN after binding");
+            CHECK_EQ(g_hal_tx_qn, 1u, "one reply to SYN after binding");
+            el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+            CHECK_EQ(el, 54u, "bound SYN-ACK frame");
+            CHECK_EQ(eth_tmp[47], TCP_FLG_SYN | TCP_FLG_ACK, "bound listener answers SYN");
+            CHECK_EQ(rd_le32(eth_tmp + 26u), ip, "SYN-ACK sent from leased IP");
+            g_test_tx_success_zero = g_test_reject_tx = g_test_noise_before = 0u;
+            g_hal_rx_len = g_hal_tx_qn = 0u;
+            t_pass("S3 unicast DHCP after DMA retries and TCP only after binding");
+        }
 #endif
     }
 

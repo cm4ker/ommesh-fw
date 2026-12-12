@@ -117,7 +117,8 @@ typedef struct {
     ArpEntry arp[ARP_TBL_MAX];    /* +56 (48B) */
     TcpSock  socks[TCPSOCK_MAX];  /* +104 (256B) */
     u32      dhcp_ack_rejected;   /* +360, matching XID but wrong address/server */
-    u8       _pad[84];            /* +364 -> 448 */
+    u8       dhcp_unicast_reply;  /* +364, allow server to reply to chaddr */
+    u8       _pad[83];            /* +365 -> 448 */
 } NetState;
 
 _Static_assert(sizeof(NetState) == NET_STATE_SIZE, "NET_STATE_SIZE");
