@@ -498,11 +498,11 @@ def link_elf(
     ld_common = ROOT / "boards" / "common"
     if arch in ("arm", "rv32"):
         cmd = [LD_LLD, "--gc-sections"]
-        if firmware or lto:
+        if lto:
             cmd += ["-O2", "--icf=safe"]
-        if arch == "rv32" and firmware:
-            # Firmware startup.S initializes gp to __global_pointer$; QEMU crt0_rv32.S does not.
-            cmd += ["--relax-gp"]
+            if arch == "rv32" and firmware:
+                # Firmware startup.S initializes gp to __global_pointer$; QEMU crt0_rv32.S does not.
+                cmd += ["--relax-gp"]
         if ld_script:
             cmd += [f"-L{ld_common}", "-T", ld_script]
         if entry:
@@ -545,8 +545,6 @@ def link_elf(
                 shutil.copy2(link_out, elf)
         else:
             cmd = [XTENSA_LD, "--gc-sections"]
-            if firmware:
-                cmd += ["--sort-section=alignment"]
             if ld_script:
                 cmd += [f"-L{ld_common}", "-T", ld_script]
             if entry:
@@ -804,15 +802,19 @@ def build_board(board: str, role: str, quiet: bool = False,
         d[:-1] if d.startswith("MCFW_ROOT_W") and d.endswith("u") else d
         for d in rel_macros
     ]
+    use_lto = os.environ.get("MESHCORE_LTO", "").lower() in ("1", "true", "yes")
     obj_root = out_dir / "obj"
     if obj_root.exists():
         shutil.rmtree(obj_root)
+    ltrans_dir = (out_dir / "ltrans") if arch == "xtensa" else None
+    if ltrans_dir is not None and ltrans_dir.exists() and not use_lto:
+        shutil.rmtree(ltrans_dir)
     objs = []
     for s in srcs:
         rel = s.relative_to(ROOT).with_suffix(".o")
         obj = obj_root / rel
         if s.suffix.lower() == ".c":
-            compile_c(arch, s, obj, defines=[role_macro, board_macro, *rel_macros], firmware=True, lto=True)
+            compile_c(arch, s, obj, defines=[role_macro, board_macro, *rel_macros], firmware=True, lto=use_lto)
         else:
             assemble(arch, s, obj, defines=[role_macro, board_macro, *asm_rel_macros])
         objs.append(obj)
@@ -821,8 +823,7 @@ def build_board(board: str, role: str, quiet: bool = False,
     if not ld_script.exists():
         ld_script = ROOT / "arch" / arch / "hal" / "linker.ld"
     elf = dist_dir / f"{board}-{role}.elf"
-    ltrans_dir = (out_dir / "ltrans") if arch == "xtensa" else None
-    link_elf(arch, objs, elf, ld_script=ld_script, firmware=True, lto=True, ltrans_dir=ltrans_dir)
+    link_elf(arch, objs, elf, ld_script=ld_script, firmware=True, lto=use_lto, ltrans_dir=ltrans_dir if use_lto else None)
 
     if cfg["pkg"] == "uf2":
         zip_path = (dist_dir / f"{board}-{role}.zip") if (board == "promicro" and role == "companion") else None
