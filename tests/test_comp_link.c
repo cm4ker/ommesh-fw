@@ -30,6 +30,10 @@ void mc_wifi_rt_coex_diag(u32 out[16]) { memset(out, 0, 64u); }
 void mc_wifi_rt_comp_diag(u32 out[20]) {
     for (u32 i = 0u; i < 20u; ++i) out[i] = i + 1u;
 }
+void mc_wifi_rt_rx_diag(u32 out[20]) {
+    mc_wifi_rt_comp_diag(out);
+    out[19] = 0x55u;
+}
 u32 mc_wifi_rt_dhcp_rejected(void) { return 7u; }
 
 int test_main(void) {
@@ -131,6 +135,10 @@ int test_main(void) {
     CHECK_EQ(serial_n, 188u, "WTCP diagnostic length");
     CHECK_MEM(serial, "[WTCP] 00000001 ", 16u, "versioned TCP counters");
     CHECK_MEM(serial+7u+19u*9u, "00000014", 8u, "last counter present");
+    comp_report_wifi_serial(3u);
+    CHECK_EQ(serial_n, 188u, "WRXD diagnostic length");
+    CHECK_MEM(serial, "[WRXD] 00000001 ", 16u, "versioned receive counters");
+    CHECK_MEM(serial+7u+19u*9u, "00000055", 8u, "WRXD has its own counter set");
     t_pass("S3 USB LINK diagnostic layout");
     return 0;
 }

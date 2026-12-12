@@ -96,6 +96,11 @@ extern void test_set_wifi_app_rs(u32 enabled);
 extern u32  mc_wifi_rt_get_ip(void);
 static u32 g_tcp_app_calls;
 static u32 g_tcp_peer_reads;
+#if defined(ARCH_XTENSA)
+/* frame_for_stream(send_channel_text_message(0, "hi", 100, Some("Alice"))) */
+static const u8 k_channel_text[] = {'<', 9u, 0u, 3u, 0u, 0u, 100u, 0u, 0u, 0u, 'h', 'i'};
+static u32 g_tcp_channel_calls;
+#endif
 u32 g_ui_ble_pin_active;
 static u32 g_tcp_screen_calls;
 u32 mc_mcep_handle_cmd(void *node, const u8 *body, u32 len, u8 *out, u32 cap) {
@@ -115,7 +120,17 @@ u32 app_tcp_companion_peer(void *node, const u8 *body, u32 len, u8 *out, u32 cap
     return 2u;
 }
 u32 app_tcp_companion(const u8 *frame, u32 len, u8 *out, u32 cap) {
-    if (frame[3] != CMD_APP_START || len < 4u || cap < 4u) return 0u;
+    if (len < 4u || cap < 4u) return 0u;
+#if defined(ARCH_XTENSA)
+    if (frame[3] == CMD_SEND_CHANNEL_TXT_MSG) {
+        ++g_tcp_channel_calls;
+        CHECK_EQ(len, sizeof(k_channel_text), "complete channel text frame dispatched");
+        CHECK_MEM(frame, k_channel_text, len, "channel command matches app wire format");
+        out[0] = COMP_FRAME_OUT; out[1] = 1u; out[2] = 0u; out[3] = RESP_CODE_OK;
+        return 4u;
+    }
+#endif
+    if (frame[3] != CMD_APP_START) return 0u;
     g_tcp_app_calls++;
     out[0] = COMP_FRAME_OUT; out[1] = 1u; out[2] = 0u; out[3] = RESP_CODE_SELF_INFO;
     return 4u;
@@ -156,6 +171,7 @@ static u32 g_test_noise_before, g_test_revoke_grant;
 static u32 g_test_reject_tx, g_test_tx_success_zero;
 extern void mc_wifi_rt_companion_push(const u8 *frame, u32 len);
 extern void mc_wifi_rt_comp_diag(u32 out[20]);
+extern void mc_wifi_rt_rx_diag(u32 out[20]);
 static u32 g_test_contact_next;
 u32 app_tcp_contacts_next(u8 *out) {
     if (!g_test_contact_next || g_test_contact_next > 3u) return 0u;
@@ -1229,12 +1245,12 @@ static void test_wifi_apps(void) {
         mc_wifi_rt_poll(2535u);
         CHECK_EQ(g_test_reject_tx, 0u, "push submitted at first Wi-Fi grant");
         CHECK_EQ(g_hal_tx_qn, 0u, "refused push does not spin in one poll");
-        CHECK_EQ(mc_wifi_rt_rx_hold(2535u, 32u, 0u), 0u, "refused TCP push does not extend Wi-Fi");
+        CHECK_EQ(mc_wifi_rt_rx_hold(2535u, 123u, 0u), 0u, "refused push does not extend RS listening");
         mc_wifi_rt_poll(2536u);
         CHECK_EQ(g_hal_tx_qn, 1u, "refused push retries on next poll");
-        CHECK_EQ(mc_wifi_rt_rx_hold(2576u, 72u, 0u), 1u, "allow delayed ACK after successful retry");
+        CHECK_EQ(mc_wifi_rt_rx_hold(2576u, 132u, 0u), 1u, "allow delayed ACK after successful retry");
         CHECK_EQ(mc_wifi_rt_rx_hold(2576u, 72u, 1u), 0u, "LE connection cancels pending hold");
-        CHECK_EQ(mc_wifi_rt_rx_hold(2577u, 73u, 0u), 0u, "old hold does not resume after LE");
+        CHECK_EQ(mc_wifi_rt_rx_hold(2577u, 133u, 0u), 0u, "old hold does not resume after LE");
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
         CHECK_EQ(el, 54u + sizeof(push), "exactly one push in TCP segment");
         CHECK_EQ(rd_be32(eth_tmp + 38u), push_seq, "local refusal consumes no TCP sequence space");
@@ -1299,6 +1315,101 @@ static void test_wifi_apps(void) {
         CHECK_EQ(diag_after[15] - diag_before[15], 2u, "push plus contact batch ACK");
         CHECK_EQ(diag_after[18], 0u, "nothing outstanding");
         t_pass("S3 batched contacts replay exact data until one cumulative TCP ACK");
+
+        /* Idle RS session: let the phone answer one keepalive before it
+         * writes command 3. No new APP_START or local grant is needed. */
+        mc_wifi_rt_comp_diag(diag_before);
+        u32 tick = last_ack + 15000u;
+        u32 rx_before[20], rx_after[20];
+        mc_wifi_rt_rx_diag(rx_before);
+        CHECK_EQ(rx_before[2], 1u, "admitted RS socket");
+        CHECK_EQ(mc_wifi_rt_rx_hold(tick, 122u, 0u), 1u, "RS listens between commands");
+        CHECK_EQ(mc_wifi_rt_rx_hold(tick, 123u, 0u), 0u, "RS yields for advertising");
+        CHECK_EQ(mc_wifi_rt_rx_hold(tick, 32u, 1u), 0u, "active LE overrides RS listening");
+        mc_wifi_rt_poll(tick);
+        CHECK_EQ(mc_wifi_rt_rx_hold(tick + 1u, 145u, 0u), 1u, "listen for probe ACK");
+        CHECK_EQ(g_hal_tx_qn, 1u, "RS sends a probe before the idle client resumes");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        CHECK_EQ(el, 54u, "probe has no application bytes");
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, tick + 1u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(tx_l, 54u, "idle phone answers keepalive");
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        g_hal_tx_qn = 0u;
+        mc_wifi_rt_poll(tick + 2u);
+        CHECK_EQ(g_hal_tx_qn, 0u, "no response loop on keepalive ACK");
+        tick += 10u;
+
+        /* Whole frame, separate three-byte prefix, split length and
+         * split body. Only a complete command can reach the app mock. */
+        const u8 cuts[] = {0u, 3u, 2u, 6u};
+        const u8 channel_ok[] = {'>', 1u, 0u, RESP_CODE_OK};
+        for (u32 i = 0u; i < sizeof(cuts); ++i) {
+            u32 cut = cuts[i];
+            if (cut) {
+                u32 n = mc_tcp_send(ap_net, (u32)cli_sk, k_channel_text, cut, eth_rep);
+                g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, n, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+                mc_wifi_rt_poll(tick++);
+                CHECK_EQ(g_hal_tx_qn, 1u, "partial command receives a TCP ACK");
+                el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+                CHECK_EQ(el, 54u, "no app reply to a partial command");
+                mc_net_rx_eth(ap_net, eth_tmp, (u32)el, tick++, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+                CHECK_EQ(g_tcp_channel_calls, i, "partial command not executed");
+                mc_wifi_rt_comp_diag(diag_after);
+                CHECK_EQ(diag_after[10], diag_before[10] + i, "WTCP excludes partial commands");
+                mc_wifi_rt_rx_diag(rx_after);
+                CHECK_EQ(rx_after[4], cut, "WRXD parser waiting for more bytes");
+                CHECK_EQ(rx_after[15] - rx_before[15], i, "partial SEND not counted");
+                g_hal_tx_qn = 0u;
+            }
+            u32 n = mc_tcp_send(ap_net, (u32)cli_sk, k_channel_text + cut, sizeof(k_channel_text) - cut, eth_rep);
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, n, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(tick);
+            CHECK_EQ(g_hal_tx_qn, 1u, "one channel response per complete frame");
+            el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+            CHECK_EQ(el, 54u + sizeof(channel_ok), "one framed OK on TCP");
+            u32 seq = rd_be32(eth_tmp + 38u);
+            mc_net_rx_eth(ap_net, eth_tmp, (u32)el, tick + 1u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+            CHECK_EQ(app_l, sizeof(channel_ok), "phone receives complete channel OK");
+            CHECK_MEM(app_in, channel_ok, sizeof(channel_ok), "channel response uses OK, not SENT");
+            CHECK_EQ(tx_l, 54u, "phone ACK for channel OK");
+            CHECK_EQ(g_tcp_channel_calls, i + 1u, "one channel command executed");
+
+            /* Withhold the ACK, not the command. Replay just the response. */
+            g_hal_tx_qn = 0u;
+            mc_wifi_rt_poll(tick + 240u);
+            CHECK_EQ(g_hal_tx_qn, 1u, "one channel response retransmission");
+            el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+            CHECK_EQ(el, 54u + sizeof(channel_ok), "complete OK retry");
+            CHECK_EQ(rd_be32(eth_tmp + 38u), seq, "channel retry keeps original TCP sequence");
+            CHECK_MEM(eth_tmp + 54u, channel_ok, sizeof(channel_ok), "channel OK bytes unchanged");
+            CHECK_EQ(g_tcp_channel_calls, i + 1u, "lost ACK does not repeat channel send");
+            mc_wifi_rt_comp_diag(diag_after);
+            CHECK_EQ(diag_after[10] - diag_before[10], i + 1u, "WTCP channel TX counts commands once");
+            CHECK_EQ(diag_after[11] - diag_before[11], i + 1u, "WTCP channel OK counted once");
+            CHECK_EQ(diag_after[12], diag_before[12], "WTCP no channel errors");
+            CHECK_EQ(diag_after[18], 1u, "one response retained until ACK");
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            g_hal_tx_qn = 0u;
+            last_ack = tick + 241u;
+            mc_wifi_rt_poll(last_ack);
+            mc_wifi_rt_poll(last_ack + 1u);
+            mc_wifi_rt_comp_diag(diag_after);
+            CHECK_EQ(diag_after[15] - diag_before[15], i + 1u, "WTCP one acknowledged reply per send");
+            CHECK_EQ(diag_after[18], 0u, "channel ACK empties queue");
+            CHECK_EQ(g_hal_tx_qn, 0u, "no duplicate after channel ACK");
+            tick = last_ack + 2u;
+        }
+        CHECK_EQ(diag_after[17], diag_before[17], "resumed RS socket stayed open");
+        mc_wifi_rt_rx_diag(rx_after);
+        CHECK_EQ(rx_after[4], 0u, "no buffered tail");
+        CHECK_EQ(rx_after[6] - rx_before[6], 7u, "four frames across seven segments");
+        CHECK_EQ(rx_after[9] - rx_before[9], 7u, "all seven segments in order");
+        CHECK_EQ(rx_after[13] - rx_before[13], 4u, "four complete frames");
+        CHECK_EQ(rx_after[15] - rx_before[15], 4u, "four SEND frames before dispatch");
+        CHECK_EQ(rx_after[16] - rx_before[16], 1u, "one probe submitted");
+        CHECK_EQ(rx_after[19], rx_before[19], "no blocked SEND frames");
+        CHECK_EQ(g_tcp_app_calls, send_calls, "channel resume needed no new APP_START");
+        t_pass("S3 channel text after idle, split TCP frames and lost ACKs");
 #endif
 
         /* No packets arrive from that client again: send a keepalive, then
@@ -1311,7 +1422,7 @@ static void test_wifi_apps(void) {
         CHECK_EQ((u32)el, 54u, "keepalive carries no app data");
         CHECK_EQ(eth_tmp[47u], TCP_FLG_ACK, "keepalive is an ACK");
         /* AP is still present although this one TCP client is gone. */
-        for (u32 t = 25000u; t <= 61000u; t += 9000u) {
+        for (u32 t = last_ack + 22500u; t <= last_ack + 58500u; t += 9000u) {
             memset(g_hal_rx_buf, 0, 40);
             g_hal_rx_buf[0] = WLAN_SUB_BEACON;
             g_hal_rx_len = 40u;
@@ -1324,6 +1435,9 @@ static void test_wifi_apps(void) {
          * isolate a dead TCP peer from the separate 802.11 recovery. */
         g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
         mc_wifi_rt_poll(last_ack + 60000u);
+#if defined(ARCH_XTENSA)
+        CHECK_EQ(mc_wifi_rt_rx_hold(last_ack + 60000u, 32u, 0u), 0u, "idle timeout restores normal BLE schedule");
+#endif
         lsk = g_wifi_app[WAPP_OFF_COMP_LISTEN_SOCK];
         CHECK_EQ(g_wifi_net[NET_OFF_SOCKS + (u32)lsk * TCPSOCK_SIZE + TCP_OFF_STATE],
                  (u32)TCP_ST_LISTEN, "unresponsive connection times out and releases listener");

@@ -228,8 +228,35 @@ static u32 g_wifi_app_peer, g_wifi_app_deadline;
 static u8 g_wifi_app_grant_pending;
 static u32 g_wifi_app_clock;
 #if defined(ARCH_XTENSA)
-/* Keep the receiver on for delayed ACKs and DHCP replies only after a
- * successful submission. Repeated TX cannot indefinitely defer advertising.
+static u32 wrt_app_allowed(u32 sock);
+static u32 wrt_rs_open(void) {
+    u32 sock = g_wifi_app.comp_listen_sock;
+    return g_wifi_mac.mode == WIFI_MODE_STA && sock < TCPSOCK_MAX &&
+           (g_wifi_net.socks[sock].user_state & WIFI_APP_RS) && wrt_app_allowed(sock);
+}
+/* USB WRXD. Preserve WTCP v1 and expose no addresses, keys or contents. */
+enum {
+    WRXD_FRAMES = 13, WRXD_OVERSIZE, WRXD_CHANNEL_TX, WRXD_PROBES,
+    WRXD_PROBE_REFUSED, WRXD_ARP_REPLIES, WRXD_CHANNEL_BLOCKED
+};
+static u32 g_wrx[20] = {1u};
+void mc_wifi_rt_rx_diag(u32 out[20]) {
+    extern void mc_tcp_comp_rx_diag(u32 out[7]);
+    u32 i = g_wifi_app.comp_listen_sock;
+    memcpy(out, g_wrx, sizeof(g_wrx));
+    if (i < TCPSOCK_MAX && g_wifi_active) {
+        const TcpSock *sk = &g_wifi_net.socks[i];
+        out[1] = sk->state;
+        out[2] = wrt_rs_open();
+        if (sk->state == TCP_ST_ESTABLISHED) out[3] = g_wifi_app_clock - sk->app_last_rx_ms;
+    }
+    out[4] = g_wifi_comp_rx_len;
+    out[5] = g_wifi_comp_discard;
+    mc_tcp_comp_rx_diag(out + 6u);
+    out[WRXD_CHANNEL_BLOCKED] = out[WRXD_CHANNEL_TX] - g_capp_diag[CAPP_CHANNEL_TX];
+}
+/* Extend RX for delayed ACKs and DHCP replies after successful submission.
+ * Repeated TX cannot indefinitely defer advertising.
  * The scheduler still checks the TX descriptor before changing ownership. */
 static u32 g_s3_reply_ms, g_s3_reply_pending;
 static void wrt_expect_reply(u32 now) {
@@ -237,12 +264,15 @@ static void wrt_expect_reply(u32 now) {
     g_s3_reply_pending = 1u;
 }
 u32 mc_wifi_rt_rx_hold(u32 now, u32 phase_age, u32 connected) {
-    if (!g_s3_reply_pending) return 0u;
-    if (connected || phase_age >= 180u || now - g_s3_reply_ms >= 128u) {
+    if (connected || phase_age >= 180u) {
         g_s3_reply_pending = 0u;
         return 0u;
     }
-    return 1u;
+    if (g_s3_reply_pending && now - g_s3_reply_ms >= 128u) g_s3_reply_pending = 0u;
+    /* A phone may initiate a command long after our last response. Keep
+     * listening between requests only on an established, admitted RS link.
+     * Never borrow airtime from a connected LE peer or GATT discovery. */
+    return g_s3_reply_pending || (phase_age < 123u && wrt_rs_open());
 }
 /* Software counters only. A successful submission is not an over-air ACK.
  * D accepted/refused, R accepted/refused, OFFER, ACK, NAK, TCP retransmits. */
@@ -1372,6 +1402,9 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem) {
             if (g_wifi_comp_rx[0] == COMP_FRAME_IN) {
                 u32 flen = (u32)g_wifi_comp_rx[1] | ((u32)g_wifi_comp_rx[2] << 8);
                 if (flen > 300u) {
+#if defined(ARCH_XTENSA)
+                    ++g_wrx[WRXD_OVERSIZE];
+#endif
                     /* RS FrameParser discards the whole declared body. Do
                      * not treat a '<' inside it as another command. */
                     u32 bytes = flen + 3u;
@@ -1386,6 +1419,10 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem) {
                 } else {
                     need = flen + 3u;
                     if (cur < need) break;
+#if defined(ARCH_XTENSA)
+                    ++g_wrx[WRXD_FRAMES];
+                    if (g_wifi_comp_rx[3] == CMD_SEND_CHANNEL_TXT_MSG) ++g_wrx[WRXD_CHANNEL_TX];
+#endif
                     if (sock < TCPSOCK_MAX && wrt_reliable_peer(&g_wifi_net.socks[sock]) &&
                         g_capp_count == CAPP_TX_CAP) {
                         /* Never pop an inbox item or transmit on LoRa if
@@ -2344,7 +2381,15 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
             } else if ((u32)(now_ms - sk->app_probe_ms) >= 15000u) {
                 sk->app_probe_ms = now_ms;
                 u32 n = mc_tcp_companion_probe(&g_wifi_net, comp, g_wifi_eth_tx);
-                if (n) wrt_wrap_and_tx(g_wifi_eth_tx, n);
+                if (n) {
+                    i32 result = wrt_wrap_and_tx(g_wifi_eth_tx, n);
+#if defined(ARCH_XTENSA)
+                    ++g_wrx[result > 0 ? WRXD_PROBES : WRXD_PROBE_REFUSED];
+                    if (result > 0 && wrt_rs_open()) wrt_expect_reply(now_ms);
+#else
+                    (void)result;
+#endif
+                }
             }
         }
     }
@@ -2885,7 +2930,12 @@ rx_poll:;
             u32 replied = wrt_comp_rx(app_sock, g_wifi_app_rx, app_len);
             if (reliable && net_tx_len == sizeof(ack) &&
                 g_wifi_net.socks[app_sock].snd_nxt == before) {
-                wrt_wrap_and_tx(ack, sizeof(ack));
+                i32 rc = wrt_wrap_and_tx(ack, sizeof(ack));
+#if defined(ARCH_XTENSA)
+                if (rc > 0 && g_wifi_comp_rx_len && wrt_rs_open()) wrt_expect_reply(now_ms);
+#else
+                (void)rc;
+#endif
             } else if (!reliable && !replied && net_tx_len > 0u) {
                 wrt_wrap_and_tx(g_wifi_eth_tx, net_tx_len);
             }
@@ -2895,6 +2945,12 @@ rx_poll:;
         if (net_tx_len > 0u) {
             i32 rc = wrt_wrap_and_tx(g_wifi_eth_tx, net_tx_len);
 #if defined(ARCH_XTENSA)
+            if (rc > 0 && rs_sta && net_tx_len >= 42u &&
+                mc_rd_be16(g_wifi_eth_tx + 12u) == ETHERTYPE_ARP &&
+                mc_rd_be16(g_wifi_eth_tx + 20u) == ARP_OP_REPLY) {
+                ++g_wrx[WRXD_ARP_REPLIES];
+                if (wrt_rs_open()) wrt_expect_reply(now_ms);
+            }
             if (rc > 0 && rs_sta && app_sock == (u32)g_wifi_app.comp_listen_sock &&
                 net_tx_len == 54u && g_wifi_eth_tx[47] == (TCP_FLG_SYN | TCP_FLG_ACK))
                 wrt_expect_reply(now_ms);

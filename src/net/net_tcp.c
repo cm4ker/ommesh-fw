@@ -4,6 +4,18 @@
  * ============================================================================ */
 #include "mc_net.h"
 
+#if defined(ARCH_XTENSA)
+/* USB WRXD words 6..12. Count events only, never packet contents. */
+enum { RX_DATA, RX_UNMATCHED, RX_BAD_SEQ, RX_DELIVERED, RX_FIN, RX_RST, RX_ACK };
+static u32 g_tcp_comp_rx[7];
+void mc_tcp_comp_rx_diag(u32 out[7]) {
+    memcpy(out, g_tcp_comp_rx, sizeof(g_tcp_comp_rx));
+}
+#define COMP_RX_COUNT(i) do { if (dport == TCP_PORT_COMPANION) ++g_tcp_comp_rx[i]; } while (0)
+#else
+#define COMP_RX_COUNT(i) ((void)0)
+#endif
+
 static u32 tcp_build_seg(NetState *net, TcpSock *sk, u8 flags,
                          const u8 *data, u32 data_len, u8 *eth_out) {
     _nip_fill_eth_ip(net, 0, sk->rip, (u32)IP_PROTO_TCP, data_len + (u32)TCP_HDR_LEN, eth_out);
@@ -138,6 +150,11 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
             break;
         }
     }
+    if (pay_len) {
+        COMP_RX_COUNT(RX_DATA);
+        if (match < 0 || net->socks[match].state == TCP_ST_LISTEN)
+            COMP_RX_COUNT(RX_UNMATCHED);
+    }
     if (match < 0) return 0;
     if (app_sock_out) *app_sock_out = (u32)match;
 
@@ -153,6 +170,7 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
         } else if (rx_seq != sk->rcv_nxt) {
             return 0;
         }
+        COMP_RX_COUNT(RX_RST);
         sk->state = (u8)TCP_ST_CLOSED;
         return 2;
     }
@@ -208,6 +226,7 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
         if (sk->role == TCP_ROLE_COMPANION && (rflags & TCP_FLG_ACK) &&
             (i32)(rx_ack - sk->snd_una) >= 0 && (i32)(sk->snd_nxt - rx_ack) >= 0) {
             if (rx_seq == sk->rcv_nxt) {
+                COMP_RX_COUNT(RX_ACK);
                 sk->app_last_rx_ms = now_ms;
                 sk->app_probe_ms = now_ms;
             } else if (rx_seq + 1u == sk->rcv_nxt && rflags == TCP_FLG_ACK && pay_len == 0u) {
@@ -223,6 +242,7 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
         if (pay_len != 0u) goto deliver_data;
         if (rflags & (u8)TCP_FLG_FIN) {
             if (rx_seq != sk->rcv_nxt) return 0;
+            COMP_RX_COUNT(RX_FIN);
             sk->rcv_nxt++;
             *tx_len_out = tcp_build_seg(net, sk, (u8)(TCP_FLG_FIN | TCP_FLG_ACK), 0, 0u, tx_out);
             sk->state = (u8)TCP_ST_CLOSED;
@@ -243,13 +263,16 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
 
 deliver_data:
     if (rx_seq != sk->rcv_nxt) {
+        COMP_RX_COUNT(RX_BAD_SEQ);
         *tx_len_out = tcp_build_seg(net, sk, (u8)TCP_FLG_ACK, 0, 0u, tx_out);
         return 0;
     }
+    COMP_RX_COUNT(RX_DELIVERED);
     memcpy(app_out, pay, pay_len);
     *app_len_out = pay_len;
     sk->rcv_nxt += pay_len;
     if (rflags & (u8)TCP_FLG_FIN) {
+        COMP_RX_COUNT(RX_FIN);
         sk->rcv_nxt++;
         sk->state = (u8)TCP_ST_CLOSED;
     }
