@@ -126,8 +126,11 @@ def _fixed_str(data: bytes) -> str:
 
 
 def is_meshcore_rs_version(firmware_version: str | None) -> bool:
-    """Exact port of meshcore_protocol::mcrs::is_meshcore_rs_version."""
-    return bool(firmware_version and firmware_version.strip().endswith("-rs"))
+    """Detect ommesh-fw / legacy meshcore-rs firmware version strings."""
+    if not firmware_version:
+        return False
+    s = firmware_version.strip()
+    return s.startswith("ommesh-fw") or s.endswith("-rs")
 
 
 def path_hash_count(raw_path_len: int) -> int:

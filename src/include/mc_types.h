@@ -23,7 +23,7 @@ typedef int64_t  i64;
 #define MCFW_VERSION_STR "1"
 #endif
 #define OMMESH_FW_VER     "ommesh-fw " MCFW_VERSION_STR
-#define OMMESH_FW_VER_RS  "ommesh-fw " MCFW_VERSION_STR "-rs"
+#define OMMESH_FW_VER_RS  OMMESH_FW_VER
 #define OMMESH_FW_VER_MQ  "ommesh-fw #" MCFW_VERSION_STR
 
 /* Freestanding memory primitives (provided by src/runtime/mem.c or tests/test_runtime.c) */

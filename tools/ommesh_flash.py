@@ -252,9 +252,9 @@ def cmd_install(args: argparse.Namespace) -> int:
                 base_cmd += ["--port", args.port]
             if args.erase:
                 print("[INFO] Erasing entire ESP32 flash...")
-                subprocess.run([*base_cmd, "erase-flash"], check=True)
+                subprocess.run([*base_cmd, "erase_flash"], check=True)
             print(f"[INFO] Flashing {fname} to {offset}...")
-            subprocess.run([*base_cmd, "--baud", str(args.baud), "write-flash", offset, str(fw_path)], check=True)
+            subprocess.run([*base_cmd, "--baud", str(args.baud), "write_flash", offset, str(fw_path)], check=True)
             print("[OK] ESP32 flash complete!")
             return 0
 

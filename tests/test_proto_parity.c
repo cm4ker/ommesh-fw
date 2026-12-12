@@ -1961,8 +1961,9 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
     const char *fw = (const char *)(t_out + 3 + 60);
     u32 fwlen = 0;
     while (fwlen < 20u && fw[fwlen] != '\0') fwlen++;
-    CHECK(fwlen >= 3u && fw[fwlen - 3] == '-' && fw[fwlen - 2] == 'r' && fw[fwlen - 1] == 's',
-          "t14_dev_info_rs_suffix");
+    CHECK(fwlen >= 10u && memcmp(fw, "ommesh-fw ", 10u) == 0 &&
+          !(fwlen >= 3u && fw[fwlen - 3] == '-' && fw[fwlen - 2] == 'r' && fw[fwlen - 1] == 's'),
+          "t14_dev_info_fw_ver");
 
     /* 2. MCEP v4 SUB_INFO exposes versioned features (powersave:1 & peer_data:1) */
     cmd[0] = MCEP_OPCODE;
