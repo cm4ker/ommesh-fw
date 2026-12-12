@@ -1377,8 +1377,8 @@ int test_main(void) {
         CHECK_EQ(g_nodeA[NODE_OFF_MAX_HOPS], 12u, "rt_flood_max");
         CHECK_EQ(g_nodeA[NODE_OFF_FLOOD_MAX_UNSCOPED], 5u, "rt_flood_unscoped");
         CHECK_EQ(g_nodeA[NODE_OFF_FLOOD_MAX_ADVERT], 3u, "rt_flood_advert");
-        CHECK_EQ(rd_le16(g_nodeA + 1002u), 256u, "rt_seen_size");
-        CHECK_EQ(g_nodeA[1004u], 25u, "rt_flood_ttl");
+        CHECK_EQ(rd_le16(g_nodeA + NODE_OFF_SEEN_SIZE), 256u, "rt_seen_size");
+        CHECK_EQ(g_nodeA[NODE_OFF_FLOOD_TTL], 25u, "rt_flood_ttl");
         CHECK_EQ((i32)rd_le32(g_nodeA + NODE_OFF_LAT), -33868820, "rt_lat");
         CHECK_EQ((i32)rd_le32(g_nodeA + NODE_OFF_LON), 151209295, "rt_lon");
         CHECK_EQ(g_nodeA[NODE_OFF_ADVERT_LOC_POLICY], (u32)ADVERT_LOC_SHARE, "rt_advert_loc");

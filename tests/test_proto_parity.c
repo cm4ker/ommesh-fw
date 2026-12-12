@@ -1881,6 +1881,59 @@ static void test_13_cmd_parity_and_remote_reqs(void) {
     CHECK_EQ(dec[17], 0xBBu, "t13_req_nbr_snr1");
     CHECK_EQ(dec[26], 0xAAu, "t13_req_nbr_snr2");
 
+    /* 3b2. Issue #67: 50 neighbors read cleanly across 5 pages of 10 via REQ_TYPE_GET_NEIGHBOURS */
+    CHECK_EQ(NEIGHBOR_MAX, 50u, "t13_nbr_max_50");
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, NEIGHBOR_MAX);
+    memset(nb, 0, NEIGHBOR_MAX * NEIGHBOR_STRIDE);
+    for (u32 i = 0u; i < NEIGHBOR_MAX; i++) {
+        u8 *e = nb + i * NEIGHBOR_STRIDE;
+        e[0] = (u8)(0x40u + i);
+        e[1] = (u8)i;
+        wr_le32(e + 32u, 1760000001u + i); /* newest = 49 (age=50), oldest = 0 (age=99) */
+        e[36] = (u8)(i8)((i32)i - 20);
+    }
+    u32 page_seen = 0u;
+    for (u32 pg = 0u; pg < 5u; pg++) {
+        wr_le32(req_pl, 0x22334460u + pg);
+        req_pl[4] = REQ_TYPE_GET_NEIGHBOURS;
+        req_pl[5] = 0;
+        req_pl[6] = 10;                    /* 10 per page -> 5 pages for 50 */
+        wr_le16(req_pl + 7, (u16)(pg * 10u));
+        req_pl[9] = 0;                     /* newest first */
+        req_pl[10] = 4;                    /* 4-byte pubkey prefix */
+        en = mc_encrypt_then_mac(sh_a, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 11u);
+        wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t13_nbr50_page_ok");
+        rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+        dl = mc_mac_then_decrypt(sh_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+        CHECK(dl >= (i32)(8u + 10u * 9u), "t13_nbr50_page_len");
+        CHECK_EQ(rd_le16(dec + 4), 50u, "t13_nbr50_total");
+        CHECK_EQ(rd_le16(dec + 6), 10u, "t13_nbr50_cnt");
+        for (u32 k = 0u; k < 10u; k++) {
+            u32 rank = pg * 10u + k;
+            u32 orig = 49u - rank;
+            const u8 *row = dec + 8u + k * 9u;
+            CHECK_EQ(row[0], (u8)(0x40u + orig), "t13_nbr50_pub0");
+            CHECK_EQ(row[1], (u8)orig, "t13_nbr50_pub1");
+            CHECK_EQ(rd_le32(row + 4u), 1760000100u - (1760000001u + orig), "t13_nbr50_age");
+            CHECK_EQ((i32)(i8)row[8], (i32)orig - 20, "t13_nbr50_snr");
+            page_seen++;
+        }
+    }
+    CHECK_EQ(page_seen, 50u, "t13_nbr50_all_50_read");
+    /* Page past end (offset=50) returns total=50, results=0 */
+    wr_le32(req_pl, 0x2233446Fu);
+    req_pl[4] = REQ_TYPE_GET_NEIGHBOURS;
+    req_pl[5] = 0; req_pl[6] = 10; wr_le16(req_pl + 7, 50u); req_pl[9] = 0; req_pl[10] = 4;
+    en = mc_encrypt_then_mac(sh_a, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 11u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t13_nbr50_eof_ok");
+    rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dl = mc_mac_then_decrypt(sh_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+    CHECK(dl >= 8, "t13_nbr50_eof_len");
+    CHECK_EQ(rd_le16(dec + 4), 50u, "t13_nbr50_eof_total");
+    CHECK_EQ(rd_le16(dec + 6), 0u, "t13_nbr50_eof_cnt");
+
     /* 3c. REQ_TYPE_GET_OWNER_INFO (0x07) */
     wr_le32(req_pl, 0x33445566u);
     req_pl[4] = REQ_TYPE_GET_OWNER_INFO;

@@ -141,10 +141,10 @@
  *   +218  u16     flags         (bit0: repeat_enabled, bit1: powersaving, bit2: room_enabled)
  *   +220  u32     last_admin_ts
  *   +224  u32     neighbor_count
- *   +228  u8[16*48] neighbors   (16 neighbors x 48 bytes: 32B pubkey, 4B last_seen, 1B snr, 1B rssi, 1B hops, 1B flags, 8B reserved)
- *   +996  u8[20]  _pad
- *   +1016 SeenTable (1032 bytes)
- * Total: 2048 bytes
+ *   +228  u8[50*48] neighbors   (50 neighbors x 48 bytes: 32B pubkey, 4B last_seen, 1B snr, 1B rssi, 1B hops, 1B flags, 8B reserved)
+ *   +2628 u8[20]  _pad / extensions
+ *   +2648 SeenTable (4104 bytes)
+ * Total: 6752 bytes
  */
 .equ NODE_OFF_PRV_KEY,          0
 .equ NODE_OFF_PUB_KEY,          64
@@ -170,17 +170,19 @@
 .equ NODE_OFF_LAST_ADMIN_TS,    220
 .equ NODE_OFF_NEIGHBOR_COUNT,   224
 .equ NODE_OFF_NEIGHBORS,        228
-/* v1.19 NodeState extensions inside _pad (1005..1015) */
-.equ NODE_OFF_TEMP_VALID,         1005  /* u8 (0=no reading, 1=valid internal temp in NODE_OFF_TEMP_DC) */
-.equ NODE_OFF_FLOOD_MAX_UNSCOPED, 1006  /* u8 (0=default/off; 1..63=unscoped & scope-0 flood cap, #3682) */
-.equ NODE_OFF_FLOOD_MAX_ADVERT,   1007  /* u8 (0=default/off; 1..63=advert flood cap) */
-.equ NODE_OFF_ADVERT_LOC_POLICY,  1008  /* u8 (0=none, 1=share, 2=prefs, #3815) */
-.equ NODE_OFF_TZ_QUARTER_HRS,     1009  /* i8 (-48..+56 = -12.00..+14.00h in 15-min steps, #3610/#3617) */
-.equ NODE_OFF_ADC_MULT_X1000,     1010  /* u16 (0=board default; 1..10000 = 0.001..10.000, #3785) */
-.equ NODE_OFF_GPS_PERIOD_S,       1012  /* u16 (0=continuous; >0=periodic GPS interval secs, #3753) */
-.equ NODE_OFF_TEMP_DC,            1014  /* i16 (signed 0.1 degC internal MCU die temperature) */
-.equ NODE_OFF_SEEN,               1016
-.equ NODE_STRUCT_SIZE,            5120
+/* v1.19 NodeState extensions inside _pad (2634..2647) */
+.equ NODE_OFF_SEEN_SIZE,          2634  /* u16 */
+.equ NODE_OFF_FLOOD_TTL,          2636  /* u8 */
+.equ NODE_OFF_TEMP_VALID,         2637  /* u8 (0=no reading, 1=valid internal temp in NODE_OFF_TEMP_DC) */
+.equ NODE_OFF_FLOOD_MAX_UNSCOPED, 2638  /* u8 (0=default/off; 1..63=unscoped & scope-0 flood cap, #3682) */
+.equ NODE_OFF_FLOOD_MAX_ADVERT,   2639  /* u8 (0=default/off; 1..63=advert flood cap) */
+.equ NODE_OFF_ADVERT_LOC_POLICY,  2640  /* u8 (0=none, 1=share, 2=prefs, #3815) */
+.equ NODE_OFF_TZ_QUARTER_HRS,     2641  /* i8 (-48..+56 = -12.00..+14.00h in 15-min steps, #3610/#3617) */
+.equ NODE_OFF_ADC_MULT_X1000,     2642  /* u16 (0=board default; 1..10000 = 0.001..10.000, #3785) */
+.equ NODE_OFF_GPS_PERIOD_S,       2644  /* u16 (0=continuous; >0=periodic GPS interval secs, #3753) */
+.equ NODE_OFF_TEMP_DC,            2646  /* i16 (signed 0.1 degC internal MCU die temperature) */
+.equ NODE_OFF_SEEN,               2648
+.equ NODE_STRUCT_SIZE,            6752
 .equ MC_TEMP_INVALID,             -32768  /* i16/i32 sentinel when MCU temp sensor unavailable */
 
 /* v1.19 ACL permission roles (#4014) */
@@ -195,7 +197,7 @@
 .equ ADVERT_LOC_PREFS,          2
 
 .equ NEIGHBOR_STRIDE,           48
-.equ NEIGHBOR_MAX,              16
+.equ NEIGHBOR_MAX,              50
 
 /* --- Companion App Binary Protocol (v14) --- */
 .equ COMP_FRAME_IN,             0x3C   /* '<' host -> radio */

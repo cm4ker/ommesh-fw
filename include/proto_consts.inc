@@ -27,8 +27,8 @@
 .equ FG_PEER_MAX,            16
 .equ FG_PEER_STRIDE,         16
 .equ PDQ_SLOTS,              8
-.equ NODE_OFF_PASS_WIN_MS,   996
-.equ NODE_OFF_PASS_FAILS,    1000
+.equ NODE_OFF_PASS_WIN_MS,   2628
+.equ NODE_OFF_PASS_FAILS,    2632
 
 /* --- Region / Room / Bridge / TimeSync --- */
 .equ BR_MAGIC_HI,            0xC0

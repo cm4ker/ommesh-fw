@@ -148,8 +148,8 @@ _Static_assert(offsetof(NodeState, neighbor_count)     == NODE_OFF_NEIGHBOR_COUN
 _Static_assert(offsetof(NodeState, neighbors)          == NODE_OFF_NEIGHBORS,          "NODE_OFF_NEIGHBORS");
 _Static_assert(offsetof(NodeState, pass_win_ms)        == NODE_OFF_PASS_WIN_MS,        "NODE_OFF_PASS_WIN_MS");
 _Static_assert(offsetof(NodeState, pass_fails)         == NODE_OFF_PASS_FAILS,         "NODE_OFF_PASS_FAILS");
-_Static_assert(offsetof(NodeState, seen_size)          == 1002,                       "NODE_OFF_SEEN_SIZE");
-_Static_assert(offsetof(NodeState, flood_ttl)          == 1004,                       "NODE_OFF_FLOOD_TTL");
+_Static_assert(offsetof(NodeState, seen_size)          == NODE_OFF_SEEN_SIZE,          "NODE_OFF_SEEN_SIZE");
+_Static_assert(offsetof(NodeState, flood_ttl)          == NODE_OFF_FLOOD_TTL,          "NODE_OFF_FLOOD_TTL");
 _Static_assert(offsetof(NodeState, temp_valid)         == NODE_OFF_TEMP_VALID,         "NODE_OFF_TEMP_VALID");
 _Static_assert(offsetof(NodeState, flood_max_unscoped) == NODE_OFF_FLOOD_MAX_UNSCOPED, "NODE_OFF_FLOOD_MAX_UNSCOPED");
 _Static_assert(offsetof(NodeState, flood_max_advert)   == NODE_OFF_FLOOD_MAX_ADVERT,   "NODE_OFF_FLOOD_MAX_ADVERT");

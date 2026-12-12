@@ -584,7 +584,7 @@ typedef struct {
 static const SimFlashOps k_sim_fl = { sim_fl_read, sim_fl_write, sim_fl_erase, 0, 0, SIM_FLASH_SIZE };
 #endif
 
-static ALIGN4 u8 g_node[1200];
+static ALIGN4 u8 g_node[NODE_STRUCT_SIZE];
 static ALIGN4 u8 g_scratch_4k[4096];
 
 /* ============================================================================
