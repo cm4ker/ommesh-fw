@@ -177,6 +177,7 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
     enum { ADC_SEEN = 1u, RUST_ACK = 2u, RUST_PATH = 4u, NATIVE_PREF = 8u };
     u32 adc_format = 0u;
 #endif
+    cp->wifi_app_rs = 0u; /* imported/older records must explicitly opt in */
     buf[len] = 0u;
     char *p = (char *)buf;
     while (*p) {
@@ -441,6 +442,8 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             copy_cstr_lim(v, g_rptr_wifi_pwd, 64u);
         } else if ((v = match_pfx(p, "wifi_enabled=")) != 0) {
             g_rptr_wifi_en = parse_scaled(v, 1u);
+        } else if ((v = match_pfx(p, "wifi_app_rs=")) != 0) {
+            cp->wifi_app_rs = (v[0] == '1' && v[1] == 0) ? 1u : 0u;
         } else if ((v = match_pfx(p, "fw_mode=")) != 0 || (v = match_pfx(p, "fw_auto=")) != 0) {
             u32 fa = parse_scaled(v, 1u);
             if (fa <= 2u) cp->fw_mode = (u8)fa;
@@ -1507,6 +1510,7 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }
     mc_buf_puts(scratch_4k, cap, &pos, "wifi_enabled="); mc_buf_put_u32(scratch_4k, cap, &pos, g_rptr_wifi_en); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    if (cp->wifi_app_rs) mc_buf_puts(scratch_4k, cap, &pos, "wifi_app_rs=1\n");
     mc_buf_puts(scratch_4k, cap, &pos, "fw_mode="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->fw_mode); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "fw_channel="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->fw_channel); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     if (cp->fw_server[0]) {

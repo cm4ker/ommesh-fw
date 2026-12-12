@@ -1,5 +1,5 @@
 /* ============================================================================
- * MeshCore Core — Bridge, Wi-Fi / MQTT Observer, Firmware OTA Policy & TimeKey CLI
+ * MeshCore Core вЂ” Bridge, Wi-Fi / MQTT Observer, Firmware OTA Policy & TimeKey CLI
  * Shared across all 3 ISAs (ARM, RV32, Xtensa) & both Repeater and Companion.
  * ============================================================================ */
 #include "mc_core.h"
@@ -22,6 +22,7 @@ extern u32  mc_wifi_rt_get_ip(void)              __attribute__((weak));
 extern u32  mc_wifi_rt_get_state(void)           __attribute__((weak));
 extern i32  mc_wifi_rt_get_init_err(void)        __attribute__((weak));
 extern u32  mc_wifi_rt_is_active(void)           __attribute__((weak));
+extern u32  mc_wifi_rt_grant_companion(const char *peer) __attribute__((weak));
 extern u32  mc_wifi_rt_start_tcp_ota(u32 now_ms) __attribute__((weak));
 #endif
 #if !defined(ROLE_COMPANION)
@@ -251,6 +252,53 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
     u32 pos = 0u;
     u32 pfx;
 
+#if !defined(ROLE_REPEATER)
+    if (is_comp && mc_str_eq(cmd, len, "get wifi.app")) {
+        mc_buf_puts(resp, cap, &pos, cp->wifi_app_rs ? "> rs (trusted LAN only)" : "> off");
+        return pos;
+    }
+    if (is_comp && (pfx = mc_str_starts(cmd, len, "set wifi.app ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 n = len - pfx;
+        u8 *ns = (u8 *)mc_weak_ptr((void *)&g_comp_cli_non_serial);
+        u32 (*grant)(const char *) = (u32 (*)(const char *))mc_weak_ptr(mc_wifi_rt_grant_companion);
+        if (!ns || *ns || !grant) {
+            mc_buf_puts(resp, cap, &pos, "Error: set wifi.app requires a Wi-Fi companion USB console");
+        } else if ((mc_str_eq(a, n, "rs") || mc_str_eq(a, n, "off")) && grant("off")) {
+            cp->wifi_app_rs = mc_str_eq(a, n, "rs") ? 1u : 0u;
+            cp->prefs_dirty = 1u;
+            mc_buf_puts(resp, cap, &pos, cp->wifi_app_rs
+                ? "OK - TCP 5000 enabled; trusted LAN only (plaintext)" : "OK - TCP app access revoked");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "Error: set wifi.app rs|off");
+        }
+        return pos;
+    }
+
+    if (is_comp && (pfx = mc_str_starts(cmd, len, "wifi app ")) != 0u) {
+        char peer[16];
+        u8 *non_serial = (u8 *)mc_weak_ptr((void *)&g_comp_cli_non_serial);
+        u32 (*grant)(const char *) = (u32 (*)(const char *))mc_weak_ptr(mc_wifi_rt_grant_companion);
+        u32 n = len - pfx;
+        if (!non_serial || *non_serial || !grant) {
+            mc_buf_puts(resp, cap, &pos, "Error: wifi app requires the USB console");
+        } else if (!n || n >= (u32)sizeof(peer)) {
+            mc_buf_puts(resp, cap, &pos, "Error: wifi app <LAN IPv4|off>");
+        } else {
+            memcpy(peer, cmd + pfx, n);
+            peer[n] = 0;
+            if (!grant(peer)) {
+                mc_buf_puts(resp, cap, &pos, "Error: a connected Wi-Fi and same-LAN client IP are required");
+            } else if (mc_str_eq((const u8 *)peer, n, "off")) {
+                mc_buf_puts(resp, cap, &pos, "OK - TCP app access revoked");
+            } else {
+                mc_buf_puts(resp, cap, &pos, "OK - one TCP app session, 15 minutes; trusted LAN only (plaintext)");
+            }
+        }
+        return pos;
+    }
+
+#endif
     /* Wi-Fi SSID / PWD / Clear / Enabled / Status / IP */
     if (mc_str_eq(cmd, len, "get wifi.ssid")) {
         mc_buf_puts(resp, cap, &pos, "> ");
@@ -264,6 +312,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
     if ((pfx = mc_str_starts(cmd, len, "set wifi.ssid ")) != 0u) {
         u32 n = len - pfx;
         if (n > 32u) n = 32u;
+        if (is_comp && !mc_str_eq(cmd + pfx, n, (const char *)g_rptr_wifi_ssid)) cp->wifi_app_rs = 0u;
         memcpy(g_rptr_wifi_ssid, cmd + pfx, n);
         g_rptr_wifi_ssid[n] = 0u;
         cp->prefs_dirty = 1u;
@@ -292,6 +341,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
     if ((pfx = mc_str_starts(cmd, len, "set wifi.pwd ")) != 0u) {
         u32 n = len - pfx;
         if (n > 64u) n = 64u;
+        if (is_comp && !mc_str_eq(cmd + pfx, n, (const char *)g_rptr_wifi_pwd)) cp->wifi_app_rs = 0u;
         memcpy(g_rptr_wifi_pwd, cmd + pfx, n);
         g_rptr_wifi_pwd[n] = 0u;
         cp->prefs_dirty = 1u;
@@ -303,6 +353,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
     if (is_comp && mc_str_eq(cmd, len, "set wifi.clear")) {
         g_rptr_wifi_ssid[0] = 0u;
         g_rptr_wifi_pwd[0]  = 0u;
+        cp->wifi_app_rs = 0u;
         cp->prefs_dirty = 1u;
         mc_buf_puts(resp, cap, &pos, "> wifi config cleared (reboot to apply)");
         return pos;
@@ -612,7 +663,7 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
     u32 pos = 0u;
     u32 pfx;
 
-    /* screen / ui — inspect live display state or control page/OTA overlay remotely */
+    /* screen / ui вЂ” inspect live display state or control page/OTA overlay remotely */
     if (mc_str_eq(cmd, len, "screen") || mc_str_eq(cmd, len, "ui")
         || mc_str_starts(cmd, len, "screen ") != 0u) {
 #if !defined(TARGET_BOARD_XIAO_C6)

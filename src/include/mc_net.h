@@ -83,10 +83,15 @@ typedef struct {
     u16   user_state;   /* +30 */
     void *rx_cb;        /* +32 */
     void *ctx;          /* +36 */
-    u8    _pad[24];     /* +40 -> 64 */
+    u32   app_last_rx_ms; /* +40 */
+    u32   app_probe_ms;   /* +44 */
+    u8    _pad[16];      /* +48 -> 64 */
 } TcpSock;
 
 _Static_assert(sizeof(TcpSock) == TCPSOCK_SIZE, "TCPSOCK_SIZE");
+
+enum { WIFI_APP_TEMP = 1u, WIFI_APP_RS = 2u, WIFI_APP_RS_SOCKET = 4u, WIFI_APP_BITS = 7u };
+
 
 /* --- NetState (448 bytes) --- */
 typedef struct {
@@ -111,7 +116,9 @@ typedef struct {
     u8       sock_count;          /* +55 */
     ArpEntry arp[ARP_TBL_MAX];    /* +56 (48B) */
     TcpSock  socks[TCPSOCK_MAX];  /* +104 (256B) */
-    u8       _pad[88];            /* +360 -> 448 */
+    u32      dhcp_ack_rejected;   /* +360, matching XID but wrong address/server */
+    u8       dhcp_unicast_reply;  /* +364, allow server to reply to chaddr */
+    u8       _pad[83];            /* +365 -> 448 */
 } NetState;
 
 _Static_assert(sizeof(NetState) == NET_STATE_SIZE, "NET_STATE_SIZE");
@@ -133,6 +140,9 @@ i32  mc_ccmp_decrypt(const u8 *tk16, const u8 *hdr24, const u8 *in, u32 in_len, 
 /* --- 802.11 MAC + WPA2-PSK + ESP-NOW (src/net/wifi_mac.c) --- */
 void mc_wifi_init(WifiMacState *st, const u8 *mac6, u32 mode,
                   const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
+#if defined(ARCH_XTENSA)
+void mc_wifi_rejoin_sta(WifiMacState *st);
+#endif
 void mc_wifi_derive_ptk(WifiMacState *st);
 u32  mc_wifi_wrap_espnow(const u8 *dst6, const u8 *src6, const u8 *payload, u32 len, u8 *out80211);
 i32  mc_wifi_unwrap_espnow(const u8 *frame80211, u32 len, u8 *out_src6, u8 *out_pay, u32 cap);
@@ -147,6 +157,7 @@ i32  mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
 u32       mc_ip_checksum(const u8 *buf, u32 len);
 u32       mc_ip_l4_checksum(u32 src_ip_nbo, u32 dst_ip_nbo, u32 proto, const u8 *seg, u32 seg_len);
 void      mc_net_init(NetState *net, const u8 *mac6, u32 is_ap);
+void      mc_net_restart_dhcp(NetState *net, u32 entropy);
 void      mc_net_arp_update(NetState *net, u32 ip_nbo, const u8 *mac6);
 const u8 *mc_net_arp_lookup(NetState *net, u32 ip_nbo);
 u32       mc_net_build_arp_req(NetState *net, u32 target_ip_nbo, u8 *eth_out);
@@ -233,6 +244,9 @@ i32 mc_tcp_listen(NetState *net, u32 local_port, u32 role);
 i32 mc_tcp_connect(NetState *net, u32 dst_ip_nbo, u32 dst_port, u32 role, u8 *tx_out, u32 *tx_len_out);
 u32 mc_tcp_send(NetState *net, u32 sock_idx, const u8 *data, u32 len, u8 *tx_out);
 u32 mc_tcp_close(NetState *net, u32 sock_idx, u8 *tx_out);
+u32 mc_tcp_companion_probe(NetState *net, u32 sock_idx, u8 *tx_out);
+u32 mc_tcp_companion_resend(NetState *net, u32 sock_idx, u32 seq,
+                            const u8 *data, u32 len, u8 *tx_out);
 i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
                  u8 *tx_out, u32 *tx_len_out, u8 *app_out, u32 *app_len_out, u32 *app_sock_out);
 

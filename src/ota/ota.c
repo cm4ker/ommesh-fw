@@ -605,6 +605,34 @@ static u32 ota_probe_running(const OtaTargetVtable *vt, void *ctx, u32 run_cap, 
     return ota_hash_running(vt, ctx, img_len, out32) ? img_len : 0u;
 }
 
+#if defined(ARCH_XTENSA)
+/* Only for OTA_INFO on the S3 Companion boot session. During a firmware
+ * check the puller may request these same 12 bytes once per second.
+ * The delta base, staging, signature and commit checks always read the
+ * actual image. No information is carried over to a new session. */
+static struct {
+    const OtaSession *session;
+    u32 capacity;
+    u32 length;
+    u8 prefix[8];
+} g_running_info;
+
+void mc_ota_prime_running_info(void *session) {
+    const OtaSession *s = (const OtaSession *)session;
+    g_running_info.session = NULL;
+    if (!s || s != g_ota_active_sess || !s->vt || !s->vt->running_capacity ||
+        s->vt->format_type == 1u) return;
+    u32 cap = s->vt->running_capacity(s->ctx);
+    u8 sha[32];
+    u32 len = ota_probe_running(s->vt, s->ctx, cap, sha);
+    if (!len) return;
+    g_running_info.capacity = cap;
+    g_running_info.length = len;
+    memcpy(g_running_info.prefix, sha, sizeof(g_running_info.prefix));
+    g_running_info.session = s;
+}
+#endif
+
 static u32 ota_verify_image(OtaSession *s, u32 image_len) {
     if (image_len < 64u) return OTA_ERR_BAD_IMAGE;
     const OtaTargetVtable *vt = s->vt;
@@ -662,6 +690,9 @@ static u32 ota_verify_image(OtaSession *s, u32 image_len) {
  * Public OTA Session API
  * ============================================================================ */
 void mc_ota_init(void *sess, const OtaTargetVtable *vt, void *ctx) {
+#if defined(ARCH_XTENSA)
+    g_running_info.session = NULL;
+#endif
     OtaSession *s = (OtaSession *)sess;
     memset(s, 0, sizeof(*s));
     s->vt  = vt;
@@ -726,6 +757,10 @@ void mc_ota_sync_active_policy(const ReleasePolicy *pol) {
 #endif
 }
 
+u32 mc_ota_session_busy(const void *session) {
+    return session && os_get_state((const OtaSession *)session) != 0u;
+}
+
 u32 mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap) {
     if (!g_ota_active_sess) return 0u;
     return mc_ota_handle_req(g_ota_active_sess, req_type, in, in_len, out, out_cap);
@@ -781,6 +816,12 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         memset(run_sha, 0, sizeof(run_sha));
         if (s->vt && s->vt->running_capacity) {
             u32 rcap = s->vt->running_capacity(s->ctx);
+#if defined(ARCH_XTENSA)
+            if (s == g_running_info.session && rcap == g_running_info.capacity) {
+                run_len = g_running_info.length;
+                memcpy(run_sha, g_running_info.prefix, sizeof(g_running_info.prefix));
+            } else
+#endif
             if (rcap != 0u) run_len = ota_probe_running(s->vt, s->ctx, rcap, run_sha);
             if (run_len == 0u) memset(run_sha, 0, 8u);
         }

@@ -1444,6 +1444,19 @@ u32 mc_fwpull_format_info(void *node_p, void *ota_sess, u32 serial, u32 is_comp,
     return pos;
 }
 
+u32 mc_fwpull_transfer_busy(void) {
+#if defined(ARCH_XTENSA)
+    /* A background check can wait for several LoRa neighbors without
+     * transferring any bytes. Keep the BLE watchdog live during discovery
+     * unless we are rediscovering a source for an unfinished OTA. The
+     * caller independently checks the active OTA session and Wi-Fi I/O. */
+    if ((g_fwp.step == FWP_STEP_QUERY || g_fwp.step == FWP_STEP_WAIT_WIFI) &&
+        !g_fwp.wifi_fetching && !g_fwp.has_resume && !g_fwp.owned_session)
+        return 0u;
+#endif
+    return g_fwp.wifi_fetching || g_fwp.step != FWP_STEP_SLEEP;
+}
+
 u32 mc_fwpull_is_ready(void) {
     return (g_fwp.step == FWP_STEP_READY || g_fwp.step == FWP_STEP_INSTALL) ? 1u : 0u;
 }

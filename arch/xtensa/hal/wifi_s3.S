@@ -70,6 +70,7 @@
     .weak hal_cpu_set_xtal40
     .weak hal_cpu_set_pll80
     .weak g_s3_ble_running
+    .weak g_s3_coex_phase
 
 /* --- Static DMA Descriptor Ring & Buffers in DRAM (.bss) --- */
     .section .bss.wifi_s3_dma, "aw", @nobits
@@ -85,6 +86,8 @@ g_s3_rx_bufs:
     .align 16
 g_s3_tx_buf:
     .space 1600
+g_s3_tx_ticket:
+    .space 4
 g_s3_rx_idx:
     .space 4
     .globl g_s3_wifi_up
@@ -1083,7 +1086,13 @@ hal_wifi_init:
     entry   sp, 32
     call8   hal_s3_phy_bringup
 
-    /* Release any forced coex timers & keep Wi-Fi PHY enabled for simultaneous coex */
+    /* A WMAC-only reset must not override BLE's shared PHY window. */
+    movi    a4, g_s3_ble_running
+    beqz    a4, .Ls3i_wifi_only
+    l32i    a4, a4, 0
+    bnez    a4, .Ls3i_shared_ready
+.Ls3i_wifi_only:
+    /* Release any forced coex timers & keep Wi-Fi PHY enabled for Wi-Fi only */
     movi    a4, 0x600350A8
     l32i    a5, a4, 0; movi a6, 0x20FFFFFF; and a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x600350B0
@@ -1094,6 +1103,7 @@ hal_wifi_init:
     l32i    a5, a4, 0; movi a6, 2; or a5, a5, a6; s32i a5, a4, 0
     memw
 
+.Ls3i_shared_ready:
     /* 2b. Wake WMAC hardware clock/power domain (hal_init: 0x60033D14 |= 2, wait bit 0) */
     movi    a4, 0x60033D14
     l32i    a5, a4, 0
@@ -1237,8 +1247,12 @@ hal_wifi_init:
     bnez    a6, .Ls3i_ant
     movi    a4, 0x600332A8; l32i a5, a4, 0; movi a6, -8; and a5, a5, a6; movi a6, 0x20; or a5, a5, a6; s32i a5, a4, 0
     /* hal_coex_pti_init + hal_set_rx_active/ack_pti + hal_set_wifi_default_pti + cca=0 */
-    movi    a4, 0x60035084; l32i a5, a4, 0; movi a6, 2; or a5, a5, a6; s32i a5, a4, 0
-    movi    a4, 0x600332AC; l32i a5, a4, 0; movi a6, 0xFFFFFF00; and a5, a5, a6; movi a6, 0x40; or a5, a5, a6; s32i a5, a4, 0
+    movi    a4, g_s3_ble_running
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, 2f
+1:  movi    a4, 0x60035084; l32i a5, a4, 0; movi a6, 2; or a5, a5, a6; s32i a5, a4, 0
+2:  movi    a4, 0x600332AC; l32i a5, a4, 0; movi a6, 0xFFFFFF00; and a5, a5, a6; movi a6, 0x40; or a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x60035094; l32i a5, a4, 0; movi a6, 0xFFFFF0FF; and a5, a5, a6; movi a6, 0x0400; or a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x60033C50; l32i a5, a4, 0; movi a6, 0x3FFFFFFF; and a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x60033C34; movi a5, 0x19A879E0; s32i a5, a4, 0
@@ -1252,8 +1266,20 @@ hal_wifi_init:
     s32i    a4, a3, S3_WMAC_RX_CTRL
     memw
 
+    /* STA startup will apply channel 1 before its deferred probe. Avoid
+     * forcing the channel sequencer mid-BLE window during WMAC recovery. */
+    movi    a4, g_s3_ble_running
+    beqz    a4, .Ls3i_tune_initial
+    l32i    a4, a4, 0
+    beqz    a4, .Ls3i_tune_initial
+    movi    a4, g_s3_coex_phase
+    beqz    a4, .Ls3i_tune_initial
+    l32i    a4, a4, 0
+    bnez    a4, .Ls3i_initial_done
+.Ls3i_tune_initial:
     movi    a10, 1
     call8   hal_wifi_set_channel
+.Ls3i_initial_done:
     /* Checkpoint [5]: skip raw I2C diag read when BLE HW auto-hopping owns I2C master */
     movi    a4, g_s3_ble_running
     beqz    a4, 1f
@@ -1347,6 +1373,7 @@ hal_wifi_tx_raw:
     movi    a4, g_s3_wifi_up; l32i a4, a4, 0
     beqz    a4, .Ls3t_err
     movi    a4, 1556; bltu a4, a3, .Ls3t_err
+    bltui   a3, 5, .Ls3t_err              /* DUR and addr1 are read below */
 
     /* Wait briefly for any previous TXQ0 frame to finish before touching g_s3_tx_buf */
     movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP0)
@@ -1357,6 +1384,7 @@ hal_wifi_tx_raw:
     bnone   a6, a9, .Ls3t_copy
     addi    a5, a5, -1
     bnez    a5, .Ls3t_wait
+    j       .Ls3t_err                    /* DMA still owns the single TX descriptor */
 
 .Ls3t_copy:
     movi    a4, g_s3_tx_buf
@@ -1430,12 +1458,66 @@ hal_wifi_tx_raw:
     or      a6, a6, a7
     s32i    a6, a8, 0
     memw
+    movi    a4, g_s3_tx_ticket
+    l32i    a5, a4, 0
+    addi    a5, a5, 1
+    s32i    a5, a4, 0
     movi    a2, 0
     retw.n
 .Ls3t_err:
     movi    a2, -1
     retw.n
     .size hal_wifi_tx_raw, .-hal_wifi_tx_raw
+
+/* Return hardware busy and identify the current DMA submission separately.
+ * Called from the main loop, not from interrupts. */
+    .section .text.hal_s3_wifi_txq_sample, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl hal_s3_wifi_txq_sample
+    .type hal_s3_wifi_txq_sample, @function
+hal_s3_wifi_txq_sample:
+    entry   sp, 16
+    movi    a4, g_s3_tx_ticket
+    l32i    a5, a4, 0
+    s32i    a5, a2, 0
+    movi    a2, 0
+    movi    a4, g_s3_wifi_up
+    l32i    a5, a4, 0
+    beqz    a5, 1f
+    movi    a4, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP0)
+    memw
+    l32i    a5, a4, 0
+    srli    a2, a5, 30
+1:  retw.n
+    .size hal_s3_wifi_txq_sample, .-hal_s3_wifi_txq_sample
+
+/* Pulse only SYSTEM_WIFIMAC_RST (ESP32-S3 SYSCON bit 2); leave BTBB,
+ * BTMAC, shared RF/PHY and LoRa alone. The regular Wi-Fi init follows. */
+    .section .text.hal_s3_wifi_reset_wmac, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl hal_s3_wifi_reset_wmac
+    .type hal_s3_wifi_reset_wmac, @function
+hal_s3_wifi_reset_wmac:
+    entry   sp, 32
+    movi    a4, S3_APB_CTRL
+    l32i    a5, a4, S3_APB_WIFI_RST_EN
+    movi    a6, 4
+    or      a7, a5, a6
+    s32i    a7, a4, S3_APB_WIFI_RST_EN
+    memw
+    movi    a10, 2
+    movi    a8, ROM_S3_ETS_DELAY_US
+    callx8  a8
+    movi    a4, S3_APB_CTRL
+    l32i    a5, a4, S3_APB_WIFI_RST_EN
+    movi    a6, -5
+    and     a5, a5, a6
+    s32i    a5, a4, S3_APB_WIFI_RST_EN
+    memw
+    retw.n
+    .size hal_s3_wifi_reset_wmac, .-hal_s3_wifi_reset_wmac
 
 /* ============================================================================
  * _s3_wifi_i2c_rf_cfg(void)

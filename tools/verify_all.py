@@ -265,7 +265,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 _rel_mod(arch, "proto", "bridge_net"),
                 _rel_mod(arch, "proto", "timesync"),
                 _rel_mod(arch, "proto", "timeserve"),
-                *net, *crt, "tests/test_wifi.c",
+                *net, *crt, "tests/test_wifi.c", "tests/wifi_app_pref_mock.c",
             ]),
             ("sensors", f"{arch}-sensors", arch, [
                 *crypto, *core,
@@ -287,6 +287,10 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 *crt, "tests/mock_hal.c", "tests/test_promicro_identity.c",
             ]))
         if arch == "xtensa":
+            arch_suites.append(("comp-link", "xtensa-comp-link", arch, [
+                *crypto, *core, _rel_mod(arch, "proto", "mcep_ext"), radio,
+                *crt, "tests/mock_hal.c", "tests/test_comp_link.c",
+            ]))
             arch_suites.append(("comp-identity", "xtensa-comp-identity", arch, [
                 *crt, "src/proto/storage_fs.c", "tests/test_comp_identity_reboot.c",
             ]))
@@ -551,7 +555,7 @@ def main():
 
     ap = argparse.ArgumentParser(description="ommesh-fw end-to-end verification suite")
     ap.add_argument("--arch", action="append", help="Filter architectures (arm, rv32, xtensa; comma-separated or repeatable)")
-    ap.add_argument("--suite", action="append", help="Filter QEMU suites (crypto, protocol, ota, ble, rs-ext, proto-parity, ui-ota, wifi, sensors, ble-drv, comp-identity, or <arch>-<suite>)")
+    ap.add_argument("--suite", action="append", help="Filter QEMU suites (crypto, protocol, ota, ble, rs-ext, proto-parity, ui-ota, wifi, sensors, ble-drv, comp-link, comp-identity, or <arch>-<suite>)")
     ap.add_argument("--board", action="append", help="Filter board builds (comma-separated or repeatable)")
     ap.add_argument("--only-qemu", action="store_true", help="Run purity + QEMU suites only (skip firmware builds)")
     ap.add_argument("--only-build", action="store_true", help="Run purity + firmware builds only (skip QEMU suites)")
