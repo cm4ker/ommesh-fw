@@ -1334,6 +1334,21 @@ static void xtensa_test_link_parameters(void) {
     CHECK_EQ(hal_s3_ble_link_info() >> 24,0u,"short MTU does not poison queue");
     extern volatile u32 g_s3_att_diag[3];
     u32 before = g_s3_att_diag[0], unsupported = g_s3_att_diag[2] >> 8;
+    /* A remote service indication can arrive while negotiating MTU. */
+    const u8 indicate[] = {0x1d,3,0,1,0,0xff,0xff};
+    const u8 notify[] = {0x1b,3,0,1};
+    const u8 multi[] = {0x23,3,0,1,0,1};
+    s3_inject_acl_att(0x140,indicate,sizeof(indicate),0);
+    CHECK_EQ(g_s3.acl_l2cap_len,5u,"one-byte ATT confirmation");
+    CHECK_EQ(g_s3.acl_l2cap[4],0x1eu,"confirm peer indication");
+    u32 count = g_s3.acl_frag_cnt;
+    s3_inject_acl_att(0x140,notify,sizeof(notify),0);
+    s3_inject_acl_att(0x140,multi,sizeof(multi),0);
+    s3_inject_acl_att(0x140,indicate,2,0);
+    CHECK_EQ(g_s3.acl_frag_cnt,count,"no responses to notifications or truncated indication");
+    CHECK_EQ(g_s3_att_diag[2] >> 8,unsupported,"no unsolicited ATT error before MTU");
+    CHECK_EQ(hal_s3_ble_link_info() & 65535u,23u,"peer indication preserves MTU");
+    t_pass("S3 confirms remote indications without breaking MTU exchange");
     const u8 unknown[] = { 0x20, 9, 0 };
     s3_inject_acl_att(0x140,unknown,sizeof(unknown),0);
     CHECK_EQ(g_s3_att_diag[2], ((unsupported+1u)<<8)|0x20u, "unsupported request recorded");

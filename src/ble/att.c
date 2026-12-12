@@ -143,6 +143,16 @@ u32 mc_ble_handle_att(BleHost *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_c
     u8 err_code = 0;
 
 #if defined(ARCH_XTENSA)
+    /* A peer can also act as a GATT server during discovery. Its indication
+     * must be confirmed even when we do not use the attribute. An ATT Error
+     * here can interfere with a simultaneous client request (e.g. MTU). */
+    if (op == 0x1Du) { /* Handle Value Indication */
+        if (req_len < 3u || !rsp_cap) return 0u;
+        rsp[0] = 0x1Eu; /* Handle Value Confirmation */
+        return 1u;
+    }
+    if (op == 0x1Bu || op == 0x23u) return 0u; /* Single/multiple notifications */
+
     /* Android can use a queued write for APP_START even after a local
      * MTU response. Only one sequential NUS RX frame can be outstanding
      * on our single ATT bearer. The HAL consumes rx_len after each PDU. */
