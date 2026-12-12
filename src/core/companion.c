@@ -6,6 +6,8 @@
 
 u8 g_comp_cli_non_serial;
 
+extern u32 app_companion_begin_reset(void) __attribute__((weak));
+
 static const char k_cmp_build[] = "2026-12-04";
 static const char k_cmp_fw[]    = OMMESH_FW_VER_RS;
 #if defined(TARGET_BOARD_PROMICRO)
@@ -1414,20 +1416,14 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen < 6u || memcmp(in + 1u, "reset", 5u) != 0) {
             return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
         }
-        g_comp_contact_cnt    = 0u;
-        g_comp_contacts_dirty = 0u;
-        g_comp_channels_dirty = 0u;
-        g_comp_identity_dirty   = 0u;
-        g_comp_gps_dirty        = 0u;
-        g_cli_prefs.prefs_dirty = 0u;
-        g_msgq_count       = 0u;
-        g_msgq_head        = 0u;
-#ifdef MC_COMP_T096_BADGE
-        mc_companion_ui_mark_seen();
-#endif
-        g_comp_conn_cnt    = 0u;
-        g_comp_ch_inited   = 0u;
-        mc_companion_init_channels();
+        /* Do not discard live contacts, pending settings or messages on an
+         * unsuccessful erase. Reboot clears them after a verified reset. */
+        if (!app_companion_begin_reset || g_cli_prefs.erase_req)
+            return finish_err(out_frame, &w, ERR_CODE_BAD_STATE);
+        {
+            u32 error = app_companion_begin_reset();
+            if (error) return finish_err(out_frame, &w, (u8)error);
+        }
         g_cli_prefs.erase_req = 1u;
         node->flags |= NODE_FLAG_REBOOT;
         return finish_ok(out_frame, &w);

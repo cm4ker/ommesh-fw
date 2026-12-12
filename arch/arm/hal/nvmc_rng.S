@@ -398,7 +398,12 @@ hal_read_batt_mv:
     ldrh    r3, [r2, #NODE_OFF_ADC_MULT_X1000]
     cmp     r3, #0
     beq     .Lbatt_def_scale
+    tst     r3, #MC_ADC_SCALE_LSB
+    beq     .Lbatt_ratio
+    bic     r1, r3, #MC_ADC_SCALE_LSB
+    b       .Lbatt_scale
 
+.Lbatt_ratio:
     /* Custom adc.multiplier (divider ratio x1000): compute pin_mv from 12-bit
      * SAADC sample and BCFG_BATT_GAIN (600 mV internal ref: gain 0..5 -> V_fs = (6-gain)*600 mV),
      * then batt_mv = (pin_mv * adc_mult_x1000 + 500) / 1000. */
@@ -420,6 +425,7 @@ hal_read_batt_mv:
 
 .Lbatt_def_scale:
     ldrh    r1, [r4, #BCFG_BATT_MV_X1000]
+.Lbatt_scale:
     mul     r0, r0, r1
     movw    r1, #1000
     udiv    r0, r0, r1

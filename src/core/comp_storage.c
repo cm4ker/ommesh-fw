@@ -344,6 +344,11 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             if (neg) v++;
             u32 mag = parse_scaled(v, 1000000u);
             node->lon_udeg = neg ? -(i32)mag : (i32)mag;
+#if defined(ARCH_ARM)
+        } else if ((v = match_pfx(p, "adc_mult_lsb=")) != 0) {
+            u32 am = parse_scaled(v, 1000u);
+            if (am <= 10000u) node->adc_mult_x1000 = (u16)(am ? am | MC_ADC_SCALE_LSB : 0u);
+#endif
         } else if ((v = match_pfx(p, "adc_mult=")) != 0) {
             u32 am = parse_scaled(v, 1000u);
             if (am <= 10000u) {
@@ -511,7 +516,7 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         /* Recognized legacy Rust record: use the default board scale only
          * when the imported divider ratio maps to it (T096: 4.900 -> 4307).
          * Native records already use mV per ADC LSB. */
-        if (bc && am != 0u && ((am * 3600u + 2048u) / 4096u) == mc_rd_le16(bc + BCFG_BATT_MV_X1000))
+        if (bc && am != 0u && am <= 10000u && ((am * 3600u + 2048u) / 4096u) == mc_rd_le16(bc + BCFG_BATT_MV_X1000))
             node->adc_mult_x1000 = 0u;
     }
 #endif
@@ -550,6 +555,17 @@ static void load_clock_journal(NodeState *node, const FlashOps *fl, u32 addr0, u
     }
     u32 cand = epoch + 1u;
     if (cand > node->rtc_sec) node->rtc_sec = cand;
+}
+
+/* Publish the new MCLG base only if a fresh boot will see the marker. */
+static u32 commit_ring_tag(const FlashOps *fl, u32 base) {
+    static const u8 ring[4] = { 'r', 'i', 'n', 'g' };
+    u8 check[4];
+    u32 a = base + 0xA000u, b = base + 0xB000u;
+    return mc_storage_save_pair_safe && mc_storage_load_pair_safe &&
+           mc_storage_save_pair_safe(fl, a, b, ring, sizeof(ring)) &&
+           mc_storage_load_pair_safe(fl, a, b, check, sizeof(check)) == 4 &&
+           memcmp(check, ring, sizeof(check)) == 0;
 }
 
 static void load_mclg_contacts(const FlashOps *fl, u32 base, u32 end, u8 *scratch_4k) {
@@ -1007,12 +1023,7 @@ u32 mc_companion_lnt_take_back(NodeState *node, const FlashOps *fl, u8 *scratch_
     }
 
     /* Step 4: Write CompBlob::Layout (key=5, +0xA000/+0xB000) = "ring" */
-    {
-        static const u8 ring_tag[4] = { 'r', 'i', 'n', 'g' };
-        if (mc_storage_save_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, ring_tag, 4u) == 0u) {
-            return 0u;
-        }
-    }
+    if (!commit_ring_tag(fl, comp_base)) return 0u;
 
     /* Step 5: Stream-unpack TAG_CONTACTS -> MCLG snapshot at comp_base + 0x14000 */
     if (contacts_at != 0u && comp_size > 0x14000u + 16u) {
@@ -1299,7 +1310,10 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     mc_buf_puts(scratch_4k, cap, &pos, "led="); mc_buf_put_u32(scratch_4k, cap, &pos, (node->flags & NODE_FLAG_LED_OFF) ? 0u : 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "ui_show_clock="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_ui_show_clock ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "screen="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_screen_mode); mc_buf_putc(scratch_4k, cap, &pos, '\n');
-    mc_buf_puts(scratch_4k, cap, &pos, "adc_mult="); mc_cli_put_fixed(scratch_4k, cap, &pos, node->adc_mult_x1000, 1000u, 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    u32 adc = node->adc_mult_x1000;
+    mc_buf_puts(scratch_4k, cap, &pos, (adc & MC_ADC_SCALE_LSB) ? "adc_mult_lsb=" : "adc_mult=");
+    mc_cli_put_fixed(scratch_4k, cap, &pos, adc & ~MC_ADC_SCALE_LSB, 1000u, 1u);
+    mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "batt_cutoff="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->batt_cutoff_mv); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "batt_resume="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->batt_resume_mv); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "batt_sleep="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->batt_sleep_min); mc_buf_putc(scratch_4k, cap, &pos, '\n');
@@ -1513,10 +1527,7 @@ u32 mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size)
                                       len, pack_contacts_stream, &cnt)) {
         return 0u;
     }
-    if (need_ring_tag && mc_storage_save_pair_safe) {
-        static const u8 ring_tag[4] = { 'r', 'i', 'n', 'g' };
-        mc_storage_save_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, ring_tag, 4u);
-    }
+    if (need_ring_tag && !commit_ring_tag(fl, comp_base)) return 0u;
     g_comp_mclg_off = log_off;
     return 1u;
 }

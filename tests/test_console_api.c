@@ -433,7 +433,7 @@ static void test_sec01_operational(void) {
     wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1770000000u);
 
     n = rptr_cmd("erase");
-    expect_eq("rptr: erase (serial)", t_resp, n, "File system erase: OK");
+    expect_eq("rptr: erase (serial)", t_resp, n, "File system erase: pending");
 
     n = rptr_cmd_remote(1770000100u, "erase");
     expect_eq("rptr: erase (remote rejected)", t_resp, n, "Unknown command");
@@ -1692,9 +1692,16 @@ static u32 cfl_read(void *ctx, u32 addr, u8 *dst, u32 len) {
     memcpy(dst, g_con_flash + addr, len);
     return CFL_OK;
 }
+/* Companion test base 0x2000: the first ring marker is committed at 0xC000. */
+static u32 g_cfl_bad_ring_tag;
+static u32 g_cfl_bad_erase;
+static u32 g_reset_calls;
+u32 app_companion_begin_reset(void) { g_reset_calls++; return ERR_CODE_FILE_IO_ERROR; }
 static u32 g_cfl_fail_writes = 0u;
 static u32 cfl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
     (void)ctx;
+    if (g_cfl_bad_ring_tag && addr == 0xC000u)
+        return g_cfl_bad_ring_tag == 1u ? CFL_ERR : CFL_OK; /* error or lost commit */
     if (g_cfl_fail_writes != 0u) {
         g_cfl_fail_writes--;
         return CFL_ERR;
@@ -1707,7 +1714,9 @@ static u32 cfl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
 static u32 cfl_erase(void *ctx, u32 addr) {
     (void)ctx;
     if ((addr & 4095u) || addr + 4096u > CON_SIM_FLASH_SIZE) return CFL_ERR;
+    if (addr == 0x4000u && g_cfl_bad_erase == 1u) return CFL_ERR;
     memset(g_con_flash + addr, 0xFF, 4096u);
+    if (addr == 0x4000u && g_cfl_bad_erase == 2u) g_con_flash[addr + 4095u] = 0u;
     return CFL_OK;
 }
 typedef struct {
@@ -1721,7 +1730,9 @@ static const ConFlashOps k_con_fl = { cfl_read, cfl_write, cfl_erase, 0 };
 static u32 cfl_erase(void *ctx, u32 addr, u32 len) {
     (void)ctx;
     if ((addr & 4095u) || addr + len > CON_SIM_FLASH_SIZE) return CFL_ERR;
+    if (addr == 0x4000u && g_cfl_bad_erase == 1u) return CFL_ERR;
     memset(g_con_flash + addr, 0xFF, len);
+    if (addr == 0x4000u && g_cfl_bad_erase == 2u) g_con_flash[addr + 4095u] = 0u;
     return CFL_OK;
 }
 typedef struct {
@@ -1950,6 +1961,26 @@ static void test_sec17_persistence(void) {
     g_comp_contacts_dirty = 0u;
     g_comp_mclg_off = 0u;
 
+    {
+        u8 in[9] = { '<', 6u, 0u, CMD_FACTORY_RESET, 'r','e','s','e','x' };
+        u8 out[32];
+        g_reset_calls = 0u;
+        mc_companion_handle_frame(t_node_c, in, sizeof(in), out, sizeof(out));
+        expect_cond("reset: bad confirmation cannot reach flash", !g_reset_calls, "rejected");
+        in[8] = 't';
+        g_comp_contact_cnt = 4u;
+        g_comp_contacts_dirty = 1u;
+        wr_le16(t_node_c + NODE_OFF_FLAGS, 0u);
+        u32 len = mc_companion_handle_frame(t_node_c, in, sizeof(in), out, sizeof(out));
+        expect_cond("reset: failed erase returns FILE_IO_ERROR and keeps RAM",
+                    g_reset_calls == 1u && len == 5u && out[3] == RESP_CODE_ERR &&
+                    out[4] == ERR_CODE_FILE_IO_ERROR && g_comp_contact_cnt == 4u &&
+                    g_comp_contacts_dirty && !(rd_le16(t_node_c + NODE_OFF_FLAGS) & NODE_FLAG_REBOOT),
+                    "no reboot");
+        g_comp_contact_cnt = 0u;
+        g_comp_contacts_dirty = 0u;
+    }
+
     /* Verify CMD_DEVICE_QUERY reports COMP_MAX_CONTACTS (350 => 175 * 2) */
     {
         u8 qin[5] = { '<', 2u, 0u, CMD_DEVICE_QUERY, 3u };
@@ -1988,6 +2019,34 @@ static void test_sec17_persistence(void) {
         expect_cond("persist: 350 contacts added", g_comp_contact_cnt == COMP_MAX_CONTACTS, "350");
         expect_cond("persist: contacts dirty flag set", g_comp_contacts_dirty == 1u, "dirty");
 
+        /* Failed metadata writes must not advance the in-memory layout. Check
+         * both a fresh save and an upgrade from a smaller legacy snapshot. */
+        for (u32 legacy = 0u; legacy <= 1u; ++legacy) {
+            memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+            g_comp_mclg_off = legacy ? 0x28000u : 0u;
+            if (legacy) {
+                g_comp_contact_cnt = 1u;
+                expect_cond("persist: seed legacy snapshot",
+                            mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u, "ok");
+                g_comp_contact_cnt = COMP_MAX_CONTACTS;
+            }
+            g_cfl_bad_ring_tag = legacy ? 2u : 1u;
+            expect_cond("persist: uncommitted ring tag fails save",
+                        mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 0u, "failed");
+            expect_cond("persist: ring tag failure retains previous offset",
+                        g_comp_mclg_off == (legacy ? 0x28000u : 0u), "unchanged");
+            g_cfl_bad_ring_tag = 0u;
+            expect_cond("persist: retry commits marker",
+                        mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u, "ok");
+            g_comp_contact_cnt = 0u;
+            g_comp_mclg_off = 0u;
+            mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch);
+            expect_cond("persist: full snapshot visible after retry/reboot",
+                        g_comp_mclg_off == 0x14000u && g_comp_contact_cnt == COMP_MAX_CONTACTS, "350");
+            g_comp_contact_cnt = COMP_MAX_CONTACTS;
+        }
+        memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+        g_comp_mclg_off = 0u;
         /* Save all 350 contacts to 224 KiB (0x38000, t096 worst-case) region @ base=0x2000 */
         expect_cond("persist: save 350 contacts to MCLG",
                     mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u, "ok");
@@ -2535,6 +2594,32 @@ static void test_sec19_issues_regression(void) {
     mc_repeater_load_mcrs_flash(t_node_aux, &k_con_fl, 0x00000u, g_con_scratch);
     expect_cond("#13: persisted name recovered after retry",
                 memcmp(t_node_aux + NODE_OFF_NAME, "RetryFlashOk", 13u) == 0, "recovered");
+
+    /* A rejected erase and a falsely successful partial erase must both
+     * retain the request and prevent reboot until a verified retry. */
+    memset(g_con_flash, 0, 0x10000u);
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 0u);
+    g_t19_log_len = 0u;
+    rptr_cmd("erase");
+    g_cfl_bad_erase = 1u;
+    expect_cond("erase: HAL error prevents reboot",
+                mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0u, g_con_scratch,
+                                        4000u, &retry, t19_log_cb) == 2u &&
+                !(rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_REBOOT) &&
+                !g_con_flash[0u], "retained");
+    g_cfl_bad_erase = 2u;
+    expect_cond("erase: detect programmed byte at end of sector",
+                mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0u, g_con_scratch,
+                                        6000u, &retry, t19_log_cb) == 2u &&
+                !(rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_REBOOT) &&
+                t_strfind((const char *)g_t19_log_buf, g_t19_log_len, "erase: OK") < 0, "pending");
+    g_cfl_bad_erase = 0u;
+    g_t19_log_len = 0u;
+    expect_cond("erase: signal success only on verified retry",
+                mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0u, g_con_scratch,
+                                        10000u, &retry, t19_log_cb) == 5u &&
+                (rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_REBOOT) && g_con_flash[0u] == 255u &&
+                t_strfind((const char *)g_t19_log_buf, g_t19_log_len, "erase: OK") >= 0, "done");
 
     sec_end();
 }

@@ -179,7 +179,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
             return pos;
         }
         cp->erase_req = 1u;
-        mc_buf_puts(resp, cap, &pos, "File system erase: OK");
+        mc_buf_puts(resp, cap, &pos, "File system erase: pending");
         return pos;
     }
 

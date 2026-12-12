@@ -920,6 +920,20 @@ static void test_t096_adc_prefs(void) {
     CHECK_EQ(mc_companion_load_prefs(g_node, &k_sim_fl, 0, g_scratch_4k), 1u, "t096_adc_native_reload");
     CHECK_EQ(rd_le16(g_node + NODE_OFF_ADC_MULT_X1000), 4900u, "t096_adc_native_retained");
 
+    static const char lsb_cmd[] = "set adc.multiplier.lsb 4.307";
+    u8 lsb_frame[4u + sizeof(lsb_cmd) - 1u];
+    lsb_frame[0] = COMP_FRAME_IN;
+    wr_le16(lsb_frame + 1u, sizeof(lsb_cmd));
+    lsb_frame[3] = CMD_RUN_CLI_COMMAND;
+    memcpy(lsb_frame + 4u, lsb_cmd, sizeof(lsb_cmd) - 1u);
+    CHECK(mc_companion_handle_frame(g_node, lsb_frame, sizeof(lsb_frame), response, sizeof(response)) >= 4u, "t096_adc_lsb_cli");
+    CHECK_EQ(response[3], RESP_CODE_CLI_REPLY, "t096_adc_lsb_cli_reply");
+    CHECK_EQ(rd_le16(g_node + NODE_OFF_ADC_MULT_X1000), 0x8000u | 4307u, "t096_adc_lsb_cli_set");
+    CHECK_EQ(mc_companion_save_prefs(g_node, &k_sim_fl, 0, g_scratch_4k), 1u, "t096_adc_lsb_save");
+    memset(g_node, 0, sizeof(g_node));
+    CHECK_EQ(mc_companion_load_prefs(g_node, &k_sim_fl, 0, g_scratch_4k), 1u, "t096_adc_lsb_reload");
+    CHECK_EQ(rd_le16(g_node + NODE_OFF_ADC_MULT_X1000), 0x8000u | 4307u, "t096_adc_lsb_retained");
+
     /* With no writer signature, calibration must not be discarded. */
     check_t096_adc_record("adc_mult=4.900\n", 4900u);
     check_t096_adc_record("rtpath=0\nmulti_acks=0\nadc_mult=4.900\n", 4900u);

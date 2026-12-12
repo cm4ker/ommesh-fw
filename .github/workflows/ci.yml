@@ -52,6 +52,11 @@ jobs:
           MCFW_ROOT: nw
         run: python3 tools/verify_all.py --json-out build/verify-report.json
 
+      - name: Test companion alerts and T096 inbox badge in QEMU
+        run: |
+          python3 tools/test_comp_alerts.py
+          python3 tools/test_t096_inbox_badge.py
+
       - name: Forecast .mcfd delta sizes against latest releases
         env:
           GH_TOKEN: ${{ github.token }}

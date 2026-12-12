@@ -852,11 +852,13 @@ static u32 rep_arm_mcrs_base(void) {
     return (board_config[BCFG_BOARD_ID] == BOARD_TECHO) ? 0x01000000u : 0x000DA000u;
 }
 
-static void rep_arm_erase_legacy_if_needed(u32 mcrs_base) {
+u32 app_repeater_erase_legacy(const FlashOps *fl, u32 mcrs_base) {
     u32 flash_base = mc_rd_le32(board_config + BCFG_FLASH_ADDR);
     if (flash_base != 0u && flash_base != mcrs_base) {
-        _app_fl_erase(NULL, flash_base, 16384u);
+        for (u32 off = 0u; off < 16384u; off += 4096u)
+            if (!mc_storage_erase_verified(fl, flash_base + off)) return 0u;
     }
+    return 1u;
 }
 #endif
 
@@ -875,9 +877,8 @@ static void rep_flush_all_before_shutdown(void) {
         u32 mcrs_base = rep_arm_mcrs_base();
         const FlashOps *fl = (const FlashOps *)g_app_flash_ops;
         if (any_dirty != 0u) {
-            u32 res = mc_repeater_flush_dirty_force(&g_node_state, ps, fl, mcrs_base, g_plan_buf,
+            (void)mc_repeater_flush_dirty_force(&g_node_state, ps, fl, mcrs_base, g_plan_buf,
                                                     hal_millis(), &g_persist_retry, rep_tx_log_cb);
-            if ((res & 4u) != 0u) rep_arm_erase_legacy_if_needed(mcrs_base);
         }
         if (clk_dirty != 0u && !was_erase) {
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~0x0800u);
@@ -2470,9 +2471,8 @@ void app_main(void) {
                 if (g_nrf_sim_flash_ptr == 0u) {
                     u32 mcrs_base = rep_arm_mcrs_base();
                     const FlashOps *fl = (const FlashOps *)g_app_flash_ops;
-                    u32 res = mc_repeater_flush_dirty(&g_node_state, ps, fl, mcrs_base, g_plan_buf,
+                    (void)mc_repeater_flush_dirty(&g_node_state, ps, fl, mcrs_base, g_plan_buf,
                                                       now_ms, &g_persist_retry, rep_tx_log_cb);
-                    if ((res & 4u) != 0u) rep_arm_erase_legacy_if_needed(mcrs_base);
                 }
 #elif defined(ARCH_RV32)
                 if (g_esp_sim_flash_ptr == 0u && g_esp_mc_base != 0u) {
@@ -2612,7 +2612,7 @@ void app_main(void) {
             g_net_reboot_at_ms = 0u;
             g_node_state.flags |= NODE_FLAG_REBOOT;
         }
-        if (g_node_state.flags & NODE_FLAG_REBOOT) {
+        if ((g_node_state.flags & NODE_FLAG_REBOOT) && !g_cli_prefs.erase_req) {
             g_net_reboot_at_ms = 0u;
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_REBOOT);
 #if defined(ARCH_ARM)

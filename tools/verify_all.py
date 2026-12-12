@@ -218,11 +218,10 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 f"tests/ble_drv_{arch}_wrap.S",
                 *crt, "tests/test_ble_drv.c",
             ]),
+            ("comp-identity", f"{arch}-comp-identity", arch, [
+                *crt, *xt_div, "src/proto/storage_fs.c", "tests/test_comp_identity_reboot.c",
+            ]),
         ]
-        if arch == "xtensa":
-            arch_suites.append(("comp-identity", "xtensa-comp-identity", arch, [
-                *crt, "src/proto/storage_fs.c", "tests/test_comp_identity_reboot.c",
-            ]))
         for short_name, full_name, a, srcs in arch_suites:
             if suite_filter and short_name not in suite_filter and full_name not in suite_filter:
                 continue

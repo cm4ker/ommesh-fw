@@ -112,7 +112,7 @@ typedef struct {
     u8          flood_max_advert;
     u8          advert_loc_policy;
     i8          tz_quarter_hrs;
-    u16         adc_mult_x1000;
+    u16         adc_mult_x1000;  /* MC_ADC_SCALE_LSB is a RAM-only tag on ARM. */
     u16         gps_period_s;
     i16         temp_dc;
     SeenTable   seen;
@@ -355,6 +355,7 @@ u32 mc_repeater_save_powersaving(NodeState *node, const FlashOps *fl, u32 data_b
 u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u8 *scratch_4k);
 u32 mc_repeater_save_regions(const FlashOps *fl, u32 data_base, u8 *scratch_4k);
 u32 mc_repeater_save_identity(const NodeState *node, const FlashOps *fl, u32 data_base);
+u32 mc_storage_erase_verified(const FlashOps *fl, u32 addr);
 u32 mc_repeater_erase_storage(const FlashOps *fl, u32 data_base);
 u32 mc_repeater_save_clock(NodeState *node, const FlashOps *fl, u32 data_base);
 u32 mc_companion_save_channels(const FlashOps *fl, u32 comp_base, u8 *scratch_4k);

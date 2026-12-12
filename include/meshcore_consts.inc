@@ -176,7 +176,8 @@
 .equ NODE_OFF_FLOOD_MAX_ADVERT,   1007  /* u8 (0=default/off; 1..63=advert flood cap) */
 .equ NODE_OFF_ADVERT_LOC_POLICY,  1008  /* u8 (0=none, 1=share, 2=prefs, #3815) */
 .equ NODE_OFF_TZ_QUARTER_HRS,     1009  /* i8 (-48..+56 = -12.00..+14.00h in 15-min steps, #3610/#3617) */
-.equ NODE_OFF_ADC_MULT_X1000,     1010  /* u16 (0=board default; 1..10000 = 0.001..10.000, #3785) */
+.equ NODE_OFF_ADC_MULT_X1000,     1010  /* u16 (0=board default; high bit selects mV/LSB on ARM) */
+.equ MC_ADC_SCALE_LSB,            0x8000
 .equ NODE_OFF_GPS_PERIOD_S,       1012  /* u16 (0=continuous; >0=periodic GPS interval secs, #3753) */
 .equ NODE_OFF_TEMP_DC,            1014  /* i16 (signed 0.1 degC internal MCU die temperature) */
 .equ NODE_OFF_SEEN,               1016

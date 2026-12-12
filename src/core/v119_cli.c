@@ -264,16 +264,27 @@ u32 mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
     /* 8. get/set adc.multiplier (#3785) */
     if (mc_str_eq(cmd, cmd_len, "get adc.multiplier")) {
         mc_buf_puts(resp, resp_cap, &pos, "> ");
-        put_milli(resp, resp_cap, &pos, node->adc_mult_x1000);
+        put_milli(resp, resp_cap, &pos, node->adc_mult_x1000 & ~MC_ADC_SCALE_LSB);
         return pos;
     }
-    if ((pfx = mc_str_starts(cmd, cmd_len, "set adc.multiplier ")) != 0u) {
+#if defined(ARCH_ARM)
+    if (mc_str_eq(cmd, cmd_len, "get adc.multiplier.unit")) {
+        mc_buf_puts(resp, resp_cap, &pos, node->adc_mult_x1000 == 0u ? "> default" :
+                    (node->adc_mult_x1000 & MC_ADC_SCALE_LSB) ? "> mV/LSB" : "> divider");
+        return pos;
+    }
+    u32 lsb_pfx = mc_str_starts(cmd, cmd_len, "set adc.multiplier.lsb ");
+#else
+    const u32 lsb_pfx = 0u;
+#endif
+    pfx = lsb_pfx ? lsb_pfx : mc_str_starts(cmd, cmd_len, "set adc.multiplier ");
+    if (pfx != 0u) {
         u32 m = 0u;
         if (!parse_milli(cmd + pfx, cmd_len - pfx, &m)) {
             mc_buf_puts(resp, resp_cap, &pos, "Error, must be from 0 to 10");
             return pos;
         }
-        node->adc_mult_x1000 = (u16)m;
+        node->adc_mult_x1000 = (u16)(m | ((m && lsb_pfx) ? MC_ADC_SCALE_LSB : 0u));
         void (*ema_rst)(void) = (void (*)(void))mc_weak_ptr((void *)hal_batt_ema_reset);
         if (ema_rst) ema_rst();
         u32 (*read_batt)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_read_batt_mv);
@@ -286,6 +297,9 @@ u32 mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
         } else {
             mc_buf_puts(resp, resp_cap, &pos, "OK - multiplier set to ");
             put_milli(resp, resp_cap, &pos, m);
+#if defined(ARCH_ARM)
+            if (lsb_pfx) mc_buf_puts(resp, resp_cap, &pos, " mV/LSB");
+#endif
         }
         return pos;
     }

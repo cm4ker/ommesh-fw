@@ -87,6 +87,28 @@ static inline u32 fl_erase_sector(const SfsFlashOps *fl, u32 addr) {
 #endif
 }
 
+#if !defined(ARCH_RV32)
+extern void hal_wdt_feed(void) __attribute__((weak));
+#endif
+
+/* Factory reset only. The nRF HAL's page erase has no status return:
+ * verify the entire page, including its tail, before accepting a reset. */
+u32 mc_storage_erase_verified(const FlashOps *ops, u32 addr) {
+    const SfsFlashOps *fl = (const SfsFlashOps *)ops;
+    u32 buf[32];
+    if (!fl || !fl->erase || !fl->read || (addr & (SFS_SECTOR - 1u))) return 0u;
+#if !defined(ARCH_RV32)
+    if (hal_wdt_feed) hal_wdt_feed();
+#endif
+    if (!fl_erase_sector(fl, addr)) return 0u;
+    for (u32 off = 0u; off < SFS_SECTOR; off += sizeof(buf)) {
+        if (!fl_read(fl, addr + off, (u8 *)buf, sizeof(buf))) return 0u;
+        for (u32 i = 0u; i < sizeof(buf) / sizeof(buf[0]); ++i)
+            if (buf[i] != 0xFFFFFFFFu) return 0u;
+    }
+    return 1u;
+}
+
 static inline u32 ceil_sec(u32 addr) {
     return (addr + (SFS_SECTOR - 1u)) & ~(SFS_SECTOR - 1u);
 }

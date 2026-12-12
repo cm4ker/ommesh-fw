@@ -690,7 +690,7 @@ static void comp_contacts_poll_save(u32 force) {
         if (hal_ble_is_connected() != 0u) return;
 #endif
     }
-    u32 ok = 1u;
+    u32 ok = 0u;
 #if !defined(ARCH_RV32)
     hal_wdt_feed();
 #endif
@@ -727,7 +727,7 @@ static void comp_channels_poll_save(u32 force) {
     u32 now = hal_millis();
     if (!force && g_comp_channel_retry.fail_streak != 0u &&
         (i32)(now - g_comp_channel_retry.next_retry_ms) < 0) return;
-    u32 ok = 1u;
+    u32 ok = 0u;
 #if !defined(ARCH_RV32)
     hal_wdt_feed();
 #endif
@@ -777,18 +777,14 @@ static void comp_identity_poll_save(u32 force) {
     memcpy(idb + 64u, g_node_state.pub_key, 32u);
     u32 ok = 0u;
 #if defined(ARCH_ARM)
-    if (g_nrf_sim_flash_ptr != 0u || g_comp_mcrs_lent != 0u ||
-        g_comp_mcrs_base == 0u || g_comp_mcrs_size == 0u) {
-        ok = 1u;
-    } else {
+    if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_lent == 0u &&
+        g_comp_mcrs_base != 0u && g_comp_mcrs_size >= 0x2000u) {
         hal_wdt_feed();
         ok = mc_storage_save_pair_safe(g_app_flash_ops, g_comp_mcrs_base,
                                        g_comp_mcrs_base + 0x1000u, idb, 96u);
     }
 #else
-    if (g_esp_sim_flash_ptr != 0u || g_esp_comp_base == 0u || g_esp_comp_size <= 0x14000u) {
-        ok = 1u;
-    } else {
+    if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size > 0x14000u) {
 #if !defined(ARCH_RV32)
         hal_wdt_feed();
 #endif
@@ -799,20 +795,8 @@ static void comp_identity_poll_save(u32 force) {
     if (ok != 0u) g_comp_identity_dirty = 0u;
 }
 
-/* A controlled reset can follow import before the normal save poll runs.
- * On S3, stop BLE before forcing a pending flash write. */
-static void comp_reboot(void) {
-#if defined(ARCH_XTENSA)
-    if (g_comp_identity_dirty != 0u && hal_ble_is_connected() != 0u) {
-        void (*stop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
-        if (stop) stop();
-    }
-#endif
-    comp_identity_poll_save(1u);
-    hal_reboot();
-}
-
 static void comp_mcui_poll_save(u32 force) {
+    if (g_cli_prefs.erase_req) return;
     comp_identity_poll_save(force);
     comp_contacts_poll_save(force);
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
@@ -859,24 +843,18 @@ static void comp_mcui_poll_save(u32 force) {
             mc_companion_flush_prefs(&g_node_state, (const FlashOps *)g_app_flash_ops,
                                      g_comp_mcrs_base, g_plan_buf, now_ms,
                                      &g_comp_persist_retry, comp_persist_log_cb);
-        } else {
-            g_cli_prefs.prefs_dirty = 0u;
         }
 #elif defined(ARCH_RV32)
         if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size >= 0x4000u) {
             mc_companion_flush_prefs(&g_node_state, &g_esp_flash_ops,
                                      g_esp_comp_base, g_app_ota_slot, now_ms,
                                      &g_comp_persist_retry, comp_persist_log_cb);
-        } else {
-            g_cli_prefs.prefs_dirty = 0u;
         }
 #else
         if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size >= 0x4000u) {
             mc_companion_flush_prefs(&g_node_state, &g_esp_flash_ops,
                                      g_esp_comp_base, g_nvm_stage, now_ms,
                                      &g_comp_persist_retry, comp_persist_log_cb);
-        } else {
-            g_cli_prefs.prefs_dirty = 0u;
         }
 #endif
     }
@@ -897,7 +875,7 @@ static void comp_mcui_poll_save(u32 force) {
     buf[6] = (u8)g_node_state.tz_quarter_hrs;
     buf[7] = 0u;
 
-    u32 ui_ok = 1u;
+    u32 ui_ok = 0u;
 #if defined(ARCH_ARM)
     if (g_nrf_sim_flash_ptr == 0u) {
         ui_ok = mc_storage_save_pair_safe(g_app_flash_ops, UI_PREFS_FLASH_A, UI_PREFS_FLASH_B, buf, 8u);
@@ -930,41 +908,55 @@ static void comp_mcui_poll_save(u32 force) {
     }
 }
 
+/* The HAL consumes its dirty flag on take, not on successful write. Reuse
+ * the startup buffer so a failed save survives BLE restart and can retry. */
+static u32 s_bonds_pending;
+static u32 s_bonds_due;
+
 static u32 comp_flush_ble_bonds(void) {
-#if defined(ARCH_ARM)
+    if (g_cli_prefs.erase_req) return 1u;
     const u8 *bptr = NULL;
+#if defined(ARCH_ARM)
     u32 blen = sd_ble_take_bonds_dirty(&bptr);
-    if (blen > 0u && bptr != NULL) {
-        u32 ok = 1u;
-        if (g_nrf_sim_flash_ptr == 0u) {
-            ok &= mc_storage_save_pair_safe(g_app_flash_ops, BLE_BONDS_FLASH_A, BLE_BONDS_FLASH_B, bptr, blen);
-        }
-        if (g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
+    u8 *cache = g_comp_bonds_buf;
+#else
+    u32 blen = hal_ble_take_bonds_dirty(&bptr);
+    u8 *cache = g_ble_bonds_buf;
+#endif
+    if (blen) {
+        if (!bptr || blen > 200u) return 0u;
+        memcpy(cache, bptr, blen);
+        s_bonds_pending = blen;
+    } else {
+        if (!s_bonds_pending) return 1u;
+        if ((i32)(hal_millis() - s_bonds_due) < 0) return 0u;
+    }
+    u32 ok = 0u;
+#if defined(ARCH_ARM)
+    if (g_nrf_sim_flash_ptr == 0u) {
+        ok = mc_storage_save_pair_safe(g_app_flash_ops, BLE_BONDS_FLASH_A,
+                                       BLE_BONDS_FLASH_B, cache, s_bonds_pending);
+        if (g_comp_mcrs_lent == 0u && g_comp_mcrs_base && g_comp_mcrs_size >= 0xA000u) {
             ok &= mc_storage_save_pair_safe(g_app_flash_ops,
                                             g_comp_mcrs_base + 0x8000u,
-                                            g_comp_mcrs_base + 0x9000u, bptr, blen);
+                                            g_comp_mcrs_base + 0x9000u, cache, s_bonds_pending);
         }
-        return ok;
     }
-    return 1u;
 #else
-    const u8 *bptr = NULL;
-    u32 blen = hal_ble_take_bonds_dirty(&bptr);
-    if (blen > 0u && bptr != NULL && g_esp_sim_flash_ptr == 0u &&
-        g_esp_comp_base != 0u && g_esp_comp_size >= 0xA000u) {
+    if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size >= 0xA000u) {
 #if defined(ARCH_XTENSA)
         hal_wdt_feed();
 #endif
-        u32 ok = mc_storage_save_pair_safe(&g_esp_flash_ops,
-                                           g_esp_comp_base + 0x8000u,
-                                           g_esp_comp_base + 0x9000u, bptr, blen);
+        ok = mc_storage_save_pair_safe(&g_esp_flash_ops, g_esp_comp_base + 0x8000u,
+                                       g_esp_comp_base + 0x9000u, cache, s_bonds_pending);
 #if defined(ARCH_XTENSA)
         hal_wdt_feed();
 #endif
-        return ok;
     }
-    return 1u;
 #endif
+    if (ok) s_bonds_pending = 0u;
+    else s_bonds_due = hal_millis() + 2000u;
+    return ok;
 }
 
 static void comp_do_poweroff(u32 now_ms) {
@@ -1073,6 +1065,35 @@ static void comp_sync_ble_cfg(void) {
 /* ============================================================================
  * OTA Request Post-Processing & Activation
  * ============================================================================ */
+static u32 comp_force_save(u32 for_reboot);
+
+/* USB, BLE, UI and LoRa can all request activation. Do not clear the pending
+ * request or jump to the installer until all companion state is durable.
+ * A failed flush must not spin the main loop writing the same flash page. */
+static void comp_apply_pending_ota(void) {
+    static u32 retry_at;
+#if defined(ARCH_ARM)
+    if (!g_ota_apply_len || mc_rd_le32(g_ota_sess + 12u) != 2u) return;
+#else
+    if (!g_esp_ota_reboot_req || g_esp_sim_flash_ptr) return;
+#endif
+    if (g_cli_prefs.erase_req || (retry_at && (i32)(hal_millis() - retry_at) < 0)) return;
+#if !defined(ARCH_ARM)
+    hal_delay_ms(100u);
+#endif
+    if (!comp_force_save(1u)) {
+        retry_at = hal_millis() + 3000u;
+        return;
+    }
+    retry_at = 0u;
+#if defined(ARCH_ARM)
+    _app_apply_ota_if_ready();
+#else
+    g_esp_ota_reboot_req = 0u;
+    hal_reboot();
+#endif
+}
+
 static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
 #if defined(ARCH_ARM)
     if (req_type != REQ_TYPE_OTA_DATA || (mc_rd_le32(g_ota_sess + 44u) & 15u) == 0u) {
@@ -1085,13 +1106,7 @@ static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
         mc_fwpull_next_backoff_ms(0u, 200u);
         mc_inplace_build_plan(g_app_ota_slot, 4096u, g_app_ota_slot, 4096u, 4096u,
                               g_inplace_plan, INPLACE_PLAN_CAP);
-        if (g_esp_ota_reboot_req != 0u) {
-            g_esp_ota_reboot_req = 0u;
-            if (g_esp_sim_flash_ptr == 0u) {
-                hal_delay_ms(100u);
-                comp_reboot();
-            }
-        }
+        comp_apply_pending_ota();
     }
 #else /* ARCH_XTENSA */
     if (req_type != REQ_TYPE_OTA_DATA || (mc_rd_le32(g_ota_sess + 64u) & 15u) == 0u) {
@@ -1105,13 +1120,7 @@ static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
             mc_fwpull_next_backoff_ms(0u, 1000u);
         }
     }
-    if (g_esp_ota_reboot_req != 0u) {
-        g_esp_ota_reboot_req = 0u;
-        if (g_esp_sim_flash_ptr == 0u) {
-            hal_delay_ms(100u);
-            comp_reboot();
-        }
-    }
+    comp_apply_pending_ota();
 #endif
 }
 
@@ -1119,36 +1128,78 @@ static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
  * Binary Frame Dispatcher (USB / ARM BLE NUS)
  *   g_frm_in[0..plen+3): '<', len_lo, len_hi, body[0..plen-1]
  * ============================================================================ */
-static void comp_factory_erase_flash(void) {
-    if (g_cli_prefs.erase_req == 0u) return;
-    g_cli_prefs.erase_req = 0u;
-    g_comp_identity_dirty = 0u; /* Do not recreate the identity on factory reset. */
+static u32 comp_factory_erase_flash(void) {
 #if defined(ARCH_ARM)
-    if (g_nrf_sim_flash_ptr != 0u) return;
-    if (g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
-        u32 sz = (g_comp_mcrs_size != 0u) ? g_comp_mcrs_size : 0x10000u;
-        for (u32 off = 0u; off + OTA_SECTOR_SIZE <= sz; off += OTA_SECTOR_SIZE) {
-            hal_wdt_feed();
-            _app_fl_erase(NULL, g_comp_mcrs_base + off, OTA_SECTOR_SIZE);
-        }
-    }
-    _app_fl_erase(NULL, BLE_BONDS_FLASH_A, OTA_SECTOR_SIZE);
-    _app_fl_erase(NULL, BLE_BONDS_FLASH_B, OTA_SECTOR_SIZE);
-    _app_fl_erase(NULL, UI_PREFS_FLASH_A, OTA_SECTOR_SIZE);
-    _app_fl_erase(NULL, UI_PREFS_FLASH_B, OTA_SECTOR_SIZE);
+    const FlashOps *fl = (const FlashOps *)g_app_flash_ops;
+    u32 base = g_comp_mcrs_base, size = g_comp_mcrs_size;
+    if (g_nrf_sim_flash_ptr || g_comp_mcrs_lent) return 0u;
 #else
-    if (g_esp_sim_flash_ptr != 0u || g_esp_comp_base == 0u) return;
-    u32 lim = g_esp_comp_size;
-    for (u32 off = 0u; off + 0x1000u <= lim; off += 0x1000u) {
-#if defined(ARCH_RV32)
-        ((i32 (*)(void *, u32))(void *)g_esp_flash_ops.erase)(g_esp_flash_ops.ctx, g_esp_comp_base + off);
-#else
-        hal_wdt_feed();
-        g_esp_flash_ops.erase(g_esp_flash_ops.ctx, g_esp_comp_base + off, 0x1000u);
+    const FlashOps *fl = &g_esp_flash_ops;
+    u32 base = g_esp_comp_base, size = g_esp_comp_size;
+    if (g_esp_sim_flash_ptr) return 0u;
 #endif
-    }
+    if (!base || size < 0x2000u || (size & (OTA_SECTOR_SIZE - 1u)) ||
+        base + size < base) return 0u;
+#if defined(ARCH_ARM)
+    if (!mc_storage_erase_verified(fl, BLE_BONDS_FLASH_A) ||
+        !mc_storage_erase_verified(fl, BLE_BONDS_FLASH_B) ||
+        !mc_storage_erase_verified(fl, UI_PREFS_FLASH_A) ||
+        !mc_storage_erase_verified(fl, UI_PREFS_FLASH_B)) return 0u;
 #endif
+    /* Non-atomic: stop on first failure, and leave the identity pair last. */
+    for (u32 off = size; off; off -= OTA_SECTOR_SIZE)
+        if (!mc_storage_erase_verified(fl, base + off - OTA_SECTOR_SIZE)) return 0u;
+    g_comp_identity_dirty = 0u;
+    s_bonds_pending = 0u;
+    return 1u;
 }
+
+#if defined(ARCH_XTENSA)
+static void comp_esp_start_ble(void);
+static u32 s_erase_after_ble;
+#endif
+
+/* Called only after validating CMD_FACTORY_RESET. A serial/ARM/C6 reply
+ * reflects the erase result. S3 must first ACK over the live BLE transport:
+ * that ACK is acceptance; the serial log reports completion or failure. */
+u32 app_companion_begin_reset(void) {
+#if defined(ARCH_XTENSA)
+    u32 connected = hal_ble_is_connected();
+    if (connected) {
+        if (!hal_ble_stop) return ERR_CODE_BAD_STATE;
+        if (g_comp_cli_non_serial) {
+            static const u8 msg[] = "Factory reset: pending BLE disconnect\r\n";
+            comp_persist_log_cb(msg, sizeof(msg) - 1u);
+            s_erase_after_ble = 1u;
+            return 0u;
+        }
+        hal_ble_stop();
+        if (hal_ble_is_connected()) return ERR_CODE_BAD_STATE;
+    }
+#endif
+    if (comp_factory_erase_flash()) return 0u;
+#if defined(ARCH_XTENSA)
+    if (connected) comp_esp_start_ble();
+#endif
+    return ERR_CODE_FILE_IO_ERROR;
+}
+
+#if defined(ARCH_XTENSA)
+static u32 comp_finish_ble_reset(void) {
+    if (!s_erase_after_ble) return 1u;
+    s_erase_after_ble = 0u;
+    if (!hal_ble_is_connected() && comp_factory_erase_flash()) {
+        static const u8 done[] = "Factory reset: OK\r\n";
+        comp_persist_log_cb(done, sizeof(done) - 1u);
+        return 1u;
+    }
+    static const u8 err[] = "ERR: factory reset incomplete; reboot cancelled\r\n";
+    comp_persist_log_cb(err, sizeof(err) - 1u);
+    g_cli_prefs.erase_req = 0u;
+    if (!hal_ble_is_connected()) comp_esp_start_ble();
+    return 0u;
+}
+#endif
 
 static void comp_dispatch_frame(u32 plen, u32 now_ms) {
     if (plen == 0u) return;
@@ -1183,7 +1234,7 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
         if (n > 0u) comp_wrap_and_reply(n + 1u);
         comp_ota_post_handle(op, now_ms);
 #if defined(ARCH_ARM)
-        if (n > 0u) _app_apply_ota_if_ready();
+        if (n > 0u) comp_apply_pending_ota();
 #endif
         return;
     }
@@ -1488,7 +1539,7 @@ static void comp_poll_button(u32 now_ms) {
         } else if (act == 5u) {
             comp_toggle_gps();
         } else if (act == 6u) {
-            _app_apply_ota_if_ready();
+            comp_apply_pending_ota();
             mc_fwpull_trigger(&g_node_state, g_ota_sess, now_ms, 1u);
         } else if (act == 7u) {
             g_node_state.flags |= NODE_FLAG_ADVERT;
@@ -2080,8 +2131,8 @@ static void comp_boot_init(void) {
 #else /* ARCH_RV32 or ARCH_XTENSA */
 
 static void comp_esp_start_ble(void) {
-    u32 blen = 0u;
-    if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size >= 0xA000u) {
+    u32 blen = s_bonds_pending;
+    if (!blen && g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size >= 0xA000u) {
         i32 n = mc_storage_load_pair_safe(&g_esp_flash_ops,
                                           g_esp_comp_base + 0x8000u,
                                           g_esp_comp_base + 0x9000u,
@@ -2355,13 +2406,7 @@ static u32 comp_force_save(u32 for_reboot) {
     u32 bonds_ok = 1u;
 #if defined(ARCH_XTENSA)
     u32 ble_conn = (hal_ble_is_connected() != 0u) ? 1u : 0u;
-    if (!any_dirty && !(for_reboot && ble_conn)) {
-        if (for_reboot) {
-            bonds_ok = comp_flush_ble_bonds();
-            return bonds_ok;
-        }
-        return 1u;
-    }
+    if (!any_dirty && !for_reboot) return 1u;
     u32 ble_stopped = 0u;
     if (ble_conn) {
         void (*bstop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
@@ -2377,15 +2422,8 @@ static u32 comp_force_save(u32 for_reboot) {
     }
     bonds_ok = comp_flush_ble_bonds();
 #else
-    if (!any_dirty) {
-#if defined(ARCH_RV32)
-        if (for_reboot) return comp_flush_ble_bonds();
-#endif
-        return 1u;
-    }
-#if defined(ARCH_RV32)
+    if (!any_dirty && !for_reboot) return 1u;
     bonds_ok = comp_flush_ble_bonds();
-#endif
 #endif
     if (any_dirty) comp_mcui_poll_save(1u);
     ps_dirty = (ps && ps->prefs_dirty != 0u) ? 1u : 0u;
@@ -2542,7 +2580,7 @@ void app_main(void) {
 #if defined(ARCH_ARM)
         if (g_ota_apply_len != 0u) {
             comp_refresh_ui(now_ms);
-            _app_apply_ota_if_ready();
+            comp_apply_pending_ota();
         }
 #endif
         if (g_comp_ts_dirty != 0u || g_comp_screen_dirty != 0u) {
@@ -2559,13 +2597,7 @@ void app_main(void) {
         comp_send_advert();
 
 #if !defined(ARCH_ARM)
-        if (g_esp_ota_reboot_req != 0u) {
-            g_esp_ota_reboot_req = 0u;
-            if (g_esp_sim_flash_ptr == 0u) {
-                hal_delay_ms(100u);
-                comp_reboot();
-            }
-        }
+        comp_apply_pending_ota();
 #endif
         if (g_low_batt_sleep_req != 0u) {
             g_low_batt_sleep_req = 0u;
@@ -2640,21 +2672,23 @@ void app_main(void) {
 #endif
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_REBOOT);
             if (!comp_force_save(1u)) continue;
-            comp_factory_erase_flash();
+#if defined(ARCH_XTENSA)
+            if (!comp_finish_ble_reset()) continue;
+#endif
 #if defined(ARCH_ARM)
             if (g_nrf_sim_flash_ptr == 0u) {
                 hal_wdt_feed();
                 hal_delay_ms(400u);
             }
             sd_ble_stop();
-            comp_reboot();
+            hal_reboot();
 #else
             if (g_esp_sim_flash_ptr == 0u) {
 #if !defined(ARCH_RV32)
                 hal_wdt_feed();
 #endif
                 hal_delay_ms(1200u);
-                comp_reboot();
+                hal_reboot();
             }
 #endif
         }
