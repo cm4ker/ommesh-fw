@@ -18,6 +18,19 @@ extern u32  mc_ble_handle_att(void *host, const u8 *in, u32 in_len, u8 *out, u32
 extern u32  mc_ble_handle_smp(void *host, u32 now_ms, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 
 extern u8   g_comp_tx_pkt[];
+extern u8   g_comp_txq[];
+extern void mc_comp_txq_init(void *);
+extern u32  mc_comp_txq_poll(void *, void *, u32, void *, const void *, const void *);
+
+typedef struct {
+    u32 (*duty)(void *, u32, u32, u32);
+    u32 (*cad)(void);
+    u32 (*tx)(const u8 *, u32);
+    void (*rx)(void);
+    void (*led)(u32);
+    void (*log)(const u8 *, u32);
+    u32 (*lbt)(void);
+} EmuCompTxOps;
 
 static ALIGN4 u8 g_node[NODE_STRUCT_SIZE];
 static ALIGN4 u8 g_pkt[PKT_STRUCT_SIZE];
@@ -45,7 +58,14 @@ static void comp_tx_packet(const u8 *pkt) {
     }
 }
 
+static u32 emu_queue_tx(const u8 *buf, u32 len) {
+    emu_send_radio_tx(g_node, buf, len);
+    return 0u;
+}
+
 static void comp_flush_pending_tx(void) {
+    static const EmuCompTxOps ops = { .tx = emu_queue_tx };
+    (void)mc_comp_txq_poll(g_comp_txq, g_node, emu_now_ms, 0, &ops, 0);
     u16 fl = rd_le16(g_node + NODE_OFF_FLAGS);
     if (fl & NODE_FLAG_TX_PENDING) {
         fl &= (u16)~NODE_FLAG_TX_PENDING;
@@ -129,7 +149,7 @@ static void comp_feed_serial(const u8 *data, u32 len) {
         } else if (g_frm_state == 2) {
             g_frm_in[2] = b;
             g_frm_need |= ((u32)b << 8);
-            if (g_frm_need == 0 || g_frm_need > COMP_MAX_FRAME_SIZE) {
+            if (g_frm_need == 0 || g_frm_need > 180u /* companion tracked send wrapper */) {
                 /* Emit RESP_ERR(ERR_ILLEGAL_ARG) on malformed frame length?
                  * Mirror real firmware: reset framing state silently. */
                 g_frm_state = 0;
@@ -231,6 +251,7 @@ int emu_main(void) {
             break;
         case EMU_MSG_CONFIG:
             emu_apply_config(g_node, MC_ADV_TYPE_CHAT, msg_buf, mlen);
+            mc_comp_txq_init(g_comp_txq);
             mc_companion_init_channels();
             mc_ble_init(g_ble_host, g_node + NODE_OFF_PUB_KEY, 123456u);
             g_frm_state = 0;

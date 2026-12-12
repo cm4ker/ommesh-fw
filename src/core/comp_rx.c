@@ -163,6 +163,7 @@ static u32 emit_ack_match(const NodeState *node, u32 ack_crc, u8 *out_push,
     u8 pfx6[6];
     memset(pfx6, 0, sizeof(pfx6));
     if (out_matched) *out_matched = 0u;
+    if (mc_comp_txq_tracked_ack_pending(&g_comp_txq, ack_crc)) return 0u;
 
     u32 ok = 0u;
     if (mc_ack_table_match_ex) {

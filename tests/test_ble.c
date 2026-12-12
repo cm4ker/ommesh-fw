@@ -334,6 +334,18 @@ int test_main(void) {
     CHECK_EQ(ble_rx_len(g_ble), 3, "att_rx_len");
     CHECK_MEM(ble_rx_buf(g_ble), "OK!", 3, "att_rx_data");
 
+    /* Only negotiated queue SEND can use the fixed 180-byte RX buffer's
+     * final four bytes. A maximum length 160-byte DM takes 179 bytes. */
+    u8 tracked[184] = {0x12, 0x09, 0x00, MCRS_OPCODE, MCRS_SUB_TX_QUEUE_SEND};
+    rlen = mc_ble_handle_att(g_ble, tracked, 182u, rsp, sizeof(rsp));
+    CHECK(rlen == 1 && rsp[0] == 0x13 && ble_rx_len(g_ble) == 179u, "att_queue_send_179");
+    tracked[4] = MCRS_SUB_TX_QUEUE;
+    rlen = mc_ble_handle_att(g_ble, tracked, 182u, rsp, sizeof(rsp));
+    CHECK(rlen == 5 && rsp[4] == 0x0Du, "att_legacy_limit_176");
+    tracked[4] = MCRS_SUB_TX_QUEUE_SEND;
+    rlen = mc_ble_handle_att(g_ble, tracked, 184u, rsp, sizeof(rsp));
+    CHECK(rlen == 5 && rsp[4] == 0x0Du, "att_queue_limit_180");
+
     const u8 att_cccd[] = { 0x12, 0x0C, 0x00, 0x01, 0x00 };
     rlen = mc_ble_handle_att(g_ble, att_cccd, sizeof(att_cccd), rsp, sizeof(rsp));
     CHECK(rlen == 1 && rsp[0] == 0x13, "att_cccd_ok");

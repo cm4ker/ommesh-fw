@@ -501,6 +501,8 @@
 .equ MCRS_SUB_ALERTS,               0x06
 .equ MCRS_SUB_ALERT_FOCUS,          0x07
 .equ MCRS_SUB_ALERT_REMINDER,       0x08
+.equ MCRS_SUB_TX_QUEUE,             0x09
+.equ MCRS_SUB_TX_QUEUE_SEND,        0x0A
 .equ MCRS_MAX_PEER_DATA_LEN,        150
 .equ MC_TXT_TYPE_PEER_DATA,         0x38
 
@@ -529,6 +531,7 @@
 .equ MCRS_CAP_ALERT_FOCUS,          (1 << 21)
 /* Bits 22–23 were used by experimental mailbox/read-tracking builds. */
 .equ MCRS_CAP_ALERT_REMINDER,       (1 << 24)
+.equ MCRS_CAP_TX_QUEUE,             (1 << 25)
 
 /* --- OTA Protocol (crates/meshcore/src/ota.rs) --- */
 .equ OTA_SECTOR_SIZE,               4096

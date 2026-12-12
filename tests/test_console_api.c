@@ -1,4 +1,4 @@
-/* ============================================================================
+﻿/* ============================================================================
  * Comprehensive Console API (CLI) Test Suite (ARM, RV32, Xtensa)
  *
  * Covers EVERY console command across:
@@ -132,10 +132,10 @@ extern u32  mc_cli_radio_prefs(void *node, u32 serial, u32 is_comp,
                                const u8 *cmd, u32 len, u8 *resp, u32 cap);
 extern u32  mc_dutycycle_allow(void *d_ptr, u32 now_ms, u32 airtime_ms, u32 factor);
 extern u32  g_rptr_txq_len;
+extern void mock_hal_reset_state(void);
 #if !defined(ARCH_RV32)
 extern u32  sx1262_init(const void *cfg);
 extern u32  sx1262_set_rx(void);
-extern void mock_hal_reset_state(void);
 extern u32  mock_reg_rxgain;
 extern u32  mock_cmd_count;
 extern u8   mock_cmd_log[];
@@ -2180,6 +2180,7 @@ typedef struct {
     void (*radio_set_rx)(void);
     void (*led_set)(u32 on);
     void (*log_write)(const u8 *buf, u32 len);
+    u32  (*radio_lbt_busy)(void);
 } TestTxOps;
 
 typedef struct {
@@ -2379,7 +2380,7 @@ static void test_sec19_issues_regression(void) {
 #endif
 
     /* --- Issues #7, #8, #10, #12: txdelay/direct.txdelay, CAD toggle, CAD retry, fwd_count, log --- */
-    TestTxOps ops = { t19_duty_cb, t19_cad_cb, t19_tx_cb, 0, 0, t19_log_cb };
+    TestTxOps ops = { t19_duty_cb, t19_cad_cb, t19_tx_cb, 0, 0, t19_log_cb, 0 };
     mc_txq_init(t_txq);
     memset(t_duty, 0, sizeof(t_duty));
     mc_stats_reset(t_node_r);
@@ -2668,7 +2669,7 @@ static void test_sec20_issues_14_24(void) {
     g_t19_cad_calls = 0u; g_t19_cad_busy_left = 100u;
     g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
     g_t20_duty_force_wait = 0u;
-    TestTxOps ops20 = { t20_duty_cb, t19_cad_cb, t19_tx_cb, NULL, NULL, t19_log_cb };
+    TestTxOps ops20 = { t20_duty_cb, t19_cad_cb, t19_tx_cb, NULL, NULL, t19_log_cb, NULL };
     memset(pkt, 0, sizeof(pkt));
     pkt[PKT_OFF_HEADER] = (u8)((MC_PT_GRP_TXT << 2) | MC_ROUTE_FLOOD);
     wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 12u);
@@ -2798,7 +2799,7 @@ static void test_sec20_issues_14_24(void) {
     n = t20_comp_cmd(sendm, 19u, frame_out, sizeof(frame_out));
     u32 to_flood = (n >= 13u && frame_out[3] == RESP_CODE_SENT) ? rd_le32(frame_out + 9u) : 0u;
     expect_cond("#21: ACK timeout scales with hops & route (0-hop < 4-hop, not fixed 5000ms)",
-                to_0hop > 500u && to_0hop != 5000u && to_4hop > to_0hop * 3u && to_flood > to_0hop,
+                to_0hop > 60500u && to_4hop - 60000u > (to_0hop - 60000u) * 3u && to_flood > to_0hop,
                 "dynamic_ack_timeout");
 
     /* --- Issue #22: SNTP server pool rotation + consistent get mqtt.status --- */
@@ -2957,7 +2958,7 @@ static void test_sec21_issues_25_30(void) {
     }
     comp_cmd("set cad on");
     comp_cmd("set af 1");
-    TestTxOps ops21 = { t20_duty_cb, t19_cad_cb, t21_tx_capture_cb, NULL, NULL, NULL };
+    TestTxOps ops21 = { t20_duty_cb, t19_cad_cb, t21_tx_capture_cb, NULL, NULL, NULL, NULL };
     g_t20_duty_force_wait = 0u;
     g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
     g_t19_cad_calls = 0u; g_t19_cad_busy_left = 2u;
@@ -3006,70 +3007,94 @@ static void test_sec21_issues_25_30(void) {
                 g_t21_tx_cap_cnt == 2u && g_t21_tx_cap_lens[0] < g_t21_tx_cap_lens[1],
                 "fifo_preserved");
 
-    /* Queue full (8 deferred DMs) -> 9th DM explicitly rejected with ERR_CODE_TABLE_FULL */
-    g_t19_cad_busy_left = 100u;
+    /* Seven data slots, one local ACK slot, and no loss after four seconds. */
+    g_t19_cad_busy_left = 10000u;
     g_t21_tx_cap_cnt = 0u;
     g_t19_tx_calls = 0u;
-    u32 ok8 = 1u;
-    for (u32 qi = 0u; qi < 8u; qi++) {
-        wr_le32(dm + 3u, 1760000600u + qi);
-        n = t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
-        if (n < 13u || frame_out[3] != RESP_CODE_SENT) ok8 = 0u;
+    u32 ok7 = 1u;
+    u8 tracked[128] = {MCRS_OPCODE, MCRS_SUB_TX_QUEUE_SEND};
+    u8 pollq[8] = {MCRS_OPCODE, MCRS_SUB_TX_QUEUE, 1u, 0u};
+    memcpy(tracked + 6u, dm, 15u);
+    for (u32 qi = 0u; qi < 7u; qi++) {
+        wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 2000u + qi);
+        wr_le32(tracked + 2u, 100u + qi);
+        wr_le32(tracked + 9u, 1760000600u + qi);
+        u32 text_len = 2u + qi * 16u;
+        memset(tracked + 19u, '0' + qi, text_len);
+        n = t20_comp_cmd(tracked, 19u + text_len, frame_out, sizeof(frame_out));
+        if (n != 13u || frame_out[3] != RESP_CODE_SENT) ok7 = 0u;
         mc_comp_txq_poll(g_comp_txq, t_node_c, 2000u + qi, t_duty, &ops21, g_comp_tx_pkt);
     }
-    wr_le32(dm + 3u, 1760000699u);
-    n = t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
-    expect_cond("#26: full TX queue (8) rejects 9th DM with ERR_CODE_TABLE_FULL",
-                ok8 == 1u && n >= 5u && frame_out[3] == RESP_CODE_ERR &&
-                frame_out[4] == ERR_CODE_TABLE_FULL, "qfull_busy");
-    /* Drain all 8 once channel clears */
-    g_t19_cad_busy_left = 0u;
-    for (u32 qi = 0u; qi < 8u; qi++) {
-        mc_comp_txq_poll(g_comp_txq, t_node_c, 3000u + qi * 10u, t_duty, &ops21, g_comp_tx_pkt);
+    extern u32 mc_comp_txq_non_ack_full(const void *);
+    expect_cond("queue: background producers wait when the only free slot is for ACK",
+                mc_comp_txq_non_ack_full(g_comp_txq), "background_wait");
+    wr_le32(tracked + 2u, 199u);
+    n = t20_comp_cmd(tracked, 21u, frame_out, sizeof(frame_out));
+    expect_cond("queue: seven accepted, eighth text returns TABLE_FULL",
+                ok7 && n == 5u && frame_out[3] == RESP_CODE_ERR && frame_out[4] == ERR_CODE_TABLE_FULL,
+                "qfull7");
+    for (u32 tm = 2040u; tm < 10400u; tm += 40u)
+        mc_comp_txq_poll(g_comp_txq, t_node_c, tm, t_duty, &ops21, g_comp_tx_pkt);
+    u32 all_waiting = 1u;
+    for (u32 i = 0; i < 7u; ++i) {
+        wr_le32(pollq + 4u, 100u+i);
+        n = t20_comp_cmd(pollq, 8u, frame_out, sizeof(frame_out));
+        if (n != 12u || frame_out[11] != 1u) all_waiting = 0u;
     }
-    expect_cond("#26: all 8 queued DMs survive rejection and drain cleanly",
-                g_t19_tx_calls == 8u, "drain_8");
+    expect_cond("queue: all seven wait beyond 8.4s, no TX", all_waiting && !g_t19_tx_calls, "wait_84s");
+    extern u32 mc_comp_txq_push_ack(void *, const void *, u32, u32, u8);
+    u8 urgent[PKT_STRUCT_SIZE] = {0};
+    urgent[PKT_OFF_HEADER] = (MC_PT_ACK << 2) | MC_ROUTE_DIRECT;
+    wr_le16(urgent + PKT_OFF_PAYLOAD_LEN, 4u);
+    expect_cond("queue: ACK still fits when seven text slots are full",
+                mc_comp_txq_push_ack(g_comp_txq, urgent, 10400u, 0u, 1u) == 1u, "ack_reserved");
+    g_t19_cad_busy_left = 0u;
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 10400u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("queue: ACK is sent before delayed text", g_t19_tx_calls == 1u, "ack_drains_first");
+    for (u32 tm = 10410u; tm <= 11100u; tm += 10u)
+        mc_comp_txq_poll(g_comp_txq, t_node_c, tm, t_duty, &ops21, g_comp_tx_pkt);
+    u32 all_sent = 1u;
+    for (u32 i = 0; i < 7u; ++i) {
+        wr_le32(pollq + 4u, 100u+i);
+        n = t20_comp_cmd(pollq, 8u, frame_out, sizeof(frame_out));
+        if (n != 12u || frame_out[11] != 2u) all_sent = 0u;
+    }
+    u32 fifo = 1u;
+    for (u32 i = 2u; i < 8u; ++i)
+        if (g_t21_tx_cap_lens[i - 1u] >= g_t21_tx_cap_lens[i]) fifo = 0u;
+    expect_cond("queue: seven data frames once, in FIFO order after the reserved ACK",
+                all_sent && g_t19_tx_calls == 8u && fifo, "queue_drain_once");
 
-    /* F-LBT-002: a non-clear scan never authorizes TX. The driver reports
-     * activity and an incomplete or failed scan with the same result. */
+    expect_cond("queue: background producers can resume after the queue drains",
+                !mc_comp_txq_non_ack_full(g_comp_txq), "background_resume");
+
+    /* Timeout ages from admission, even if a duty/collision retry is pending. */
     mc_comp_txq_init(g_comp_txq);
     memset(t_duty, 0, sizeof(t_duty));
-    g_t19_cad_busy_left = 200u;
-    g_t19_tx_calls = 0u; g_t19_cad_calls = 0u;
-    const u8 core_stats[] = { CMD_GET_STATS, 0u };
-    t20_comp_cmd(core_stats, sizeof(core_stats), frame_out, sizeof(frame_out));
-    u32 errs_before = rd_le16(frame_out + 11u);
-    wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 0u);
-    wr_le32(dm + 3u, 1760000850u);
-    n = t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
-    expect_cond("F-LBT-002: DM accepted into busy queue", n >= 13u && frame_out[3] == RESP_CODE_SENT, "cad_queued");
-    u32 idle_timeout = rd_le32(frame_out + 9u);
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 0u, t_duty, &ops21, g_comp_tx_pkt);
-    wr_le32(dm + 3u, 1760000851u);
-    n = t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
-    expect_cond("F-LBT-002: queued DM advertises the full remaining CAD window",
-                n >= 13u && frame_out[3] == RESP_CODE_SENT &&
-                rd_le32(frame_out + 9u) >= idle_timeout + 4000u, "cad_estimate");
-    for (u32 k = 1u; k <= 100u; k++)
-        mc_comp_txq_poll(g_comp_txq, t_node_c, k * 40u, t_duty, &ops21, g_comp_tx_pkt);
-    n = t20_comp_cmd(core_stats, sizeof(core_stats), frame_out, sizeof(frame_out));
-    expect_cond("F-LBT-002: CAD expiry increments the public error counter once",
-                n >= 14u && frame_out[3] == RESP_CODE_STATS && frame_out[4] == 0u &&
-                rd_le16(frame_out + 11u) == errs_before + 1u, "cad_expiry_stats");
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 4040u, t_duty, &ops21, g_comp_tx_pkt);
-    expect_cond("F-LBT-002: non-clear past the 4 s deadline never authorizes TX",
-                g_t19_cad_calls == 102u && g_t19_tx_calls == 0u, "cad_expire");
-    g_t19_cad_busy_left = 0u;
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 4080u, t_duty, &ops21, g_comp_tx_pkt);
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 4090u, t_duty, &ops21, g_comp_tx_pkt);
-    expect_cond("F-LBT-002: next queued DM transmits only after its own clear scan",
-                g_t19_cad_calls == 103u && g_t19_tx_calls == 1u, "cad_next");
+    g_t19_cad_busy_left = 10000u;
+    g_t19_tx_calls = 0u;
+    const u32 at = 0u - 1000u;
+    wr_le32(t_node_c + NODE_OFF_UPTIME_MS, at);
+    wr_le32(tracked + 2u, 210u);
+    t20_comp_cmd(tracked, 21u, frame_out, sizeof(frame_out));
+    n = t20_comp_cmd(tracked, 21u, frame_out, sizeof(frame_out));
+    expect_cond("queue: duplicate token cannot enqueue a second copy",
+                n == 5u && frame_out[3] == RESP_CODE_ERR, "token_dup");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, at, t_duty, &ops21, g_comp_tx_pkt);
+    mc_comp_txq_poll(g_comp_txq, t_node_c, at + 59999u, t_duty, &ops21, g_comp_tx_pkt);
+    wr_le32(pollq + 4u, 210u);
+    n = t20_comp_cmd(pollq, 8u, frame_out, sizeof(frame_out));
+    expect_cond("queue: waiting at 59999ms across uptime wrap", n == 12u && frame_out[11] == 1u, "wrap_wait");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, at + 60000u, t_duty, &ops21, g_comp_tx_pkt);
+    n = t20_comp_cmd(pollq, 8u, frame_out, sizeof(frame_out));
+    expect_cond("queue: expired at 60000ms without TX", n == 12u && frame_out[11] == 3u && !g_t19_tx_calls, "wrap_expiry");
 
     /* 30 actual CAD deferrals straddle a retry timestamp of zero. They must
      * not consume any of the duty retries or charge airtime. */
     mc_comp_txq_init(g_comp_txq);
     memset(t_duty, 0, sizeof(t_duty));
     g_t19_tx_calls = 0u; g_t19_cad_calls = 0u; g_t19_cad_busy_left = 30u;
+    wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 0u - 1200u);
     wr_le32(dm + 3u, 1760000852u);
     t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
     for (u32 k = 0u; k < 30u; k++)
@@ -3477,7 +3502,7 @@ static void test_sec23_issues_33_35(void) {
     n = t20_comp_cmd(sendm, 19u, frame_out, sizeof(frame_out));
     u32 to_idle = (n >= 13u && frame_out[3] == RESP_CODE_SENT) ? rd_le32(frame_out + 9u) : 0u;
     expect_cond("#33: baseline idle 0-hop ACK timeout computed",
-                to_idle > 500u && to_idle < 4000u, "to_idle");
+                to_idle > 60500u && to_idle < 64000u, "to_idle");
 
     /* 33a: Deplete duty cycle so packet is delayed in queue LONGER than to_idle (~6000ms) */
     mc_comp_txq_init(g_comp_txq);
@@ -3487,7 +3512,7 @@ static void test_sec23_issues_33_35(void) {
     mc_dutycycle_allow(t_duty, 1000u, 360600u, 9u);
     mc_comp_txq_bind_duty(g_comp_txq, t_duty);
 
-    TestTxOps ops33 = { t20_duty_cb, t19_cad_cb, t21_tx_capture_cb, NULL, NULL, NULL };
+    TestTxOps ops33 = { t20_duty_cb, t19_cad_cb, t21_tx_capture_cb, NULL, NULL, NULL, NULL };
     g_t20_duty_force_wait = 0u;
     g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
     g_t19_cad_calls = 0u; g_t19_cad_busy_left = 0u;
@@ -3505,7 +3530,7 @@ static void test_sec23_issues_33_35(void) {
 
     /* Enqueue and poll at t=1000 and after to_idle has already elapsed (t=1000+to_idle+500) */
     mc_comp_txq_poll(g_comp_txq, t_node_c, 1000u, t_duty, &ops33, g_comp_tx_pkt);
-    u32 t_mid = 1000u + to_idle + 500u;
+    u32 t_mid = 1000u + (to_idle - 60000u) + 500u;
     mc_comp_txq_poll(g_comp_txq, t_node_c, t_mid, t_duty, &ops33, g_comp_tx_pkt);
     expect_cond("#33: packet still queued past original to_idle, client timer NOT expired",
                 g_t21_tx_cap_cnt == 0u && t_mid < 1000u + to_delayed, "not_expired_before_tx");
@@ -3658,7 +3683,7 @@ static void test_sec24_led_off_tx(void) {
     wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 12u);
     pkt[PKT_OFF_PAYLOAD] = 0x55u;
 
-    TestTxOps ops = { NULL, NULL, t19_tx_cb, NULL, t24_led_cb, NULL };
+    TestTxOps ops = { NULL, NULL, t19_tx_cb, NULL, t24_led_cb, NULL, NULL };
     g_t19_tx_rc = 0u;
 
     /* 1. Repeater TX queue: led on -> led_set(1) called; set led off -> led_set(1) NOT called */
@@ -4769,6 +4794,112 @@ static void test_sec30_gps_guard(void) {
     sec_end();
 }
 
+/* ============================================================================
+ * 31. Software LBT: defer TX while receiving / channel above int.thresh
+ * ============================================================================ */
+static u32 g_t31_lbt_busy;
+static u32 t31_lbt_cb(void) { return g_t31_lbt_busy; }
+
+static void test_sec31_software_lbt(void) {
+    sec_begin("31. Software LBT (isReceiving + int.thresh)");
+
+    static TestTxOps ops = { NULL, NULL, t19_tx_cb, NULL, NULL, NULL, t31_lbt_cb };
+    static ALIGN4 u8 pkt[PKT_STRUCT_SIZE];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD);
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 10u);
+    pkt[PKT_OFF_PAYLOAD] = 0x42u;
+
+    u32 wait = 0u;
+    g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
+    g_t31_lbt_busy = 1u;
+    u32 st = mc_comp_tx_exec(t_node_c, pkt, 1000u, NULL, 0u, (const void *)&ops, &wait);
+    expect_cond("lbt: busy (receiving/hot) defers companion TX",
+                st == 1u && wait > 0u && g_t19_tx_calls == 0u, "comp_defer");
+
+    g_t31_lbt_busy = 0u;
+    wait = 0u;
+    st = mc_comp_tx_exec(t_node_c, pkt, 1400u, NULL, 0u, (const void *)&ops, &wait);
+    expect_cond("lbt: clear channel admits companion TX",
+                st == 0u && wait == 0u && g_t19_tx_calls == 1u, "comp_tx");
+
+    /* Repeater relay queue: busy LBT keeps the item queued and retries. */
+    mc_txq_init(t_txq);
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 1000u);
+    g_t19_tx_calls = 0u; g_t19_tx_rc = 0u; g_t31_lbt_busy = 1u;
+    mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 1000u, 0u, 0u, NULL);
+    for (u32 tm = 1000u; tm <= 3000u; tm += 100u) (void)mc_txq_poll(t_txq, t_node_r, tm, t_duty, (const void *)&ops);
+    expect_cond("lbt: busy keeps relay packet queued (no TX)",
+                g_t19_tx_calls == 0u && g_rptr_txq_len != 0u, "relay_defer");
+    g_t31_lbt_busy = 0u;
+    for (u32 tm = 3000u; tm <= 5000u; tm += 100u) (void)mc_txq_poll(t_txq, t_node_r, tm, t_duty, (const void *)&ops);
+    expect_cond("lbt: relay TX proceeds once the channel is clear",
+                g_t19_tx_calls == 1u, "relay_tx");
+
+    /* Physical TX/CAD must never run at the expiry of a still-busy item. */
+    TestTxOps both = { t19_duty_cb, t19_cad_cb, t19_tx_cb, NULL, NULL, NULL, t31_lbt_cb };
+    rptr_cmd("set cad on");
+    mc_txq_init(t_txq);
+    g_t19_tx_calls = g_t19_cad_calls = g_t19_cad_busy_left = 0u;
+    g_t31_lbt_busy = 1u;
+    mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 1000u, 0u, 4u, NULL);
+    for (u32 tm = 1000u; tm <= 8000u; tm += 80u)
+        (void)mc_txq_poll(t_txq, t_node_r, tm, t_duty, &both);
+    expect_cond("lbt: relay expires while busy without falling through to CAD or TX",
+                g_t19_cad_calls == 0u && g_t19_tx_calls == 0u && g_rptr_txq_len == 0u, "relay_no_force");
+
+    /* Real radio driver + mock SPI, not only the queue callback. */
+    extern u32 mc_radio_lbt_busy(u32);
+    extern i16 mc_stats_get_noise_floor(void);
+    extern u32 mock_millis;
+    extern u8 mock_lbt_rssi_raw;
+    mock_hal_reset_state();
+#if defined(ARCH_RV32)
+    extern u32 lr2021_init(const void *);
+    extern u32 mock_irq_flags;
+    u32 *irq = &mock_irq_flags;
+    const u32 pre = 1u << 5, header = 1u << 6, done = 1u << 18;
+    const u32 scale = 1u;
+    expect_cond("lbt: LR2021 mock initializes", lr2021_init(t_node_r + NODE_OFF_RADIO) == 0u, "lr_init");
+#else
+    extern u32 mock_next_irq;
+    u32 *irq = &mock_next_irq;
+    const u32 pre = 4u, header = 16u, done = 2u;
+    const u32 scale = 2u;
+    expect_cond("lbt: SX1262 mock initializes", sx1262_init(t_node_r + NODE_OFF_RADIO) == 0u, "sx_init");
+#endif
+    *irq = 0u;
+    mock_lbt_rssi_raw = 0u;
+    expect_cond("lbt: invalid 0 RSSI sample does not masquerade as energy",
+                mc_radio_lbt_busy(6u) == 0u, "rssi_invalid");
+    mock_lbt_rssi_raw = 255u;
+    expect_cond("lbt: invalid FF RSSI sample does not masquerade as energy",
+                mc_radio_lbt_busy(6u) == 0u, "rssi_invalid_ff");
+    i32 nf = mc_stats_get_noise_floor();
+    mock_lbt_rssi_raw = (u8)((-nf - 6) * (i32)scale);
+    expect_cond("lbt: RSSI equal to threshold is not busy",
+                mc_radio_lbt_busy(6u) == 0u, "rssi_equal");
+    mock_lbt_rssi_raw = (u8)((-nf - 7) * (i32)scale);
+    expect_cond("lbt: valid RSSI above threshold defers only with RSSI enabled",
+                mc_radio_lbt_busy(6u) == 1u && mc_radio_lbt_busy(0u) == 0u, "rssi_active");
+    mock_millis = 0u;
+    *irq = pre;
+    expect_cond("lbt: preamble at uptime zero defers with RSSI disabled",
+                mc_radio_lbt_busy(0u) == 1u, "pre_zero");
+    mock_millis = 1u;
+    *irq = header;
+    expect_cond("lbt: valid header takes over from preamble",
+                mc_radio_lbt_busy(0u) == 1u, "active_header");
+    mock_millis = 80000u;
+    *irq = done | header;
+    expect_cond("lbt: completed frame stays pending for the RX poller",
+                mc_radio_lbt_busy(0u) == 1u && *irq == (done | header), "rx_done");
+    *irq = 0u;
+    expect_cond("lbt: after RX consumes frame, channel is released",
+                mc_radio_lbt_busy(0u) == 0u, "rx_done_consumed");
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -4804,6 +4935,7 @@ void test_main(void) {
     test_sec29_rtc_millis();
     test_sec30_gps_guard();
     test_sec26_comp_full_persistence();
+    test_sec31_software_lbt();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

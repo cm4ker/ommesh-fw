@@ -3044,7 +3044,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     mc_comp_txq_init(g_comp_txq);
     mc_ack_table_init(0);
     g_comp_pending_login = 0xCAFEBABEu;
-    for (u32 i = 0u; i < 8u; i++) {
+    for (u32 i = 0u; i < 7u; i++) {
         memset(t_pkt1, 0, sizeof(t_pkt1));
         t_pkt1[PKT_OFF_HEADER] = (MC_PT_ACK << 2) | MC_ROUTE_DIRECT;
         wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 4u);
@@ -3144,12 +3144,13 @@ typedef struct {
     void (*radio_set_rx)(void);
     void (*led_set)(u32 on);
     void (*log_write)(const u8 *buf, u32 len);
+    u32  (*radio_lbt_busy)(void);
 } T19TxOps;
 
 static u8 t19_rptr_txq[2600] __attribute__((aligned(4)));
 
 static void test_19_upstream_dm_ack_parity(void) {
-    static const T19TxOps ops = { NULL, NULL, t19_radio_tx, NULL, NULL, NULL };
+    static const T19TxOps ops = { NULL, NULL, t19_radio_tx, NULL, NULL, NULL, NULL };
 
     init_node(t_node_a, SEED_A, "Alice19", MC_ADV_TYPE_CHAT);
     init_node(t_node_b, SEED_B, "Bob19", MC_ADV_TYPE_CHAT);
@@ -3521,6 +3522,7 @@ static void test_20_direct_resend_and_ack_reliability(void) {
     CHECK(memcmp(cli_out, "> 2, resends 2/3 (66%)", 22u) == 0, "t20_e_ratio");
 
     /* --- 20f: Non-invasive LBT gate, per-hop {120,240,360}ms recheck, 4s drop (never forced) --- */
+    CHECK_EQ(mc_repeater_cli(t_node_b, (const u8 *)"set cad on", 10u, t_out, 64u), 2u, "t20_f_cad_opt_in");
     mc_txq_init(t19_rptr_txq);
     mc_txq_set_resend_busy_cb(t19_rptr_txq, t20_resend_busy_cb);
     t19_tx_cnt = 0u;
@@ -3552,9 +3554,9 @@ static void test_20_direct_resend_and_ack_reliability(void) {
     CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, t_due + 240u, NULL, &ops_cad), 0u, "t20_f_240_recheck");
     CHECK_EQ(t20_resend_busy_calls, 2u, "t20_f_rechecked_at_240");
 
-    /* Past 4000ms busy: final radio_cad check -> still busy -> resend DROPPED (never forced) */
+    /* Past the busy deadline, drop the resend without leaving RX for CAD. */
     CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, t_due + 4100u, NULL, &ops_cad), 0u, "t20_f_4s_drop");
-    CHECK_EQ(t20_cad_calls, 2u, "t20_f_final_cad_check");
+    CHECK_EQ(t20_cad_calls, 1u, "t20_f_no_final_cad");
     CHECK_EQ(g_rptr_txq_len, 0u, "t20_f_dropped");
     CHECK_EQ(t19_tx_cnt, 1u, "t20_f_never_forced");
 

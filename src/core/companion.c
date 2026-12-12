@@ -49,7 +49,7 @@ static u32 finish_err(u8 *out_frame, CompWriter *w, u8 code) {
 }
 
 static inline u32 cmp_txq_full(void) {
-    if (g_comp_txq.count >= MC_COMP_TXQ_CAP) {
+    if (mc_comp_txq_non_ack_full(&g_comp_txq)) {
         mc_stats_note_err_event();
         return 1u;
     }
@@ -417,11 +417,14 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     if (in_len < 4u || out_cap < 4u) return 0u;
     if (in_frame[0] != COMP_FRAME_IN) return 0u;
     u32 plen = mc_rd_le16(in_frame + 1u);
-    if (plen == 0u || plen > COMP_MAX_FRAME_SIZE || plen + 3u > in_len) return 0u;
+    if (plen == 0u || plen > MC_COMP_FRAME_IN_MAX || plen + 3u > in_len) return 0u;
 
     const u8 *in = in_frame + 3u;
+    if (plen > COMP_MAX_FRAME_SIZE && (in[0] != MCRS_OPCODE || in[1] != MCRS_SUB_TX_QUEUE_SEND)) return 0u;
     mc_companion_init_channels();
     g_comp_txq.staged_ack = 0u;
+    g_comp_txq.staged_text = 0u;
+    g_comp_txq.staged_token = 0u;
 
     CompWriter w = { out_frame + 3u, 0u, out_cap - 3u };
     u8 cmd = in[0];
@@ -519,6 +522,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         g_comp_tx_pkt.payload_len = (u16)(elen + 1u);
         mc_companion_apply_flood_scope(&g_comp_tx_pkt);
         cmp_mark_own_pkt(node, &g_comp_tx_pkt);
+        g_comp_txq.staged_text = 1u;
         node->flags |= NODE_FLAG_TX_PENDING;
         return finish_ok(out_frame, &w);
     }
@@ -622,11 +626,15 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         u32 elen = mc_encrypt_then_mac(secret32, g_comp_tx_pkt.payload + 2u, temp, temp_len);
         g_comp_tx_pkt.payload_len = (u16)(elen + 2u);
         u32 sent_flag = cmp_route_to_contact(node, &g_comp_tx_pkt, slot);
+        g_comp_txq.staged_text = txt_type == 0u;
 
         cmp_put8(&w, RESP_CODE_SENT);
         cmp_put8(&w, (u8)sent_flag);
         cmp_put32(&w, expected_ack);
-        cmp_put32(&w, cmp_est_tx_timeout_ms(node, &g_comp_tx_pkt));
+        u32 timeout = cmp_est_tx_timeout_ms(node, &g_comp_tx_pkt);
+        /* Legacy apps start the ACK timer on admission, not on radio TX. */
+        if (txt_type == 0u && timeout <= 0xFFFFFFFFu - MC_COMP_TXQ_TEXT_MS) timeout += MC_COMP_TXQ_TEXT_MS;
+        cmp_put32(&w, timeout);
         return wrap_frame(out_frame, w.pos);
     }
 

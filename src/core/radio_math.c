@@ -148,3 +148,19 @@ u32 mc_radio_est_timeout_ms(const RadioParams *cfg, const Packet *pkt) {
     }
     return 500u + ((air * 6u + 250u) * (hops + 1u));
 }
+
+/* ----------------------------------------------------------------------------
+ * Software LBT hooks. Weak defaults keep QEMU/unit builds linkable; the radio
+ * drivers provide strong definitions (SX1262 on ARM/Xtensa, LR2021 on RV32).
+ * ------------------------------------------------------------------------- */
+__attribute__((weak)) u32 mc_radio_is_receiving(void) { return 0u; }
+__attribute__((weak)) i32 mc_radio_rssi_inst(void) { return 0; }
+
+u32 mc_radio_lbt_busy(u32 int_thresh) {
+    if (mc_radio_is_receiving() != 0u) return 1u;
+    if (int_thresh == 0u) return 0u;
+    i32 rssi = mc_radio_rssi_inst();
+    if (rssi >= 0) return 0u; /* no RSSI sample; IRQ guard already passed */
+    i32 nf   = (i32)mc_stats_get_noise_floor();
+    return (rssi > nf + (i32)int_thresh) ? 1u : 0u;
+}

@@ -7,6 +7,8 @@
  * ============================================================================ */
 #include "test_harness.h"
 
+u8 mock_lbt_rssi_raw;
+
 #if defined(ARCH_RV32)
 /* ===================== LR2021 Mock HAL (RV32 / ESP32-C6) ===================== */
 u32 mock_cmd_count;
@@ -39,6 +41,7 @@ u32 mock_rx_has_crc = 1;
 u8  mock_rx_fifo[260];
 
 void mock_hal_reset(void) {
+    mock_lbt_rssi_raw = 0u;
     mock_cmd_count = 0;
     memset(mock_cmd_log, 0, sizeof(mock_cmd_log));
     mock_pending_cmd = 0;
@@ -97,6 +100,10 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
             if (len >= 4) { rx[2] = 0x01; rx[3] = 0x19; }
             return;
         }
+        if (pend == LR2021_CMD_GET_RSSI_INST) {
+            if (len >= 4u) { rx[2] = mock_lbt_rssi_raw; rx[3] = 0u; }
+            return;
+        }
         if (pend == LR2021_CMD_GET_ERRORS) {
             if (len >= 4) { rx[2] = 0; rx[3] = 0; }
             return;
@@ -129,6 +136,7 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
     switch (op) {
     case LR2021_CMD_GET_VERSION:
     case LR2021_CMD_GET_ERRORS:
+    case LR2021_CMD_GET_RSSI_INST:
     case LR2021_CMD_GET_RX_PKT_LENGTH:
     case LR2021_CMD_GET_LORA_PKT_STATUS:
         mock_pending_cmd = op;
@@ -226,6 +234,7 @@ u32 mock_pkt_snr;
 u32 mock_millis;
 
 void mock_hal_reset_state(void) {
+    mock_lbt_rssi_raw = 0u;
     mock_cmd_count = 0;
     memset(mock_cmd_log, 0, sizeof(mock_cmd_log));
     mock_reset_count = 0;
@@ -308,6 +317,9 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
             mock_tx_len = n;
             memcpy(mock_tx_buf, tx + 2, n);
         }
+        break;
+    case SX1262_CMD_GET_RSSI_INST:
+        if (rx && len >= 3u) rx[2] = mock_lbt_rssi_raw;
         break;
     case SX1262_CMD_GET_IRQ_STATUS:
         if (rx && len >= 4) {

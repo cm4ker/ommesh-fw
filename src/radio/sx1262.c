@@ -9,6 +9,10 @@ extern u32  hal_millis(void)         __attribute__((weak));
 extern void hal_wdt_feed(void)       __attribute__((weak));
 
 static RadioParams sx_cfg;
+static u32         sx_lbt_act_ms;      /* first preamble/header seen (software LBT) */
+static u16         sx_lbt_pre_ms = 64u;/* stale timeout while only preamble is seen */
+static u16         sx_lbt_pkt_ms = 3000u; /* stale timeout for a full frame */
+static u8          sx_lbt_hdr;
 static u8          sx_tx_buf[272] __attribute__((aligned(4)));
 static u8          sx_rx_buf[272] __attribute__((aligned(4)));
 
@@ -259,10 +263,31 @@ u32 sx1262_init(const RadioParams *cfg) {
         sx_modify_reg(SX1262_REG_HELTEC_V4_PATCH, 0x01u, 0x00u);
     }
 
+    /* Software-LBT stale timeouts derived from the configured modulation. */
+    {
+        u32 bw = sx_cfg.bw_hz ? sx_cfg.bw_hz : 62500u;
+        u32 sf = sx_cfg.sf;
+        if (sf < 5u) sf = 5u;
+        if (sf > 12u) sf = 12u;
+        u32 tsym_ms = mc_udiv32((1u << sf) * 1000u, bw);
+        if (tsym_ms == 0u) tsym_ms = 1u;
+        u32 pre = (u32)sx_cfg.preamble_len + 8u;
+        u32 pre_ms = pre * tsym_ms;
+        if (pre_ms > 4000u) pre_ms = 4000u;
+        u32 pkt_ms = mc_radio_airtime_ms(&sx_cfg, 255u);
+        if (pkt_ms > 60000u) pkt_ms = 60000u;
+        if (pkt_ms < pre_ms) pkt_ms = pre_ms + 1000u;
+        if (pkt_ms > 60000u) pkt_ms = 60000u;
+        sx_lbt_pre_ms = (u16)pre_ms;
+        sx_lbt_pkt_ms = (u16)pkt_ms;
+    }
+
     return sx1262_set_rx();
 }
 
 u32 sx1262_set_rx(void) {
+    sx_lbt_act_ms = 0u;
+    sx_lbt_hdr = 0u;
     hal_radio_fem_mode(1u);
     if (sx_set_standby() != 0u) return 2u;
     u8 rxg = (sx_cfg.flags & 0x01u) ? 0x96u : 0x94u;
@@ -434,4 +459,41 @@ u32 sx1262_sleep(void) {
     (void)sx_clear_irq(SX1262_IRQ_ALL);
     u8 cfg = 0x00u; /* cold-start sleep, RTC wakeup disabled (~160 nA) */
     return sx_cmd(SX1262_CMD_SET_SLEEP, &cfg, 1u);
+}
+
+/* ============================================================================
+ * Software LBT (upstream MeshCore parity): detect a packet that is actually
+ * being received from the SX1262 IRQ flags, not just channel energy.
+ * PREAMBLE_DETECTED / SYNC_WORD_VALID / HEADER_VALID are latched by the chip;
+ * stale latches are cleared after a modulation-derived timeout so a noise
+ * preamble can never block TX forever.
+ * ============================================================================ */
+#define SX1262_IRQ_SYNC_WORD_VALID (0x0008u)
+
+u32 mc_radio_is_receiving(void) {
+    u16 irq = 0u;
+    if (sx_get_irq(&irq) != 0u) return 1u;
+    /* The RX poller owns completed packets and their terminal IRQs. */
+    if ((irq & SX1262_IRQ_RX_DONE) != 0u) return 1u;
+    u32 (*ms)(void) = (u32 (*)(void))mc_weak_ptr(hal_millis);
+    u32 now = ms ? ms() : 0u;
+    u16 act = (u16)(SX1262_IRQ_PREAMBLE_DETECTED | SX1262_IRQ_HEADER_VALID |
+                    SX1262_IRQ_SYNC_WORD_VALID);
+    if ((irq & SX1262_IRQ_HEADER_ERR) != 0u) {
+        if (sx_clear_irq(act | SX1262_IRQ_HEADER_ERR) != 0u) return 1u;
+    } else if ((irq & SX1262_IRQ_HEADER_VALID) != 0u) {
+        if (sx_lbt_hdr != 2u) { sx_lbt_hdr = 2u; sx_lbt_act_ms = now; }
+        if ((u32)(now - sx_lbt_act_ms) <= sx_lbt_pkt_ms) return 1u;
+        if (sx_clear_irq(act) != 0u) return 1u;
+    } else if ((irq & (u16)(SX1262_IRQ_PREAMBLE_DETECTED | SX1262_IRQ_SYNC_WORD_VALID)) != 0u) {
+        if (sx_lbt_hdr != 1u) { sx_lbt_hdr = 1u; sx_lbt_act_ms = now; }
+        if ((u32)(now - sx_lbt_act_ms) <= sx_lbt_pre_ms) return 1u;
+        if (sx_clear_irq((u16)(SX1262_IRQ_PREAMBLE_DETECTED | SX1262_IRQ_SYNC_WORD_VALID)) != 0u) return 1u;
+    }
+    sx_lbt_hdr = 0u;
+    return 0u;
+}
+
+i32 mc_radio_rssi_inst(void) {
+    return sx1262_get_rssi_inst();
 }

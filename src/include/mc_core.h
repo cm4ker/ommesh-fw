@@ -178,6 +178,11 @@ u32 mc_radio_match_bw_hz(u32 bw_hz);
 u32 mc_radio_snap_bw_hz(u32 bw_hz);
 u32 mc_radio_est_timeout_ms(const RadioParams *cfg, const Packet *pkt);
 
+/* Software LBT (upstream MeshCore parity): IRQ-based "receiving" + RSSI int.thresh */
+u32 mc_radio_is_receiving(void);
+i32 mc_radio_rssi_inst(void);
+u32 mc_radio_lbt_busy(u32 int_thresh);
+
 /* RTC time math: 1024 Hz counter -> monotonic milliseconds (mod 2^32) */
 u32 mc_rtc_to_ms(u32 epoch_ms, u32 counter);
 
@@ -560,6 +565,7 @@ typedef struct {
     void (*radio_set_rx)(void);
     void (*led_set)(u32 on);
     void (*log_write)(const u8 *buf, u32 len);
+    u32  (*radio_lbt_busy)(void);   /* software LBT: 1 = receiving / channel above int.thresh */
 } McTxOps;
 
 extern u32 g_rptr_txq_len;
@@ -590,12 +596,28 @@ u32  mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_
 /* Companion TX FIFO queue: preserves deferred packets across new commands (#26)
  * and uses active CLI dutycycle/af setting (#29). */
 #define MC_COMP_TXQ_CAP         8u
+#define MC_COMP_TXQ_TEXT_MS     60000u
+#define MC_COMP_FRAME_IN_MAX   180u /* fixed BLE host RX buffers */
+#define MC_COMP_TXQ_HISTORY    32u
+#define MC_COMP_TX_UNKNOWN     0u
+#define MC_COMP_TX_WAITING     1u
+#define MC_COMP_TX_SENT        2u
+#define MC_COMP_TX_EXPIRED     3u
+#define MC_COMP_TX_FAILED      4u
 
 typedef struct {
     Packet items[MC_COMP_TXQ_CAP];
     u32    ack_crc[MC_COMP_TXQ_CAP]; /* expected ACK tag per slot (0 = none), touched on actual TX (#33) */
     u32    send_at_ms[MC_COMP_TXQ_CAP]; /* 0 = ready immediately; else earliest TX uptime_ms */
+    u32    queued_at_ms[MC_COMP_TXQ_CAP];
+    u32    token[MC_COMP_TXQ_CAP];
+    u8     kind[MC_COMP_TXQ_CAP];   /* 0=other, 1=text, 2=ACK */
+    u32    history_token[MC_COMP_TXQ_HISTORY];
+    u8     history_state[MC_COMP_TXQ_HISTORY];
+    u8     history_next;
+    u8     staged_text;
     u32    staged_ack;
+    u32    staged_token;
     u8     head;
     u8     tail;
     u8     count;
@@ -607,6 +629,10 @@ typedef struct {
 } McCompTxQueue;
 
 void mc_comp_txq_init(McCompTxQueue *q);
+u32  mc_comp_txq_non_ack_full(const McCompTxQueue *q);
+u8   mc_comp_txq_status(const McCompTxQueue *q, u32 token);
+u32  mc_comp_txq_tracked_ack_pending(const McCompTxQueue *q, u32 ack);
+
 void mc_comp_txq_bind_duty(McCompTxQueue *q, void *duty_st);
 u32  mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 now_ms);
 u32  mc_comp_txq_push(McCompTxQueue *q, const Packet *pkt);

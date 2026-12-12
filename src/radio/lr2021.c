@@ -51,6 +51,10 @@ static const u8 k_sf6_legacy_off[11] = {
 };
 
 static RadioParams lr_cfg;
+static u32         lr_lbt_act_ms;
+static u16         lr_lbt_pre_ms = 64u;
+static u16         lr_lbt_pkt_ms = 3000u;
+static u8          lr_lbt_hdr;
 static u32         lr_cal_freq_hz;
 static u8          lr_initialized;
 static u8          lr_tx_buf[264] __attribute__((aligned(4)));
@@ -86,11 +90,18 @@ static u32 lr_read(u16 cmd, const u8 *args, u32 arg_len, u8 *out, u32 out_len) {
     return 0u;
 }
 
-static u32 lr_irq_status(void) {
-    if (lr_wait_busy(50u) != 0u) return 0u;
+static u32 lr_read_irq_status(u32 *out) {
+    if (lr_wait_busy(50u) != 0u) return 1u;
     memset(lr_tx_buf, 0, 6u);
     hal_spi_xfer(lr_tx_buf, lr_rx_buf, 6u);
-    return mc_rd_be32(lr_rx_buf + 2u);
+    *out = mc_rd_be32(lr_rx_buf + 2u);
+    return 0u;
+}
+
+static u32 lr_irq_status(void) {
+    u32 irq = 0u;
+    (void)lr_read_irq_status(&irq);
+    return irq;
 }
 
 static u32 lr_clear_irq(u32 mask) {
@@ -249,10 +260,31 @@ u32 lr2021_init(const RadioParams *cfg) {
     if ((err = lr_write(LR2021_CMD_SET_TX_PARAMS, txp, 2u)) != 0u) return err;
 
     lr_initialized = 1u;
+
+    /* Software-LBT stale timeouts derived from the configured modulation. */
+    {
+        u32 bw = lr_cfg.bw_hz ? lr_cfg.bw_hz : 62500u;
+        u32 sf = lr_cfg.sf;
+        if (sf < 5u) sf = 5u;
+        if (sf > 12u) sf = 12u;
+        u32 tsym_ms = mc_udiv32((1u << sf) * 1000u, bw);
+        if (tsym_ms == 0u) tsym_ms = 1u;
+        u32 pre = (u32)lr_cfg.preamble_len + 8u;
+        u32 pre_ms = pre * tsym_ms;
+        if (pre_ms > 4000u) pre_ms = 4000u;
+        u32 pkt_ms = mc_radio_airtime_ms(&lr_cfg, 255u);
+        if (pkt_ms > 60000u) pkt_ms = 60000u;
+        if (pkt_ms < pre_ms) pkt_ms = pre_ms + 1000u;
+        if (pkt_ms > 60000u) pkt_ms = 60000u;
+        lr_lbt_pre_ms = (u16)pre_ms;
+        lr_lbt_pkt_ms = (u16)pkt_ms;
+    }
     return lr2021_set_rx();
 }
 
 u32 lr2021_set_rx(void) {
+    lr_lbt_act_ms = 0u;
+    lr_lbt_hdr = 0u;
     hal_radio_fem_mode(1u);
     u32 err = lr_standby();
     if (err != 0u) return err;
@@ -433,4 +465,34 @@ u32 lr2021_sleep(void) {
     (void)lr_clear_irq(0xFFFFFFFFu);
     u8 cfg = 0x00u; /* cold sleep, no retention, no RTC wake */
     return lr_write(LR2021_CMD_SET_SLEEP, &cfg, 1u);
+}
+
+/* ============================================================================
+ * Software LBT (upstream MeshCore parity): packet-in-flight detection from the
+ * LR2021 IRQ status with modulation-derived stale timeouts.
+ * ============================================================================ */
+u32 mc_radio_is_receiving(void) {
+    u32 irq;
+    if (!lr_initialized || lr_read_irq_status(&irq) != 0u) return 1u;
+    /* The RX poller owns completed packets and their terminal IRQs. */
+    if ((irq & LR_IRQ_RX_DONE) != 0u) return 1u;
+    u32 (*ms)(void) = (u32 (*)(void))mc_weak_ptr(hal_millis);
+    u32 now = ms ? ms() : 0u;
+    if ((irq & LR_IRQ_HDR_CRC_ERR) != 0u) {
+        if (lr_clear_irq((LR_IRQ_PREAMBLE_DET | LR_IRQ_HEADER_VALID) | LR_IRQ_HDR_CRC_ERR) != 0u) return 1u;
+    } else if ((irq & LR_IRQ_HEADER_VALID) != 0u) {
+        if (lr_lbt_hdr != 2u) { lr_lbt_hdr = 2u; lr_lbt_act_ms = now; }
+        if ((u32)(now - lr_lbt_act_ms) <= lr_lbt_pkt_ms) return 1u;
+        if (lr_clear_irq((LR_IRQ_PREAMBLE_DET | LR_IRQ_HEADER_VALID)) != 0u) return 1u;
+    } else if ((irq & LR_IRQ_PREAMBLE_DET) != 0u) {
+        if (lr_lbt_hdr != 1u) { lr_lbt_hdr = 1u; lr_lbt_act_ms = now; }
+        if ((u32)(now - lr_lbt_act_ms) <= lr_lbt_pre_ms) return 1u;
+        if (lr_clear_irq(LR_IRQ_PREAMBLE_DET) != 0u) return 1u;
+    }
+    lr_lbt_hdr = 0u;
+    return 0u;
+}
+
+i32 mc_radio_rssi_inst(void) {
+    return lr2021_get_rssi_inst();
 }

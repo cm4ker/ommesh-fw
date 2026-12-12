@@ -6,6 +6,7 @@
 #include "mc_types.h"
 #include "mc_core.h"
 #include "mc_alerts.h"
+extern u32 mc_companion_handle_frame(NodeState *, const u8 *, u32, u8 *, u32);
 
 #define MCRS_ERR_UNSUPPORTED    1u
 #define MCRS_ERR_NOT_FOUND      2u
@@ -464,6 +465,9 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         u8 wb = mcrs_resolve_board(node);
         u8 wr = (node && node->role == MC_ADV_TYPE_CHAT) ? MCRS_ROLE_COMPANION : MCRS_ROLE_REPEATER;
         u32 caps = mcrs_compute_caps(node, wb, wr);
+#ifndef ROLE_REPEATER
+        if (wr == MCRS_ROLE_COMPANION) caps |= MCRS_CAP_TX_QUEUE;
+#endif
 
         out[0] = MCRS_OPCODE;
         out[1] = MCRS_SUB_INFO;
@@ -489,6 +493,47 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         mcrs_resolve_board(node) == MC_ALERT_WIRE_BOARD)
         return mc_alert_repeat_command(in, in_len, out, out_cap);
 #endif
+#endif
+
+#ifndef ROLE_REPEATER
+    if (sub == MCRS_SUB_TX_QUEUE && node && node->role == MC_ADV_TYPE_CHAT) {
+        if (in_len != 8u || in[2] != 1u || in[3] != 0u || mc_rd_le32(in + 4u) == 0u)
+            goto queue_bad;
+        if (out_cap < 9u) return 0u;
+        memcpy(out, in, 8u);
+        out[8] = mc_comp_txq_status(&g_comp_txq, mc_rd_le32(in + 4u));
+        return 9u;
+    }
+    if (sub == MCRS_SUB_TX_QUEUE_SEND && node && node->role == MC_ADV_TYPE_CHAT) {
+        if (in_len < 8u || in_len > MC_COMP_FRAME_IN_MAX ||
+            (in[6] != CMD_SEND_CHANNEL_TXT_MSG && in[6] != CMD_SEND_TXT_MSG) || in[7] != 0u ||
+            (node->flags & NODE_FLAG_TX_PENDING) != 0u) goto queue_bad;
+        u32 token = mc_rd_le32(in + 2u);
+        if (!token || mc_comp_txq_status(&g_comp_txq, token) != MC_COMP_TX_UNKNOWN) goto queue_bad;
+        u8 frame[COMP_MAX_FRAME_SIZE + 3u], resp[16u];
+        u32 len = in_len - 6u;
+        frame[0] = COMP_FRAME_IN;
+        mc_wr_le16(frame + 1u, (u16)len);
+        memcpy(frame + 3u, in + 6u, len);
+        /* Do not enqueue if this caller cannot receive a response. */
+        if (out_cap < 10u) return 0u;
+        u32 n = mc_companion_handle_frame(node, frame, len + 3u, resp, sizeof(resp));
+        if (n < 4u) goto queue_bad;
+        if ((node->flags & NODE_FLAG_TX_PENDING) != 0u) {
+            g_comp_txq.staged_token = token;
+            if (!mc_comp_txq_capture_pending(&g_comp_txq, node, &g_comp_tx_pkt)) {
+                out[0] = RESP_CODE_ERR; out[1] = ERR_CODE_TABLE_FULL; return 2u;
+            }
+        }
+        if (resp[3] == RESP_CODE_SENT && n == 13u) {
+            /* The tracked client starts this ACK budget at actual TX. */
+            mc_wr_le32(resp + 9u, mc_radio_est_timeout_ms(&node->radio, &g_comp_tx_pkt));
+        }
+        memcpy(out, resp + 3u, n - 3u);
+        return n - 3u;
+queue_bad:
+        out[0] = RESP_CODE_ERR; out[1] = MCRS_ERR_ILLEGAL_ARG; return 2u;
+    }
 #endif
 
     /* --- 0x70 0x01 SUB_SEND_PEER_DATA --- */
@@ -554,7 +599,7 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
             return 2;
         }
         McCompTxQueue *txq = (McCompTxQueue *)mc_weak_ptr((void *)&g_comp_txq);
-        if (txq && txq->count >= MC_COMP_TXQ_CAP) {
+        if (txq && mc_comp_txq_non_ack_full(txq)) {
             void (*err_fn)(void) = (void (*)(void))mc_weak_ptr((void *)mc_stats_note_err_event);
             if (err_fn) err_fn();
             out[0] = RESP_CODE_ERR; out[1] = ERR_CODE_TABLE_FULL;
