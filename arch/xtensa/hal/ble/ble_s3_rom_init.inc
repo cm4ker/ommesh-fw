@@ -1362,12 +1362,11 @@ s3_ble_ctrl_poll:
     l32i    a5, a4, 0
     beqz    a5, 2f
 
-    /* Non-Harmonic 2-Phase TDM Coexistence Scheduler (69ms period = 37ms BT / 32ms Wi-Fi):
+    /* Two-phase TDM coexistence scheduler:
      *   - Wi-Fi OFF (g_s3_wifi_up == 0): hold Phase 1 (100% pristine BLE RF).
      *   - Wi-Fi ON  (g_s3_wifi_up != 0):
-     *     * Steady-state: 37ms BLE / 32ms Wi-Fi (69ms period: non-harmonic with 30/45ms BLE
-     *       conn intervals & 102.4ms Wi-Fi beacons; never drops 2 consecutive BLE conn events
-     *       and keeps Wi-Fi/MQTT TCP RTT & TLS handshakes responsive).
+     *     * Steady-state: 47ms BLE / 32ms Wi-Fi. With no LE connection,
+     *       allow longer Wi-Fi RX after Companion TCP or DHCP submissions.
      *     * GATT discovery boost (up to 3.5s on LE Connection Complete, cleared early on CCCD):
      *       160ms BLE / 25ms Wi-Fi (86% BLE for fast MTU+GATT while keeping Wi-Fi/MQTT alive!).
      *     * Phase 1 (BLE): 0x60035084&=~2, 0x6003115C/60=-1, 0x60031150&=~3, 0x6002600C&=~2,
@@ -1408,6 +1407,20 @@ s3_ble_ctrl_poll:
     beqz    a13, 1f
     movi    a10, 25
 1:  bltu    a9, a10, .Ltdm_done
+    /* Only defer the phase switch. Keep servicing the ROM scheduler.
+     * callx8 preserves a5..a7, reload the phase timestamp pointer in a8. */
+    .weak mc_wifi_rt_rx_hold
+    movi    a4, mc_wifi_rt_rx_hold
+    beqz    a4, .Ltdm_wifi_dma
+    movi    a12, g_s3_hci_conn_valid
+    l32i    a12, a12, 0
+    or      a12, a12, a13                  /* connected or GATT discovery boost */
+    mov     a10, a5
+    mov     a11, a9
+    callx8  a4
+    movi    a8, g_s3_coex_last_us
+    bnez    a10, .Ltdm_done
+.Ltdm_wifi_dma:
     movi    a10, 0x60033D08                 /* S3_WMAC_TXQ0_PLCP0: defer if Wi-Fi TX in-flight */
     memw
     l32i    a11, a10, 0

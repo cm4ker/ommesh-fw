@@ -228,6 +228,22 @@ static u32 g_wifi_app_peer, g_wifi_app_deadline;
 static u8 g_wifi_app_grant_pending;
 static u32 g_wifi_app_clock;
 #if defined(ARCH_XTENSA)
+/* Keep the receiver on for delayed ACKs and DHCP replies only after a
+ * successful submission. Repeated TX cannot indefinitely defer advertising.
+ * The scheduler still checks the TX descriptor before changing ownership. */
+static u32 g_s3_reply_ms, g_s3_reply_pending;
+static void wrt_expect_reply(u32 now) {
+    g_s3_reply_ms = now;
+    g_s3_reply_pending = 1u;
+}
+u32 mc_wifi_rt_rx_hold(u32 now, u32 phase_age, u32 connected) {
+    if (!g_s3_reply_pending) return 0u;
+    if (connected || phase_age >= 180u || now - g_s3_reply_ms >= 128u) {
+        g_s3_reply_pending = 0u;
+        return 0u;
+    }
+    return 1u;
+}
 /* Software counters only. A successful submission is not an over-air ACK.
  * D accepted/refused, R accepted/refused, OFFER, ACK, NAK, TCP retransmits. */
 static u32 g_link_net[8];
@@ -237,9 +253,10 @@ void mc_wifi_rt_link_stats(u32 out[8]) {
 u32 mc_wifi_rt_dhcp_rejected(void) {
     return g_wifi_net.dhcp_ack_rejected; /* since the most recent mc_net_init */
 }
-static void wrt_dhcp_submission(u32 state, i32 result) {
+static void wrt_dhcp_submission(u32 state, i32 result, u32 rs_sta) {
     u32 base = state == DHCP_ST_REQUEST ? 2u : 0u;
     ++g_link_net[base + (result <= 0)];
+    if (rs_sta && result > 0) wrt_expect_reply(g_wifi_app_clock);
 }
 #endif
 extern u32 app_tcp_companion(const u8 *, u32, u8 *, u32) __attribute__((weak));
@@ -412,9 +429,12 @@ static u32 wrt_comp_tx_pump(u32 sock, u32 now) {
 #if defined(ARCH_XTENSA)
         /* One immediate re-submit per normal attempt. Keep the original
          * TCP sequence and payload, including after a partial ACK. */
-        if (wrt_wrap_and_tx(g_wifi_eth_tx, n) < 0) {
+        i32 rc = wrt_wrap_and_tx(g_wifi_eth_tx, n);
+        if (rc < 0) {
             ++g_capp_diag[CAPP_LOCAL_REFUSAL];
             g_capp_local_retry = !local_retry;
+        } else if (rc > 0 && g_wifi_mac.mode == WIFI_MODE_STA) {
+            wrt_expect_reply(now);
         }
 #else
         wrt_wrap_and_tx(g_wifi_eth_tx, n);
@@ -527,6 +547,7 @@ static void wrt_reset_session_vars(u32 ps_enable) {
     g_sta_m4_len          = 0u;
 #if defined(ARCH_XTENSA)
     g_sta_m4_left         = 0u;
+    g_s3_reply_pending    = 0u;
 #endif
     g_sta_scan_timed      = 0u;
     g_sta_initial_probe_pending = 0u;
@@ -2541,7 +2562,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                 u32 elen = mc_net_build_dhcp(&g_wifi_net, mtype, g_wifi_eth_tx);
                 i32 rc = wrt_wrap_and_tx(g_wifi_eth_tx, elen);
 #if defined(ARCH_XTENSA)
-                wrt_dhcp_submission(dst, rc);
+                wrt_dhcp_submission(dst, rc, rs_sta);
 #endif
                 if (local_retry && rc > 0) g_sta_dhcp_at += elapsed;
                 g_sta_dhcp_requeue = rs_sta && !local_retry && rc < 0;
@@ -2873,13 +2894,18 @@ rx_poll:;
 
         if (net_tx_len > 0u) {
             i32 rc = wrt_wrap_and_tx(g_wifi_eth_tx, net_tx_len);
+#if defined(ARCH_XTENSA)
+            if (rc > 0 && rs_sta && app_sock == (u32)g_wifi_app.comp_listen_sock &&
+                net_tx_len == 54u && g_wifi_eth_tx[47] == (TCP_FLG_SYN | TCP_FLG_ACK))
+                wrt_expect_reply(now_ms);
+#endif
             /* Immediate REQUEST in response to an OFFER, or DISCOVER on NAK. */
             if (rs_sta && before_dhcp != g_wifi_net.dhcp_state &&
                 g_wifi_net.dhcp_state != DHCP_ST_BOUND) {
                 g_wifi_net.dhcp_ms = now_ms;
                 g_sta_dhcp_requeue = rc < 0;
 #if defined(ARCH_XTENSA)
-                wrt_dhcp_submission(g_wifi_net.dhcp_state, rc);
+                wrt_dhcp_submission(g_wifi_net.dhcp_state, rc, rs_sta);
 #endif
             }
         }

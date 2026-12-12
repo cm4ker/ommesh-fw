@@ -149,6 +149,7 @@ static u32 g_wifi_ota_calls = 0;
 #if defined(ARCH_XTENSA)
 static u32 g_test_txq_busy, g_test_txq_ticket, g_test_wmac_resets;
 u32 g_s3_ble_running, g_s3_coex_phase;
+extern u32 mc_wifi_rt_rx_hold(u32 now, u32 phase_age, u32 connected);
 static u32 g_test_wifi_channel, g_test_init_fail, g_test_init_calls;
 static u8 g_test_nonce_seed;
 static u32 g_test_noise_before, g_test_revoke_grant;
@@ -1212,6 +1213,7 @@ static void test_wifi_apps(void) {
         /* Pushes originate outside the Wi-Fi poll loop. Preserve the frame
          * across a BLE window and one local DMA refusal. */
         mc_wifi_rt_poll(2533u); /* retire the peer reply ACK */
+        CHECK_EQ(mc_wifi_rt_rx_hold(2533u, 32u, 1u), 0u, "LE link or GATT boost keeps its grant");
         u32 diag_before[20], diag_after[20];
         mc_wifi_rt_comp_diag(diag_before);
         const u8 push[] = {COMP_FRAME_OUT, 1u, 0u, PUSH_CODE_MSG_WAITING};
@@ -1227,8 +1229,12 @@ static void test_wifi_apps(void) {
         mc_wifi_rt_poll(2535u);
         CHECK_EQ(g_test_reject_tx, 0u, "push submitted at first Wi-Fi grant");
         CHECK_EQ(g_hal_tx_qn, 0u, "refused push does not spin in one poll");
+        CHECK_EQ(mc_wifi_rt_rx_hold(2535u, 32u, 0u), 0u, "refused TCP push does not extend Wi-Fi");
         mc_wifi_rt_poll(2536u);
         CHECK_EQ(g_hal_tx_qn, 1u, "refused push retries on next poll");
+        CHECK_EQ(mc_wifi_rt_rx_hold(2576u, 72u, 0u), 1u, "allow delayed ACK after successful retry");
+        CHECK_EQ(mc_wifi_rt_rx_hold(2576u, 72u, 1u), 0u, "LE connection cancels pending hold");
+        CHECK_EQ(mc_wifi_rt_rx_hold(2577u, 73u, 0u), 0u, "old hold does not resume after LE");
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
         CHECK_EQ(el, 54u + sizeof(push), "exactly one push in TCP segment");
         CHECK_EQ(rd_be32(eth_tmp + 38u), push_seq, "local refusal consumes no TCP sequence space");
@@ -1720,6 +1726,7 @@ static void test_wifi_apps(void) {
         u32 xid = rd_le32(g_wifi_net + NET_OFF_DHCP_XID);
         mc_wifi_rt_poll(21200u);
         CHECK_EQ(g_test_reject_tx, 0u, "DMA refused initial DISCOVER");
+        CHECK_EQ(mc_wifi_rt_rx_hold(21200u, 32u, 0u), 0u, "no RX extension for refused DISCOVER");
         mc_wifi_rt_poll(21299u);
         CHECK_EQ(g_hal_tx_qn, 0u, "no immediate DISCOVER spin");
         g_s3_ble_running = g_s3_coex_phase = 1u;
@@ -1728,6 +1735,8 @@ static void test_wifi_apps(void) {
         g_s3_coex_phase = 0u;
         mc_wifi_rt_poll(21302u);
         CHECK_EQ(g_hal_tx_qn, 1u, "retry locally refused DISCOVER next Wi-Fi window");
+        CHECK_EQ(mc_wifi_rt_rx_hold(21429u, 160u, 0u), 1u, "allow OFFER up to RX deadline");
+        CHECK_EQ(mc_wifi_rt_rx_hold(21430u, 161u, 0u), 0u, "release after 128 ms without another TX");
         mc_wifi_rt_poll(21450u);
         CHECK_EQ(g_hal_tx_qn, 1u, "accepted DISCOVER not repeated on short timer");
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
@@ -1739,10 +1748,14 @@ static void test_wifi_apps(void) {
         mc_wifi_rt_poll(21452u);
         CHECK_EQ(g_wifi_net[NET_OFF_DHCP_STATE], DHCP_ST_REQUEST, "OFFER received");
         CHECK_EQ(g_test_reject_tx, 0u, "DMA refused initial REQUEST");
+        CHECK_EQ(mc_wifi_rt_rx_hold(21452u, 32u, 0u), 0u, "no RX extension for refused REQUEST");
         mc_wifi_rt_poll(21551u);
         CHECK_EQ(g_hal_tx_qn, 1u, "no immediate REQUEST spin");
         mc_wifi_rt_poll(21552u);
         CHECK_EQ(g_hal_tx_qn, 2u, "retry locally refused REQUEST");
+        CHECK_EQ(mc_wifi_rt_rx_hold(21562u, 179u, 0u), 1u, "allow DHCP ACK late in phase");
+        CHECK_EQ(mc_wifi_rt_rx_hold(21563u, 180u, 0u), 0u, "bound phase despite recent successful TX");
+        CHECK_EQ(mc_wifi_rt_rx_hold(21642u, 32u, 0u), 0u, "new phase has no stale hold");
         mc_wifi_rt_poll(21752u);
         CHECK_EQ(g_hal_tx_qn, 2u, "accepted REQUEST not repeated on short timer");
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[1], g_hal_tx_ql[1], eth_tmp, sizeof(eth_tmp));

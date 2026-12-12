@@ -20,7 +20,7 @@
 | `hal` | `ble/ble_s3_bb.inc` | — | — | 625 |
 | `hal` | `ble/ble_s3_hci.inc` | — | — | 1892 |
 | `hal` | `ble/ble_s3_rf_freq.inc` | — | — | 570 |
-| `hal` | `ble/ble_s3_rom_init.inc` | — | — | 1662 |
+| `hal` | `ble/ble_s3_rom_init.inc` | — | — | 1675 |
 | `hal` | `ble/ble_s3_rom_tbl.inc` | — | — | 963 |
 | `hal` | `ble_c6.S` | — | 21 | — |
 | `hal` | `ble_s3.S` | — | — | 32 |
