@@ -27,6 +27,9 @@ void mc_wifi_rt_link_stats(u32 out[8]) {
     for (u32 i = 0u; i < 8u; ++i) out[i] = 10u + i;
 }
 void mc_wifi_rt_coex_diag(u32 out[16]) { memset(out, 0, 64u); }
+void mc_wifi_rt_comp_diag(u32 out[20]) {
+    for (u32 i = 0u; i < 20u; ++i) out[i] = i + 1u;
+}
 u32 mc_wifi_rt_dhcp_rejected(void) { return 7u; }
 
 int test_main(void) {
@@ -101,6 +104,19 @@ int test_main(void) {
     CHECK_EQ(msg[0], RESP_CODE_CONTACTS_START, "no carry-over after rapid reconnect");
     t_pass("S3 independent USB, BLE and TCP contact streams");
 
+    /* A queued message must wait for a matching channel snapshot. Exercise
+     * the same TCP cursor used after the final contact with a synthetic key. */
+    CHECK_EQ(app_tcp_contacts_next(out), 8u, "TCP contact end");
+    CHECK_EQ(out[3], RESP_CODE_END_OF_CONTACTS, "TCP stream terminator");
+    const u8 channel[] = {COMP_FRAME_IN, 2u, 0u, CMD_GET_CHANNEL, 2u};
+    u8 key[16] = {0x46,0x52,0x4d};
+    mc_companion_set_channel(2u, (const u8 *)"Test", key, sizeof(key));
+    CHECK_EQ(app_tcp_companion(channel,sizeof(channel),out,sizeof(out)),53u,"complete channel snapshot");
+    CHECK_EQ(out[3],RESP_CODE_CHANNEL_INFO,"reply opcode");
+    CHECK_EQ(out[4],2u,"matching channel slot");
+    CHECK_MEM(out+37u,key,sizeof(key),"channel key preserved after contact list");
+    t_pass("S3 TCP channel confirmation after contacts");
+
     comp_report_wifi_serial(1u);
     CHECK_EQ(serial_n, 188u, "20 words + prefix + CRLF");
     CHECK_MEM(serial, "[LINK] 00000001 ", 16u, "versioned diagnostic");
@@ -111,6 +127,10 @@ int test_main(void) {
     comp_report_wifi_serial(0u);
     CHECK_EQ(serial_n, 152u, "preserve WIFI diagnostic length");
     CHECK_MEM(serial, "[WIFI] ", 7u, "preserve WIFI diagnostic");
+    comp_report_wifi_serial(2u);
+    CHECK_EQ(serial_n, 188u, "WTCP diagnostic length");
+    CHECK_MEM(serial, "[WTCP] 00000001 ", 16u, "versioned TCP counters");
+    CHECK_MEM(serial+7u+19u*9u, "00000014", 8u, "last counter present");
     t_pass("S3 USB LINK diagnostic layout");
     return 0;
 }

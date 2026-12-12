@@ -2063,6 +2063,7 @@ static void comp_watch_ble_irq(u32 now_ms) {
 static void comp_report_wifi_serial(u32 link) {
     extern void mc_wifi_rt_coex_diag(u32 out[16]);
     extern void mc_wifi_rt_link_stats(u32 out[8]);
+    extern void mc_wifi_rt_comp_diag(u32 out[20]);
     extern u32 mc_wifi_rt_dhcp_rejected(void);
     extern volatile u32 g_s3_att_diag[3];
     static const char hex[] = "0123456789abcdef";
@@ -2070,7 +2071,10 @@ static void comp_report_wifi_serial(u32 link) {
     u32 count = link ? 20u : 16u;
     u8 out[7u + 20u * 9u + 2u];
     u32 pos = 7u;
-    if (link) {
+    if (link == 2u) {
+        mc_wifi_rt_comp_diag(words);
+        memcpy(out, "[WTCP] ", 7u);
+    } else if (link) {
         words[0] = 1u;
         words[1] = hal_s3_ble_link_info();
         words[2] = g_s3_supervision_ms;
@@ -2164,6 +2168,10 @@ static void comp_poll_serial(u32 now_ms) {
                         }
                         if (mc_str_eq(g_line_buf, n, "$OMMESH,LINK")) {
                             comp_report_wifi_serial(1u);
+                            return;
+                        }
+                        if (mc_str_eq(g_line_buf, n, "$OMMESH,WTCP")) {
+                            comp_report_wifi_serial(2u);
                             return;
                         }
 #endif

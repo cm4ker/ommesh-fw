@@ -181,13 +181,39 @@ static u32 g_wifi_comp_discard;
 /* One unacknowledged TCP segment for RS and USB-granted transports. Keep its
  * response until TCP ACK so retrying the segment never repeats app commands. */
 #define CAPP_TX_CAP 8u
+#if defined(ARCH_XTENSA)
+/* Three complete 151-byte contact frames fit below the IPv4 default MSS. */
+#define CAPP_TX_MAX 536u
+static u8 g_capp_local_retry;
+static u32 wrt_s3_wifi_window(void);
+/* USB-only counts. No payloads, channel indexes, addresses or credentials. */
+enum {
+    CAPP_VERSION, CAPP_STA_LOST, CAPP_LAST_MGMT, CAPP_SYN, CAPP_START,
+    CAPP_CONTACT_REQ, CAPP_CONTACTS, CAPP_CONTACT_END, CAPP_CHANNEL_REQ,
+    CAPP_CHANNEL_INFO, CAPP_CHANNEL_TX, CAPP_TX_OK, CAPP_TX_ERR,
+    CAPP_LOCAL_REFUSAL, CAPP_LOCAL_RETRY, CAPP_ACKED, CAPP_LIMIT_CLOSE,
+    CAPP_IDLE_CLOSE, CAPP_DEPTH, CAPP_RETRY_CLOSE
+};
+static u32 g_capp_diag[20] = {1u};
+#else
 #define CAPP_TX_MAX 260u
+#endif
 typedef struct { u16 len; u8 bytes[CAPP_TX_MAX]; } CompTcpTx;
 static CompTcpTx g_capp_tx[CAPP_TX_CAP];
 static u8 g_capp_head, g_capp_count, g_capp_inflight, g_capp_retries, g_capp_overflow;
 static u32 g_capp_seq, g_capp_deadline;
 
+#if defined(ARCH_XTENSA)
+void mc_wifi_rt_comp_diag(u32 out[20]) {
+    memcpy(out, g_capp_diag, sizeof(g_capp_diag));
+    out[CAPP_DEPTH] = g_capp_count;
+}
+#endif
+
 static void wrt_comp_tx_clear(void) {
+#if defined(ARCH_XTENSA)
+    g_capp_local_retry = 0u;
+#endif
     g_capp_head = 0u;
     g_capp_count = 0u;
     g_capp_inflight = 0u;
@@ -328,10 +354,19 @@ static u32 wrt_reliable_peer(const TcpSock *sk) {
 
 static u32 wrt_comp_tx_pump(u32 sock, u32 now) {
     if (!g_capp_count || sock >= TCPSOCK_MAX) return 0u;
+#if defined(ARCH_XTENSA)
+    /* Unsolicited pushes can arrive outside the periodic Wi-Fi poll. */
+    if (!wrt_s3_wifi_window()) return 0u;
+#endif
+    u32 local_retry = 0u;
     TcpSock *sk = &g_wifi_net.socks[sock];
     if (sk->state != TCP_ST_ESTABLISHED) return 0u;
     CompTcpTx *f = &g_capp_tx[g_capp_head];
     if (g_capp_inflight && (i32)(sk->snd_una - (g_capp_seq + (u32)f->len)) >= 0) {
+#if defined(ARCH_XTENSA)
+        ++g_capp_diag[CAPP_ACKED];
+        g_capp_local_retry = 0u;
+#endif
         g_capp_head = (g_capp_head + 1u) % CAPP_TX_CAP;
         g_capp_count--;
         g_capp_inflight = 0u;
@@ -347,20 +382,44 @@ static u32 wrt_comp_tx_pump(u32 sock, u32 now) {
             g_capp_inflight = 1u;
             g_capp_deadline = now + 240u;
         }
-    } else if ((i32)(now - g_capp_deadline) >= 0) {
-        if (g_capp_retries >= 5u) { g_capp_overflow = 1u; return 0u; }
+    } else {
+#if defined(ARCH_XTENSA)
+        local_retry = g_capp_local_retry;
+#endif
+        if (!local_retry) {
+            if ((i32)(now - g_capp_deadline) < 0) return 0u;
+            if (g_capp_retries >= 5u) { g_capp_overflow = 1u; return 0u; }
+        }
         i32 acked = (i32)(sk->snd_una - g_capp_seq);
         u32 skip = acked > 0 ? (u32)acked : 0u;
         n = mc_tcp_companion_resend(&g_wifi_net, sock, g_capp_seq + skip,
                                     f->bytes + skip, f->len - skip, g_wifi_eth_tx);
-        u32 shift = g_capp_retries < 3u ? g_capp_retries : 3u;
-        g_capp_deadline = now + (480u << shift);
-        g_capp_retries++;
+        if (local_retry) {
 #if defined(ARCH_XTENSA)
-        if (n) ++g_link_net[7];
+            ++g_capp_diag[CAPP_LOCAL_RETRY];
+            g_capp_local_retry = 0u;
+#endif
+        } else {
+#if defined(ARCH_XTENSA)
+            if (n) ++g_link_net[7];
+#endif
+            ++g_capp_retries;
+        }
+        u32 shift = g_capp_retries < 4u ? g_capp_retries : 4u;
+        g_capp_deadline = now + (240u << shift);
+    }
+    if (n) {
+#if defined(ARCH_XTENSA)
+        /* One immediate re-submit per normal attempt. Keep the original
+         * TCP sequence and payload, including after a partial ACK. */
+        if (wrt_wrap_and_tx(g_wifi_eth_tx, n) < 0) {
+            ++g_capp_diag[CAPP_LOCAL_REFUSAL];
+            g_capp_local_retry = !local_retry;
+        }
+#else
+        wrt_wrap_and_tx(g_wifi_eth_tx, n);
 #endif
     }
-    if (n) wrt_wrap_and_tx(g_wifi_eth_tx, n);
     return n;
 }
 
@@ -375,6 +434,11 @@ static void wrt_tcp_tx(u32 sock, const u8 *buf, u32 len) {
         f->len = (u16)len;
         memcpy(f->bytes, buf, len);
         g_capp_count++;
+#if defined(ARCH_XTENSA)
+        /* A second command from the same RX segment must not trigger
+         * an immediate retry on a descriptor that just refused us. */
+        if (g_capp_local_retry) return;
+#endif
         (void)wrt_comp_tx_pump(sock, g_wifi_app_clock);
         return;
     }
@@ -1401,6 +1465,20 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem) {
                             u32 (*rx)(const u8 *, u32, u8 *, u32) =
                                 (u32 (*)(const u8 *, u32, u8 *, u32))mc_weak_ptr(app_tcp_companion);
                             n = rx(g_wifi_comp_rx, flen + 3u, g_wifi_app_tx, 260u);
+#if defined(ARCH_XTENSA)
+                            if (cmd == CMD_APP_START) ++g_capp_diag[CAPP_START];
+                            if (cmd == CMD_GET_CONTACTS) ++g_capp_diag[CAPP_CONTACT_REQ];
+                            if (cmd == CMD_GET_CHANNEL) {
+                                ++g_capp_diag[CAPP_CHANNEL_REQ];
+                                if (n >= 5u && g_wifi_app_tx[3] == RESP_CODE_CHANNEL_INFO)
+                                    ++g_capp_diag[CAPP_CHANNEL_INFO];
+                            }
+                            if (cmd == CMD_SEND_CHANNEL_TXT_MSG) {
+                                ++g_capp_diag[CAPP_CHANNEL_TX];
+                                ++g_capp_diag[n >= 4u && g_wifi_app_tx[3] == RESP_CODE_OK
+                                              ? CAPP_TX_OK : CAPP_TX_ERR];
+                            }
+#endif
                             /* RS-compatible channel snapshots must use the real channel key.
                              * A false zero key tells older clients to discard channel history.
                              * Wi-Fi clients only need the name of the node's default scope. */
@@ -2093,6 +2171,9 @@ static u32 wrt_rs_repeat_m3(u32 len) {
 #endif
 
 static void wrt_rs_station_lost(u32 now_ms) {
+#if defined(ARCH_XTENSA)
+    ++g_capp_diag[CAPP_STA_LOST];
+#endif
     u8 mac[6], ssid[sizeof(g_wifi_mac.ssid)], pwd[sizeof(g_wifi_mac.pwd)];
     u32 sl = g_wifi_mac.ssid_len, pl = g_wifi_mac.pwd_len;
     memcpy(mac, g_wifi_mac.mac, sizeof(mac));
@@ -2210,6 +2291,9 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
     if (comp < TCPSOCK_MAX && wrt_reliable_peer(&g_wifi_net.socks[comp])) {
         (void)wrt_comp_tx_pump(comp, now_ms);
         if (g_capp_overflow) {
+#if defined(ARCH_XTENSA)
+            ++g_capp_diag[g_capp_retries >= 5u ? CAPP_RETRY_CLOSE : CAPP_LIMIT_CLOSE];
+#endif
             u32 n = mc_tcp_close(&g_wifi_net, comp, g_wifi_eth_tx);
             if (n) wrt_wrap_and_tx(g_wifi_eth_tx, n);
             g_wifi_net.socks[comp].state = TCP_ST_CLOSED;
@@ -2227,6 +2311,9 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
              * socket for the full established-connection idle timeout. */
             u32 idle = sk->state == TCP_ST_SYN_RCVD ? 8000u : 60000u;
             if ((u32)(now_ms - sk->app_last_rx_ms) >= idle) {
+#if defined(ARCH_XTENSA)
+                ++g_capp_diag[CAPP_IDLE_CLOSE];
+#endif
                 sk->state = TCP_ST_CLOSED;
                 g_wifi_comp_rx_len = 0u;
                 g_wifi_comp_discard = 0u;
@@ -2244,6 +2331,30 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
         g_wifi_net.socks[comp].snd_nxt == g_wifi_net.socks[comp].snd_una) {
         u32 (*next)(u8 *) = (u32 (*)(u8 *))mc_weak_ptr(app_tcp_contacts_next);
         u32 n = next ? next(g_wifi_app_tx) : 0u;
+#if defined(ARCH_XTENSA)
+        /* The client checks channel slots after the contact stream. Keep
+         * the individual length prefixes while reducing ACK round trips.
+         * poll_iter_for_link writes at most 200 bytes plus a 3-byte header.
+         * Reserve space BEFORE advancing the contact cursor. */
+        if (n) {
+            u32 at = 0u;
+            for (u32 frames = 1u; ; ++frames) {
+                if (n - at < 4u) break;
+                u8 op = g_wifi_app_tx[at + 3u];
+                if (op == RESP_CODE_END_OF_CONTACTS) {
+                    ++g_capp_diag[CAPP_CONTACT_END];
+                    break;
+                }
+                if (op != RESP_CODE_CONTACT) break;
+                ++g_capp_diag[CAPP_CONTACTS];
+                if (frames >= 3u || n + 203u > CAPP_TX_MAX) break;
+                at = n;
+                u32 more = next(g_wifi_app_tx + at);
+                if (!more) break;
+                n += more;
+            }
+        }
+#endif
         if (n) wrt_tcp_tx(comp, g_wifi_app_tx, n);
     }
 
@@ -2619,6 +2730,11 @@ rx_poll:;
     if (ev == 3) g_wifi_scan_ms = now_ms;
     if (rs_sta && g_sta_link_was_up && g_wifi_mac.state != WIFI_ST_CONNECTED) {
         /* Do not send the legacy immediate AUTH generated on a Deauth. */
+#if defined(ARCH_XTENSA)
+        u32 sub = g_wifi_rx802[0];
+        g_capp_diag[CAPP_LAST_MGMT] = (sub == WLAN_SUB_DEAUTH || sub == WLAN_SUB_DISASSOC) &&
+            rx_len >= 26u ? sub | ((u32)mc_rd_le16(g_wifi_rx802 + 24u) << 8) : 0u;
+#endif
         wrt_rs_station_lost(now_ms);
         return 0;
     }
@@ -2721,6 +2837,9 @@ rx_poll:;
         /* A fresh SYN (or its retry) starts with an empty frame parser. */
         if (app_sock == (u32)g_wifi_app.comp_listen_sock && net_tx_len == 54u &&
             g_wifi_eth_tx[47] == (TCP_FLG_SYN | TCP_FLG_ACK)) {
+#if defined(ARCH_XTENSA)
+            ++g_capp_diag[CAPP_SYN];
+#endif
             g_wifi_comp_rx_len = 0u;
             g_wifi_comp_discard = 0u;
             wrt_comp_tx_clear();

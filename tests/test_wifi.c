@@ -153,6 +153,17 @@ static u32 g_test_wifi_channel, g_test_init_fail, g_test_init_calls;
 static u8 g_test_nonce_seed;
 static u32 g_test_noise_before, g_test_revoke_grant;
 static u32 g_test_reject_tx, g_test_tx_success_zero;
+extern void mc_wifi_rt_companion_push(const u8 *frame, u32 len);
+extern void mc_wifi_rt_comp_diag(u32 out[20]);
+static u32 g_test_contact_next;
+u32 app_tcp_contacts_next(u8 *out) {
+    if (!g_test_contact_next || g_test_contact_next > 3u) return 0u;
+    out[0] = COMP_FRAME_OUT;
+    wr_le16(out + 1u, 148u);
+    out[3] = RESP_CODE_CONTACT;
+    memset(out + 4u, (u8)g_test_contact_next++, 147u);
+    return 151u;
+}
 /* Fresh deterministic draws, never used by target builds. */
 void hal_rng_fill(u8 *out, u32 len) {
     u8 seed = ++g_test_nonce_seed;
@@ -1196,11 +1207,99 @@ static void test_wifi_apps(void) {
         mc_wifi_rt_poll(2532u);
         mc_wifi_rt_set_node(NULL);
 
+        u32 last_ack = 2532u;
+#if defined(ARCH_XTENSA)
+        /* Pushes originate outside the Wi-Fi poll loop. Preserve the frame
+         * across a BLE window and one local DMA refusal. */
+        mc_wifi_rt_poll(2533u); /* retire the peer reply ACK */
+        u32 diag_before[20], diag_after[20];
+        mc_wifi_rt_comp_diag(diag_before);
+        const u8 push[] = {COMP_FRAME_OUT, 1u, 0u, PUSH_CODE_MSG_WAITING};
+        u32 push_seq = rd_be32(eth_rep + 42u); /* next byte expected by the client */
+        g_hal_tx_qn = 0u;
+        g_s3_ble_running = g_s3_coex_phase = 1u;
+        mc_wifi_rt_companion_push(push, sizeof(push));
+        CHECK_EQ(g_hal_tx_qn, 0u, "async push honors BLE grant");
+        mc_wifi_rt_poll(2534u);
+        CHECK_EQ(g_hal_tx_qn, 0u, "push remains queued in BLE window");
+        g_s3_coex_phase = 0u;
+        g_test_reject_tx = 1u;
+        mc_wifi_rt_poll(2535u);
+        CHECK_EQ(g_test_reject_tx, 0u, "push submitted at first Wi-Fi grant");
+        CHECK_EQ(g_hal_tx_qn, 0u, "refused push does not spin in one poll");
+        mc_wifi_rt_poll(2536u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "refused push retries on next poll");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        CHECK_EQ(el, 54u + sizeof(push), "exactly one push in TCP segment");
+        CHECK_EQ(rd_be32(eth_tmp + 38u), push_seq, "local refusal consumes no TCP sequence space");
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2537u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(app_l, sizeof(push), "client receives complete push once");
+        CHECK_MEM(app_in, push, sizeof(push), "push unchanged after local refusal");
+        CHECK_EQ(tx_l, 54u, "client ACK for push");
+        g_hal_tx_qn = 0u;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(2538u);
+        mc_wifi_rt_poll(2539u);
+        CHECK_EQ(g_hal_tx_qn, 0u, "no duplicate after push ACK");
+        CHECK_EQ(g_tcp_app_calls, send_calls, "local retry does not execute APP_START again");
+        CHECK_EQ(g_tcp_peer_reads, 1u, "local retry does not pop another inbox item");
+        g_s3_ble_running = 0u;
+        t_pass("S3 async push respects BLE ownership and recovers from local TX refusal");
+
+        /* Three individually framed contacts share one TCP segment. Lose
+         * its ACK, then compare the retry with the full received payload. */
+        g_test_contact_next = 1u;
+        mc_wifi_rt_poll(2540u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "three contacts sent in a single segment");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        CHECK_EQ(el, 54u + 3u * 151u, "contact batch fits in one TCP segment");
+        u32 batch_seq = rd_be32(eth_tmp + 38u);
+        CHECK_EQ(batch_seq, push_seq + sizeof(push), "contact batch follows push without duplicate");
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2541u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(app_l, 3u * 151u, "client receives all three contacts");
+        for (u32 i = 0u; i < 3u; ++i) {
+            const u8 *record = app_in + i * 151u;
+            CHECK_EQ(record[0], COMP_FRAME_OUT, "contact frame boundary");
+            CHECK_EQ(rd_le16(record + 1u), 148u, "contact body length");
+            CHECK_EQ(record[3], RESP_CODE_CONTACT, "contact opcode");
+            CHECK_EQ(record[4], i + 1u, "contact order");
+            CHECK_EQ(record[150], i + 1u, "contact not truncated");
+        }
+        CHECK_EQ(tx_l, 54u, "client generated one cumulative ACK");
+        g_hal_tx_qn = 0u;
+        mc_wifi_rt_poll(2779u);
+        CHECK_EQ(g_hal_tx_qn, 0u, "no early retry for submitted contact batch");
+        mc_wifi_rt_poll(2780u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "one retry for withheld contact ACK");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        CHECK_EQ(el, 54u + app_l, "retry contains full contact batch");
+        CHECK_EQ(rd_be32(eth_tmp + 38u), batch_seq, "contact batch retry keeps TCP sequence");
+        CHECK_MEM(eth_tmp + 54u, app_in, app_l, "byte-identical contact batch retry");
+        CHECK_EQ(g_test_contact_next, 4u, "three emitted contacts across retry");
+        g_test_contact_next = 0u;
+        g_hal_tx_qn = 0u;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        last_ack = 2781u;
+        mc_wifi_rt_poll(last_ack);
+        mc_wifi_rt_poll(last_ack + 1u);
+        mc_wifi_rt_poll(last_ack + 480u);
+        CHECK_EQ(g_hal_tx_qn, 0u, "cumulative ACK drains contact batch");
+        CHECK_EQ(g_tcp_app_calls, send_calls, "contact retry never replays app command");
+        mc_wifi_rt_comp_diag(diag_after);
+        CHECK_EQ(diag_after[0], 1u, "USB TCP counters version");
+        CHECK_EQ(diag_after[6] - diag_before[6], 3u, "three contacts counted once");
+        CHECK_EQ(diag_after[13] - diag_before[13], 1u, "one local refusal");
+        CHECK_EQ(diag_after[14] - diag_before[14], 1u, "one local re-submit");
+        CHECK_EQ(diag_after[15] - diag_before[15], 2u, "push plus contact batch ACK");
+        CHECK_EQ(diag_after[18], 0u, "nothing outstanding");
+        t_pass("S3 batched contacts replay exact data until one cumulative TCP ACK");
+#endif
+
         /* No packets arrive from that client again: send a keepalive, then
          * free the single socket instead of wedging the listener. */
         lsk = g_wifi_app[WAPP_OFF_COMP_LISTEN_SOCK];
         g_hal_tx_qn = 0u;
-        mc_wifi_rt_poll(17532u);
+        mc_wifi_rt_poll(last_ack + 15000u);
         CHECK(g_hal_tx_qn != 0u, "RS companion probes an idle client at 15s");
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
         CHECK_EQ((u32)el, 54u, "keepalive carries no app data");
@@ -1212,13 +1311,13 @@ static void test_wifi_apps(void) {
             g_hal_rx_len = 40u;
             mc_wifi_rt_poll(t);
         }
-        mc_wifi_rt_poll(62531u);
+        mc_wifi_rt_poll(last_ack + 59999u);
         CHECK_EQ(g_wifi_net[NET_OFF_SOCKS + (u32)lsk * TCPSOCK_SIZE + TCP_OFF_STATE],
                  (u32)TCP_ST_ESTABLISHED, "not closed before the 60s timeout");
         /* The mock has no autonomous AP beacons; retain association to
          * isolate a dead TCP peer from the separate 802.11 recovery. */
         g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
-        mc_wifi_rt_poll(62532u);
+        mc_wifi_rt_poll(last_ack + 60000u);
         lsk = g_wifi_app[WAPP_OFF_COMP_LISTEN_SOCK];
         CHECK_EQ(g_wifi_net[NET_OFF_SOCKS + (u32)lsk * TCPSOCK_SIZE + TCP_OFF_STATE],
                  (u32)TCP_ST_LISTEN, "unresponsive connection times out and releases listener");
@@ -1228,11 +1327,11 @@ static void test_wifi_apps(void) {
         cli_sk = mc_tcp_connect(ap_net, 0x0204A8C0u, TCP_PORT_COMPANION, TCP_ROLE_COMPANION, eth_rep, &syn_len);
         CHECK(cli_sk >= 0 && syn_len == 54u, "lost ACK SYN built");
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, syn_len, g_hal_rx_buf, sizeof(g_hal_rx_buf));
-        mc_wifi_rt_poll(62540u);
-        mc_wifi_rt_poll(70539u);
+        mc_wifi_rt_poll(last_ack + 60008u);
+        mc_wifi_rt_poll(last_ack + 68007u);
         CHECK_EQ(g_wifi_net[NET_OFF_SOCKS + (u32)lsk * TCPSOCK_SIZE + TCP_OFF_STATE],
                  (u32)TCP_ST_SYN_RCVD, "allow SYN retries");
-        mc_wifi_rt_poll(70540u);
+        mc_wifi_rt_poll(last_ack + 68008u);
         lsk = g_wifi_app[WAPP_OFF_COMP_LISTEN_SOCK];
         CHECK_EQ(g_wifi_net[NET_OFF_SOCKS + (u32)lsk * TCPSOCK_SIZE + TCP_OFF_STATE],
                  (u32)TCP_ST_LISTEN, "release half-open socket after eight seconds");
