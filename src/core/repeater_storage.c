@@ -24,6 +24,7 @@ u8  g_rptr_ota_owners[128];
 u8  g_rptr_wifi_ssid[36];
 u8  g_rptr_wifi_pwd[68];
 u32 g_rptr_wifi_en;
+u32 g_rptr_ble_en;
 u8  g_rptr_mqtt_iata[16];
 u32 g_rptr_mqtt_brokers;
 
@@ -192,6 +193,11 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
     mc_cli_prefs_ensure_init();
     CliPrefs *cp = &g_cli_prefs;
     g_rptr_wifi_en      = 1u;
+#if defined(ARCH_ARM) && defined(ROLE_REPEATER)
+    g_rptr_ble_en       = 1u;
+#else
+    g_rptr_ble_en       = 0u;
+#endif
     g_rptr_mqtt_brokers = 0x08u;
 
     i32 prefs_len = mc_storage_load_pair_safe(fl, data_base + 0x2000u, data_base + 0x3000u, scratch_4k, 3584u);
@@ -402,6 +408,8 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 copy_cstr(v, g_rptr_wifi_pwd, 64u);
             } else if ((v = match_pfx(cur, "wifi_enabled=")) != NULL) {
                 g_rptr_wifi_en = parse_scaled(v, 1u);
+            } else if ((v = match_pfx(cur, "ble_enabled=")) != NULL) {
+                g_rptr_ble_en = parse_scaled(v, 1u) ? 1u : 0u;
             } else if ((v = match_pfx(cur, "mqtt_iata=")) != NULL) {
                 copy_cstr(v, g_rptr_mqtt_iata, 15u);
             } else if ((v = match_pfx(cur, "mqtt_brokers=")) != NULL) {
@@ -720,6 +728,7 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
     kv_str(scratch_4k, cap, &pos, "wifi_ssid", (const char *)g_rptr_wifi_ssid);
     kv_str(scratch_4k, cap, &pos, "wifi_pwd", (const char *)g_rptr_wifi_pwd);
     kv_u32(scratch_4k, cap, &pos, "wifi_enabled", g_rptr_wifi_en);
+    kv_u32(scratch_4k, cap, &pos, "ble_enabled", g_rptr_ble_en ? 1u : 0u);
     kv_str(scratch_4k, cap, &pos, "mqtt_iata", (const char *)g_rptr_mqtt_iata);
     kv_u32(scratch_4k, cap, &pos, "mqtt_brokers", g_rptr_mqtt_brokers);
     kv_u32(scratch_4k, cap, &pos, "mqtt_status", cp->mqtt_status_cfg);

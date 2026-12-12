@@ -30,6 +30,7 @@
 .equ APB_SARADC_BASE,           0x60040000
 .equ USB_DEVICE_CONF0_RF,       0x60038018
 .equ ROM_I2C_WRITE_MASK,        0x40005D6C
+    .weak g_s3_ble_running
 
 .equ BCFG_OFF_BOARD_ID_RF,      0
 .equ BCFG_OFF_SERIAL_TYPE_RF,   1
@@ -578,28 +579,27 @@ hal_read_batt_mv:
     movi    a7, 0
     beqz    a6, 1f
     movi    a7, 3
-1:  movi    a4, ROM_I2C_WRITE_MASK
-    movi    a10, 0x69
+1:  movi    a10, 0x69
     movi    a11, 1
     addi    a12, a7, 2              /* reg 2 (SAR1_DREF) or reg 5 (SAR2_DREF) */
     movi    a13, 6
     movi    a14, 4
     movi    a15, 4
-    callx8  a4
+    call8   _s3_i2c_write_mask_safe
     extui   a15, a5, 8, 4
     movi    a10, 0x69
     movi    a11, 1
     addi    a12, a7, 1              /* reg 1 (SAR1_HIGH) or reg 4 (SAR2_HIGH) */
     movi    a13, 3
     movi    a14, 0
-    callx8  a4
+    call8   _s3_i2c_write_mask_safe
     extui   a15, a5, 0, 8
     movi    a10, 0x69
     movi    a11, 1
     mov     a12, a7                 /* reg 0 (SAR1_LOW) or reg 3 (SAR2_LOW) */
     movi    a13, 7
     movi    a14, 0
-    callx8  a4
+    call8   _s3_i2c_write_mask_safe
     /* Ensure internal GND calibration switch is off (reg 7, bit 5 for SAR1 / bit 7 for SAR2) */
     movi    a10, 0x69
     movi    a11, 1
@@ -609,7 +609,7 @@ hal_read_batt_mv:
     movi    a13, 7
 2:  mov     a14, a13
     movi    a15, 0
-    callx8  a4
+    call8   _s3_i2c_write_mask_safe
 
     /* 5. Configure SENS (0x60008800) for RTC SW ADC1/ADC2 oneshot @ 11dB attenuation */
     movi    a4, SENS_SAR_BASE
@@ -929,6 +929,85 @@ hal_batt_ema_reset:
     .text
 
 /* ----------------------------------------------------------------------------
+ * RF-5: _s3_i2c_write_mask_safe(block, host, reg, msb, lsb, val)
+ *   When BLE HW auto-hop is active (g_s3_ble_running != 0), masks Level-1 BLE
+ *   IRQs and pauses HW auto-hop (0x6000E0C4 bit 25) around I2C host-1 writes.
+ * ---------------------------------------------------------------------------- */
+    .section .text._s3_i2c_write_mask_safe, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_i2c_write_mask_safe, @function
+_s3_i2c_write_mask_safe:
+    entry   sp, 32
+    movi    a8, g_s3_ble_running
+    beqz    a8, .Li2cs_direct
+    l32i    a8, a8, 0
+    beqz    a8, .Li2cs_direct
+
+    rsil    a8, 3                   /* mask Level-1 BLE IRQs 12/13 */
+    s32i    a8, sp, 0
+    movi    a9, 0
+    s32i    a9, sp, 4               /* paused = 0 */
+    movi    a8, 0x6000E0C4
+    l32i    a9, a8, 0
+    bbsi    a9, 25, .Li2cs_call
+    movi    a10, 0x02000000         /* set bit 25 (disable HW auto-hop) */
+    or      a9, a9, a10
+    s32i    a9, a8, 0
+    memw
+    movi    a9, 1
+    s32i    a9, sp, 4               /* paused = 1 */
+    movi    a8, 0x6000E168          /* wait until HW freq-set busy (bit 31) clears */
+    movi    a10, 2000
+1:  memw
+    l32i    a9, a8, 0
+    bgez    a9, .Li2cs_call
+    addi    a10, a10, -1
+    bnez    a10, 1b
+
+.Li2cs_call:
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    mov     a13, a5
+    mov     a14, a6
+    mov     a15, a7
+    movi    a8, ROM_I2C_WRITE_MASK
+    callx8  a8
+
+    l32i    a9, sp, 4
+    beqz    a9, 2f
+    movi    a8, 0x6000E0C4
+    l32i    a9, a8, 0
+    movi    a10, 0xFDFFFFFF         /* clear bit 25 (resume HW auto-hop) */
+    and     a9, a9, a10
+    s32i    a9, a8, 0
+    memw
+2:  l32i    a8, sp, 0
+    extui   a8, a8, 0, 4            /* restore ONLY PS.INTLEVEL[3:0] */
+    rsr     a9, ps
+    movi    a10, ~0xF
+    and     a9, a9, a10
+    or      a9, a9, a8
+    wsr     a9, ps
+    rsync
+    retw.n
+
+.Li2cs_direct:
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    mov     a13, a5
+    mov     a14, a6
+    mov     a15, a7
+    movi    a8, ROM_I2C_WRITE_MASK
+    callx8  a8
+    retw.n
+    .size _s3_i2c_write_mask_safe, .-_s3_i2c_write_mask_safe
+
+    .text
+
+/* ----------------------------------------------------------------------------
  * i32 hal_read_temp_dC(void)
  * Reads ESP32-S3 internal die temperature sensor (SENS SAR_TSENS_CTRL + eFuse
  * BLOCK2 TEMP_CALIB, REGI2C TSENS_DAC=0xF -> offset=0, range -10..+80 degC).
@@ -992,14 +1071,13 @@ hal_read_temp_dC:
     memw
 
     /* Set I2C_SARADC_TSENS_DAC (block 0x69, host 1, reg 6, bits 3..0) = 0xF (offset 0, -10..80 C) */
-    movi    a6, ROM_I2C_WRITE_MASK
     movi    a10, 0x69
     movi    a11, 1
     movi    a12, 6
     movi    a13, 3
     movi    a14, 0
     movi    a15, 0xF
-    callx8  a6
+    call8   _s3_i2c_write_mask_safe
 
     /* Read factory eFuse BLOCK2 word 4: BLK_VERSION_MAJOR[1:0], TEMP_CALIB[12:4] */
     movi    a5, EFUSE_BLK2_BASE

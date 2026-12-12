@@ -275,6 +275,7 @@ i32  mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_l
 i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
                              u32 ota_code, u32 now_ms);
 void mc_wifi_rt_stop(void);
+u32  mc_wifi_rt_was_stopped(void);
 i32  mc_wifi_rt_send_espnow(const u8 *pkt_wire, u32 pkt_len);
 i32  mc_wifi_rt_poll(u32 now_ms);
 u32  mc_wifi_rt_get_ip(void);

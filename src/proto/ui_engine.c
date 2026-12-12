@@ -5,6 +5,16 @@
  * ============================================================================ */
 
 #include "mc_ui.h"
+extern u32 g_app_ble_active __attribute__((weak));
+extern u32 g_rptr_ble_en    __attribute__((weak));
+
+static u32 ui_ble_icon_visible(void) {
+    const u32 *act = (const u32 *)mc_weak_ptr((void *)&g_app_ble_active);
+    if (act) return (*act != 0u) ? 1u : 0u;
+    const u32 *en = (const u32 *)mc_weak_ptr((void *)&g_rptr_ble_en);
+    if (en) return (*en != 0u) ? 1u : 0u;
+    return 1u;
+}
 #if defined(ARCH_ARM) && defined(ROLE_COMPANION) && defined(TARGET_BOARD_T096)
 #define MC_COMP_T096_BADGE 1
 extern u32 mc_companion_ui_pending_messages(void);
@@ -1622,7 +1632,7 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
     if (mode == 0u) {
 #if UI_HAS_OLED
         /* OLED 128x64 header */
-        if (is_comp && page < UI_PAGE_OTA_STATUS) {
+        if (is_comp && page < UI_PAGE_OTA_STATUS && ui_ble_icon_visible()) {
             ui_cv_icon_ble(&ctx, batt ? 90 : 120, 0, 0);
         }
         if (batt) {
@@ -1654,7 +1664,7 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
         ui_cv_hline(&ctx, bx0, bx1, 14, ctx.acc);
         ui_cv_hline(&ctx, bx0, bx1, 15, ctx.acc);
 
-        if (is_comp && page < UI_PAGE_OTA_STATUS) {
+        if (is_comp && page < UI_PAGE_OTA_STATUS && ui_ble_icon_visible()) {
             ui_cv_icon_ble(&ctx, batt ? 118 : 149, 2, 0);
         }
         if (batt) {
@@ -1690,7 +1700,7 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
             ui_cv_right_col(&ctx, W - 6, 4, vbuf, ctx.fg);
             ctx.scale = 1;
         }
-        if (is_comp && page < UI_PAGE_OTA_STATUS) {
+        if (is_comp && page < UI_PAGE_OTA_STATUS && ui_ble_icon_visible()) {
             ui_cv_icon_ble(&ctx, batt ? (W - 78) : (W - 20), 3, 1);
         }
         const char *title = ui_resolve_title(node, is_comp, page);

@@ -22,6 +22,8 @@ extern u32  mc_wifi_rt_get_ip(void)              __attribute__((weak));
 extern u32  mc_wifi_rt_get_state(void)           __attribute__((weak));
 extern i32  mc_wifi_rt_get_init_err(void)        __attribute__((weak));
 extern u32  mc_wifi_rt_is_active(void)           __attribute__((weak));
+extern void mc_wifi_rt_stop(void)                __attribute__((weak));
+extern u32  mc_wifi_rt_was_stopped(void)         __attribute__((weak));
 extern u32  mc_wifi_rt_start_tcp_ota(u32 now_ms) __attribute__((weak));
 #endif
 #if !defined(ROLE_COMPANION)
@@ -241,15 +243,46 @@ static void put_ipv4(u8 *out, u32 cap, u32 *pos, u32 ip) {
 
 u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
                          const u8 *cmd, u32 len, u8 *resp, u32 cap) {
-#if !CLI_HAS_WIFI
-    (void)node; (void)is_comp; (void)cmd; (void)len; (void)resp; (void)cap;
-    return 0u;
-#else
     (void)node;
     mc_cli_prefs_ensure_init();
     CliPrefs *cp = &g_cli_prefs;
     u32 pos = 0u;
     u32 pfx;
+
+    /* Persisted BLE enable/disable (all ISAs, Companion & Repeater) */
+    if (mc_str_eq(cmd, len, "get ble.enabled")) {
+        if (is_comp) {
+            mc_buf_puts(resp, cap, &pos, g_rptr_ble_en ? "> 1" : "> 0");
+        } else {
+            mc_buf_puts(resp, cap, &pos, g_rptr_ble_en ? "> on" : "> off");
+        }
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set ble.enabled ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        while (alen > 0u && *a == ' ') { a++; alen--; }
+        while (alen > 0u && a[alen - 1u] == ' ') { alen--; }
+        u32 en;
+        if (mc_str_eq(a, alen, "1") || mc_str_eq(a, alen, "on")) en = 1u;
+        else if (mc_str_eq(a, alen, "0") || mc_str_eq(a, alen, "off")) en = 0u;
+        else {
+            mc_buf_puts(resp, cap, &pos, is_comp ? "Error, use 0/1/on/off" : "Err - on or off");
+            return pos;
+        }
+        g_rptr_ble_en = en;
+        cp->prefs_dirty = 1u;
+        cp->ble_apply_req = en ? 1u : 2u;
+        if (is_comp) {
+            mc_buf_puts(resp, cap, &pos, en ? "> ble.enabled is now 1" : "> ble.enabled is now 0");
+        } else {
+            mc_buf_puts(resp, cap, &pos, en ? "OK - ble enabled" : "OK - ble disabled");
+        }
+        return pos;
+    }
+#if !CLI_HAS_WIFI
+    return 0u;
+#else
 
     /* Wi-Fi SSID / PWD / Clear / Enabled / Status / IP */
     if (mc_str_eq(cmd, len, "get wifi.ssid")) {
@@ -270,7 +303,11 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         if (is_comp) {
             mc_buf_puts(resp, cap, &pos, "> wifi.ssid is now ");
             mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_wifi_ssid);
-            mc_buf_puts(resp, cap, &pos, " (set wifi.pwd too, then reboot)");
+            if (g_rptr_wifi_en == 0u) {
+                mc_buf_puts(resp, cap, &pos, " (set wifi.pwd & wifi.enabled 1, then reboot)");
+            } else {
+                mc_buf_puts(resp, cap, &pos, " (set wifi.pwd too, then reboot)");
+            }
         } else {
             cp->net_reboot_req = 1u;
             mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
@@ -323,6 +360,10 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
             (void)mc_cli_parse_u32(a, alen, &v);
             g_rptr_wifi_en = (v != 0u || mc_str_eq(a, alen, "on")) ? 1u : 0u;
             cp->prefs_dirty = 1u;
+            if (g_rptr_wifi_en == 0u) {
+                void (*wstop)(void) = (void (*)(void))mc_weak_ptr((void *)mc_wifi_rt_stop);
+                if (wstop) wstop();
+            }
             mc_buf_puts(resp, cap, &pos, g_rptr_wifi_en
                         ? "> wifi.enabled is now 1 (reboot to apply)"
                         : "> wifi.enabled is now 0 (reboot to apply)");
@@ -1159,12 +1200,20 @@ u32 mc_wifi_autostart_tick(u32 now_ms, u32 *state,
     return 0u;
 #else
     if (!state || *state == 1u) return 0u;
+    {
+        u32 (*was_stop)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_was_stopped);
+        if (was_stop && was_stop() != 0u) {
+            *state = 1u;
+            return 0u;
+        }
+    }
     if (*state == 0u) {
         if (now_ms < 2000u) return 0u;
     } else {
         if ((i32)(now_ms - *state) < 0) return 0u;
     }
     if (g_rptr_wifi_en == 0u || g_rptr_wifi_ssid[0] == 0u || !start_sta_fn) {
+        *state = 1u;
         return 0u;
     }
     u32 (*is_act)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_is_active);

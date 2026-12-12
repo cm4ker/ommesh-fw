@@ -184,6 +184,7 @@ extern u32  app_poll_button(void *ui_state, u32 now_ms);
 extern void mc_wifi_rt_set_node(void *node);
 extern i32  mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
 extern i32  mc_wifi_rt_poll(u32 now_ms);
+extern void mc_wifi_rt_wake_now(void) __attribute__((weak));
 extern i32  mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta);
 extern void mc_wifi_rt_set_noise_floor(i32 nf);
 extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap);
@@ -255,6 +256,7 @@ extern i32  app_poll_button(void *ui_state, u32 now_ms);
 extern void mc_wifi_rt_set_node(void *node);
 extern i32  mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
 extern i32  mc_wifi_rt_poll(u32 now_ms);
+extern void mc_wifi_rt_wake_now(void) __attribute__((weak));
 extern i32  mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta);
 extern void mc_wifi_rt_set_noise_floor(i32 nf);
 extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap);
@@ -389,12 +391,10 @@ static u32 rep_has_pfx(const u8 *s, u32 len, const char *pfx) {
     return 1u;
 }
 
-#if defined(ARCH_ARM)
 static u32 rep_eq_str(const u8 *s, u32 len, const char *lit) {
     u32 plen = rep_cstrlen(lit);
     return (len == plen) && rep_has_pfx(s, len, lit);
 }
-#endif
 
 static void rep_serial_puts(const char *s) {
     u32 n = rep_cstrlen(s);
@@ -844,6 +844,9 @@ static void rep_arm_erase_legacy_if_needed(u32 mcrs_base) {
 }
 #endif
 
+static void rep_start_ble(u32 pin, u32 is_ota, u32 until_ms);
+static void rep_stop_ble(void);
+
 static void rep_flush_all_before_shutdown(void) {
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     u8 pd = ps ? ps->prefs_dirty : 0u;
@@ -885,10 +888,7 @@ static void rep_flush_all_before_shutdown(void) {
 #else /* ARCH_XTENSA */
     if (g_esp_sim_flash_ptr == 0u && g_esp_mc_base != 0u) {
         /* Stop BLE first so hal_ble_is_connected() == 0 and SPI flash erase is safe */
-        void (*ble_stop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
-        if (ble_stop) ble_stop();
-        g_ble_active = 0u;
-        g_ble_ota_until = 0u;
+        rep_stop_ble();
         if (any_dirty != 0u) {
             if ((pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty) != 0u) {
                 memcpy(g_ota_sess + 8u, &g_rptr_ota_policy, 16u);
@@ -1035,15 +1035,131 @@ void app_ui_mark_dirty(void) {
     rep_refresh_ui(hal_millis());
 }
 
-void app_start_ble_ota(u32 pin, u32 now_ms) {
+static void rep_start_ble(u32 pin, u32 is_ota, u32 until_ms) {
 #if defined(ARCH_ARM)
-    sd_ble_start(g_node_state.node_name, pin, NULL, 0u, 1u);
-    g_ble_ota_until = now_ms + 900000u;
+    if (sd_ble_start(g_node_state.node_name, pin, NULL, 0u, is_ota) != 0u) {
+        g_ble_ota_until = until_ms;
+    }
 #else
-    hal_ble_start(g_node_state.node_name, pin, NULL, 0u, 1u);
+    void (*wake)(void) = (void (*)(void))mc_weak_ptr((void *)mc_wifi_rt_wake_now);
+    if (wake) wake();
+    hal_ble_start(g_node_state.node_name, pin, NULL, 0u, is_ota);
     g_ble_active = 1u;
-    g_ble_ota_until = now_ms + 900000u;
+    g_ble_ota_until = until_ms;
 #endif
+}
+
+static void rep_stop_ble(void) {
+#if defined(ARCH_ARM)
+    if (g_ble_ota_until != 0u) {
+        g_ble_ota_until = 0u;
+        sd_ble_stop();
+    }
+#else
+    if (g_ble_active != 0u) {
+        if (hal_ble_is_connected() != 0u) {
+            for (u32 i = 0u; i < 8u; i++) {
+#if !defined(ARCH_RV32)
+                hal_wdt_feed();
+#endif
+                hal_ble_poll(hal_millis());
+                hal_delay_ms(5u);
+            }
+        }
+        void (*ble_stop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
+        if (ble_stop) ble_stop();
+        g_ble_active = 0u;
+        g_ble_ota_until = 0u;
+    }
+#endif
+}
+
+static void rep_apply_ble_req(void) {
+    u8 req = g_cli_prefs.ble_apply_req;
+    if (req == 0u) return;
+    g_cli_prefs.ble_apply_req = 0u;
+    if (req == 1u) {
+        rep_start_ble(123456u, 0u, 0xFFFFFFFFu);
+    } else if (req == 2u) {
+        rep_stop_ble();
+    }
+}
+
+void app_start_ble_ota(u32 pin, u32 now_ms) {
+    rep_start_ble(pin, 1u, now_ms + 900000u);
+}
+
+static u32 rep_handle_ble_cli(const u8 *cmd, u32 len, u32 now_ms, u8 *resp, u32 cap) {
+    u32 pos = 0u;
+#if defined(ARCH_ARM)
+    if (rep_eq_str(cmd, len, "fw ble") || rep_eq_str(cmd, len, "ble")) {
+        rep_start_ble(123456u, 1u, now_ms + 300000u);
+        mc_buf_puts(resp, cap, &pos, "OK BLE 300s PIN: 123456");
+        return pos;
+    }
+    if (rep_eq_str(cmd, len, "ble on")) {
+        rep_start_ble(123456u, 0u, 0xFFFFFFFFu);
+        mc_buf_puts(resp, cap, &pos, "OK BLE ON  PIN: 123456");
+        return pos;
+    }
+    if (rep_eq_str(cmd, len, "ble off")) {
+        g_cli_prefs.ble_apply_req = 2u;
+        mc_buf_puts(resp, cap, &pos, "OK BLE OFF");
+        return pos;
+    }
+    if (rep_eq_str(cmd, len, "ble status")) {
+        if (g_ble_ota_until == 0u) mc_buf_puts(resp, cap, &pos, "> ble=off");
+        else if (sd_ble_is_connected()) mc_buf_puts(resp, cap, &pos, "> ble=on (connected) pin=123456");
+        else mc_buf_puts(resp, cap, &pos, "> ble=on (advertising) pin=123456");
+        return pos;
+    }
+#else
+    if (rep_eq_str(cmd, len, "ble on")) {
+        rep_start_ble(123456u, 0u, 0xFFFFFFFFu);
+        mc_buf_puts(resp, cap, &pos, "OK BLE ON  PIN: 123456");
+        return pos;
+    }
+    if (rep_eq_str(cmd, len, "ble off")) {
+        g_cli_prefs.ble_apply_req = 2u;
+        mc_buf_puts(resp, cap, &pos, "OK BLE OFF");
+        return pos;
+    }
+    if (rep_eq_str(cmd, len, "ble status")) {
+        if (g_ble_active == 0u) mc_buf_puts(resp, cap, &pos, "> ble=off");
+        else if (hal_ble_is_connected()) mc_buf_puts(resp, cap, &pos, "> ble=on (connected) pin=123456");
+        else mc_buf_puts(resp, cap, &pos, "> ble=on (advertising) pin=123456");
+        return pos;
+    }
+    if (rep_has_pfx(cmd, len, "ble diag")) {
+        static const char k_hex[] = "0123456789ABCDEF";
+        u32 w[4] = {0u, 0u, 0u, 0u};
+        hal_ble_diag(w);
+        mc_buf_puts(resp, cap, &pos, "BLE ");
+        for (u32 i = 0u; i < 4u; i++) {
+            if (i > 0u) mc_buf_putc(resp, cap, &pos, ' ');
+            for (u32 j = 0u; j < 8u; j++) {
+                mc_buf_putc(resp, cap, &pos, (u8)k_hex[(w[i] >> (28u - j * 4u)) & 0xFu]);
+            }
+        }
+        return pos;
+    }
+    if (rep_has_pfx(cmd, len, "fw ble open")) {
+        rep_start_ble(0u, 1u, now_ms + 300000u);
+        mc_buf_puts(resp, cap, &pos, "OK - BLE OTA window active");
+        return pos;
+    }
+    if (rep_has_pfx(cmd, len, "fw ble stop")) {
+        g_cli_prefs.ble_apply_req = 2u;
+        mc_buf_puts(resp, cap, &pos, "OK - BLE stopped");
+        return pos;
+    }
+    if (rep_has_pfx(cmd, len, "fw ble")) {
+        rep_start_ble(123456u, 1u, now_ms + 300000u);
+        mc_buf_puts(resp, cap, &pos, "OK - BLE OTA window active");
+        return pos;
+    }
+#endif
+    return 0u;
 }
 
 static u32 rep_poll_ble(u32 now_ms) {
@@ -1067,17 +1183,18 @@ static u32 rep_poll_ble(u32 now_ms) {
     }
     return 1u;
 #else
-    hal_ble_poll(now_ms);
     if (g_ble_active == 0u) return 0u;
-    if (g_ble_ota_until != 0u && (i32)(now_ms - g_ble_ota_until) >= 0 && hal_ble_is_connected() == 0u) {
-        hal_ble_stop();
-        g_ble_active = 0u;
-        g_ble_ota_until = 0u;
+    hal_ble_poll(now_ms);
+    if (g_ble_ota_until != 0u && g_ble_ota_until != 0xFFFFFFFFu &&
+        (i32)(now_ms - g_ble_ota_until) >= 0 && hal_ble_is_connected() == 0u) {
+        rep_stop_ble();
         return 0u;
     }
+    u32 did_work = 0u;
     for (;;) {
         u32 n = hal_ble_recv_frame(g_ble_rx_frame, 256u);
         if (n == 0u) break;
+        did_work = 1u;
         u8 op = g_ble_rx_frame[0];
         if (op >= REQ_TYPE_OTA_BEGIN && op <= REQ_TYPE_OTA_MANIFEST) {
             rep_set_ota_src("BLE");
@@ -1093,7 +1210,8 @@ static u32 rep_poll_ble(u32 now_ms) {
         } else {
             while (n > 0u && (g_ble_rx_frame[n - 1u] == '\r' || g_ble_rx_frame[n - 1u] == '\n')) n--;
             if (n == 0u) continue;
-            u32 rn = mc_wifi_rt_cli(g_ble_rx_frame, n, now_ms, g_ble_tx_frame, 256u);
+            u32 rn = rep_handle_ble_cli(g_ble_rx_frame, n, now_ms, g_ble_tx_frame, 256u);
+            if (rn == 0u) rn = mc_wifi_rt_cli(g_ble_rx_frame, n, now_ms, g_ble_tx_frame, 256u);
             if (rn == 0u) {
                 g_rptr_cli_non_serial = 1u;
                 rn = mc_repeater_cli(&g_node_state, g_ble_rx_frame, n, g_ble_tx_frame, 256u);
@@ -1102,21 +1220,13 @@ static u32 rep_poll_ble(u32 now_ms) {
             if (rn > 0u) hal_ble_send_frame(g_ble_tx_frame, rn);
         }
     }
-    return 1u;
+    return did_work;
 #endif
 }
 
 /* ============================================================================
  * Text CLI Line Execution
  * ============================================================================ */
-#if !defined(ARCH_ARM)
-static void rep_put_hex8(u8 *dst, u32 val) {
-    static const char k_hex[] = "0123456789ABCDEF";
-    for (u32 i = 0u; i < 8u; i++) {
-        dst[i] = (u8)k_hex[(val >> (28u - i * 4u)) & 0xFu];
-    }
-}
-
 static void rep_serial_reply(const u8 *buf, u32 len) {
     /* Upstream meshcore-rs / MeshCore serial CLI format: "  -> <reply>\r\n" */
     rep_serial_puts("  -> ");
@@ -1124,32 +1234,7 @@ static void rep_serial_reply(const u8 *buf, u32 len) {
     rep_serial_puts("\r\n");
 }
 
-static void rep_serial_reply_str(const char *s) {
-    rep_serial_puts("  -> ");
-    rep_serial_puts(s);
-    rep_serial_puts("\r\n");
-}
-
-static void rep_cmd_ble_diag(void) {
-    u32 w[4] = {0u, 0u, 0u, 0u};
-    hal_ble_diag(w);
-    u8 *p = g_cli_resp;
-    p[0] = 'B'; p[1] = 'L'; p[2] = 'E'; p[3] = ' ';
-    p += 4;
-    for (u32 i = 0u; i < 4u; i++) {
-        if (i > 0u) *p++ = ' ';
-        rep_put_hex8(p, w[i]);
-        p += 8;
-    }
-    rep_serial_reply(g_cli_resp, (u32)(p - g_cli_resp));
-}
-#else
-static void rep_serial_reply(const u8 *buf, u32 len) {
-    rep_serial_puts("  -> ");
-    hal_serial_write(buf, len);
-    rep_serial_puts("\r\n");
-}
-
+#if defined(ARCH_ARM)
 static void rep_serial_reply_str(const char *s) {
     rep_serial_puts("  -> ");
     rep_serial_puts(s);
@@ -1181,29 +1266,12 @@ static void rep_exec_cli_line(u32 len, u32 now_ms) {
 
 #if defined(ARCH_ARM)
     /* ARM BLE & FW CLI commands */
-    if (rep_eq_str(line, len, "fw ble") || rep_eq_str(line, len, "ble")) {
-        sd_ble_start(g_node_state.node_name, 123456u, NULL, 0u, 1u);
-        g_ble_ota_until = now_ms + 300000u;
-        rep_serial_reply_str("OK BLE 300s PIN: 123456");
-        return;
-    }
-    if (rep_eq_str(line, len, "ble on")) {
-        sd_ble_start(g_node_state.node_name, 123456u, NULL, 0u, 0u);
-        g_ble_ota_until = 0xFFFFFFFFu;
-        rep_serial_reply_str("OK BLE ON  PIN: 123456");
-        return;
-    }
-    if (rep_eq_str(line, len, "ble off")) {
-        g_ble_ota_until = 0u;
-        sd_ble_stop();
-        rep_serial_reply_str("OK BLE OFF");
-        return;
-    }
-    if (rep_eq_str(line, len, "ble status")) {
-        if (g_ble_ota_until == 0u) rep_serial_reply_str("> ble=off");
-        else if (sd_ble_is_connected()) rep_serial_reply_str("> ble=on (connected) pin=123456");
-        else rep_serial_reply_str("> ble=on (advertising) pin=123456");
-        return;
+    {
+        u32 bn = rep_handle_ble_cli(line, len, now_ms, g_cli_resp, (u32)(sizeof(g_cli_resp) - 4u));
+        if (bn > 0u) {
+            rep_serial_reply(g_cli_resp, bn);
+            return;
+        }
     }
     if (len == 10u && rep_has_pfx(line, len, "fw c")) {
         mc_fwstate_confirm(g_fw_st);
@@ -1249,30 +1317,12 @@ static void rep_exec_cli_line(u32 len, u32 now_ms) {
     }
 #endif
 
-    if (rep_has_pfx(line, len, "ble diag")) {
-        rep_cmd_ble_diag();
-        return;
-    }
-    if (rep_has_pfx(line, len, "fw ble open")) {
-        hal_ble_start(g_node_state.node_name, 0u, NULL, 0u, 1u);
-        g_ble_active = 1u;
-        g_ble_ota_until = now_ms + 300000u;
-        rep_serial_reply_str("OK - BLE OTA window active");
-        return;
-    }
-    if (rep_has_pfx(line, len, "fw ble stop")) {
-        hal_ble_stop();
-        g_ble_active = 0u;
-        g_ble_ota_until = 0u;
-        rep_serial_reply_str("OK - BLE stopped");
-        return;
-    }
-    if (rep_has_pfx(line, len, "fw ble")) {
-        hal_ble_start(g_node_state.node_name, 123456u, NULL, 0u, 1u);
-        g_ble_active = 1u;
-        g_ble_ota_until = now_ms + 300000u;
-        rep_serial_reply_str("OK - BLE OTA window active");
-        return;
+    {
+        u32 bn = rep_handle_ble_cli(line, len, now_ms, g_cli_resp, (u32)(sizeof(g_cli_resp) - 4u));
+        if (bn > 0u) {
+            rep_serial_reply(g_cli_resp, bn);
+            return;
+        }
     }
 
     u32 n = 0u;
@@ -1621,8 +1671,7 @@ static void rep_poll_button(u32 now_ms) {
         if (act == 1u) {
             g_node_state.flags |= NODE_FLAG_POWEROFF;
         } else if (act == 5u) {
-            sd_ble_start(g_node_state.node_name, 123456u, NULL, 0u, 1u);
-            g_ble_ota_until = now_ms + 300000u;
+            rep_start_ble(123456u, 1u, now_ms + 300000u);
         }
     }
     rep_refresh_ui(now_ms);
@@ -1650,9 +1699,7 @@ static void rep_poll_button(u32 now_ms) {
                 g_node_state.flags |= NODE_FLAG_POWEROFF;
             } else if (act == 0x25u) {
                 mc_wr_le32(g_ui_st + 44u, 0u);
-                hal_ble_start(g_node_state.node_name, 123456u, NULL, 0u, 1u);
-                g_ble_active = 1u;
-                g_ble_ota_until = now_ms + 300000u;
+                rep_start_ble(123456u, 1u, now_ms + 300000u);
             }
         }
         rep_refresh_ui(now_ms);
@@ -1691,10 +1738,9 @@ static void rep_idle_sleep(u32 now_ms, u32 active_net) {
         hal_sleep_wfe();
     }
 #elif defined(ARCH_RV32)
-    (void)active_net;
-    if (g_cli_len != 0u || g_frm_state != 0u) return;
+    if (active_net != 0u || g_cli_len != 0u || g_frm_state != 0u) return;
     if (!ps_on) {
-        hal_idle_sleep_ms(hal_ble_is_connected() ? 2u : 10u);
+        hal_idle_sleep_ms((g_ble_active != 0u || hal_ble_is_connected()) ? 2u : 10u);
         return;
     }
     if (busy) {
@@ -1707,9 +1753,8 @@ static void rep_idle_sleep(u32 now_ms, u32 active_net) {
         return;
     }
     u32 *ble_up = (u32 *)mc_weak_ptr(&g_c6_ble_up);
-    if (ble_up && *ble_up != 0u) {
-        u32 slept = hal_idle_sleep_ms(hal_ble_is_connected() ? 15u : 100u);
-        if (slept > 0u) mc_powersave_record(slept, hal_millis());
+    if (g_ble_active != 0u || (ble_up && *ble_up != 0u)) {
+        hal_idle_sleep_ms(2u);
         return;
     }
     u32 dur = hal_usb_host_active() ? 250u : 1000u;
@@ -1720,18 +1765,15 @@ static void rep_idle_sleep(u32 now_ms, u32 active_net) {
 #else /* ARCH_XTENSA */
     if (active_net) return;
     u32 (*wifi_awake)(void) = (u32 (*)(void))mc_weak_ptr(mc_wifi_rt_is_awake);
+    u32 wifi_on = (wifi_awake && wifi_awake() != 0u) ? 1u : 0u;
+    u32 *ble_run = (u32 *)mc_weak_ptr(&g_s3_ble_running);
+    u32 ble_on = (g_ble_active != 0u || (ble_run && *ble_run != 0u)) ? 1u : 0u;
     if (!busy) {
         if (g_ui_st[4] != 0u || g_ui_st[6] != 0u) busy = 1u;
-        if (wifi_awake && wifi_awake() != 0u) busy = 1u;
+        if (wifi_on || ble_on) busy = 1u;
     }
     if (!ps_on || busy) {
-        hal_idle_ms((wifi_awake && wifi_awake() != 0u) ? 2u : 20u);
-        return;
-    }
-    u32 *ble_run = (u32 *)mc_weak_ptr(&g_s3_ble_running);
-    if (ble_run && *ble_run != 0u) {
-        u32 slept = hal_idle_sleep_ms(hal_ble_is_connected() ? 15u : 100u);
-        if (slept > 0u) mc_powersave_record(slept, hal_millis());
+        hal_idle_ms((wifi_on || ble_on) ? 1u : 20u);
         return;
     }
     u32 dur = hal_usb_host_active() ? 250u : ((now_ms < 120000u) ? 1000u : 2000u);
@@ -1897,8 +1939,8 @@ static void rep_boot_init(void) {
     rep_radio_set_rx();
     rep_send_advert(0u);
 
-    if (sd_ble_start(g_node_state.node_name, 123456u, NULL, 0u, 0u) != 0u) {
-        g_ble_ota_until = 0xFFFFFFFFu;
+    if (g_rptr_ble_en != 0u) {
+        rep_start_ble(123456u, 0u, 0xFFFFFFFFu);
     }
 
     u32 now = hal_millis();
@@ -2088,6 +2130,9 @@ static void rep_boot_init(void) {
     rep_refresh_ui(0u);
 #endif
     mc_wifi_rt_set_node(&g_node_state);
+    if (g_rptr_ble_en != 0u) {
+        rep_start_ble(123456u, 0u, 0xFFFFFFFFu);
+    }
 #else /* ARCH_XTENSA */
     memcpy(g_room_state, g_node_state.pub_key, MC_PUB_KEY_SIZE);
 
@@ -2104,6 +2149,9 @@ static void rep_boot_init(void) {
     mc_fwstate_confirm(g_fw_st);
 
     mc_wifi_rt_set_node(&g_node_state);
+    if (g_rptr_ble_en != 0u) {
+        rep_start_ble(123456u, 0u, 0xFFFFFFFFu);
+    }
     rep_serial_puts("\r\n" OMMESH_FW_VER " Xtensa Repeater ready\r\n");
 
     u32 now0 = hal_millis();
@@ -2259,12 +2307,11 @@ void app_main(void) {
 #if !defined(ARCH_ARM)
         /* Deferred Wi-Fi STA auto-start at t=2s from MCRS Prefs (retries with pause on init error, #35) */
         mc_wifi_autostart_tick(now_ms, &g_wifi_auto, mc_wifi_rt_start_sta);
-#if defined(ARCH_RV32)
         for (u32 k = 0u; k < 8u; k++) {
             if (mc_wifi_rt_poll(now_ms) == 0) break;
+            active_net = 1u;
         }
-#else
-        if (mc_wifi_rt_poll(now_ms) != 0) active_net = 1u;
+#if defined(ARCH_XTENSA)
         if (g_ota_confirmed == 0u && now_ms >= 60000u) {
             g_ota_confirmed = 1u;
             hal_esp_ota_confirm();
@@ -2284,6 +2331,7 @@ void app_main(void) {
             mc_txq_poll(&g_txq, &g_node_state, now_ms, g_duty_st, &g_rep_tx_ops);
         }
         rep_poll_serial(now_ms);
+        rep_apply_ble_req();
 
         /* Autonomous Mesh Firmware Puller (local Wi-Fi FwStore + LoRa 0x1C/0x1D) */
         if (mc_fwpull_poll(&g_node_state, g_ota_sess, now_ms, &g_reply_pkt) != 0u) {
@@ -2508,7 +2556,7 @@ void app_main(void) {
                 hal_delay_ms(500u);
                 rep_flush_all_before_shutdown();
                 rep_radio_sleep();
-                hal_ble_stop();
+                rep_stop_ble();
                 for (;;) {
                     u32 wake = dslp(sleep_s);
                     if (wake != 0u) break;
@@ -2522,7 +2570,7 @@ void app_main(void) {
                 hal_delay_ms(500u);
                 rep_flush_all_before_shutdown();
                 rep_radio_sleep();
-                hal_ble_stop();
+                rep_stop_ble();
                 void (*wslp)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wifi_rf_sleep);
                 if (wslp) wslp();
                 app_off_ui();
@@ -2555,7 +2603,7 @@ void app_main(void) {
                 hal_delay_ms(500u);
                 rep_flush_all_before_shutdown();
                 rep_radio_sleep();
-                hal_ble_stop();
+                rep_stop_ble();
 #if defined(ARCH_XTENSA)
                 void (*wslp)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wifi_rf_sleep);
                 if (wslp) wslp();
@@ -2590,13 +2638,15 @@ void app_main(void) {
             hal_reboot();
 #else
             if (g_esp_sim_flash_ptr == 0u) {
-                u32 t_end = hal_millis() + 250u;
-                while ((i32)(t_end - hal_millis()) > 0) {
+                if (g_ble_active != 0u) {
+                    u32 t_end = hal_millis() + 250u;
+                    while ((i32)(t_end - hal_millis()) > 0) {
 #if !defined(ARCH_RV32)
-                    hal_wdt_feed();
+                        hal_wdt_feed();
 #endif
-                    hal_ble_poll(hal_millis());
-                    hal_delay_ms(5u);
+                        hal_ble_poll(hal_millis());
+                        hal_delay_ms(5u);
+                    }
                 }
                 rep_flush_all_before_shutdown();
 #if !defined(ARCH_RV32)

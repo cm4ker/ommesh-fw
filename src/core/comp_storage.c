@@ -441,6 +441,8 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             copy_cstr_lim(v, g_rptr_wifi_pwd, 64u);
         } else if ((v = match_pfx(p, "wifi_enabled=")) != 0) {
             g_rptr_wifi_en = parse_scaled(v, 1u);
+        } else if ((v = match_pfx(p, "ble_enabled=")) != 0) {
+            g_rptr_ble_en = parse_scaled(v, 1u) ? 1u : 0u;
         } else if ((v = match_pfx(p, "fw_mode=")) != 0 || (v = match_pfx(p, "fw_auto=")) != 0) {
             u32 fa = parse_scaled(v, 1u);
             if (fa <= 2u) cp->fw_mode = (u8)fa;
@@ -838,6 +840,8 @@ static void comp_init_ota_policy(u8 board_id) {
     g_comp_ota_policy.min_build = (u32)(MCFW_COUNTER);
 
     mc_cli_prefs_ensure_init();
+    g_rptr_wifi_en = 1u;
+    g_rptr_ble_en  = 1u;
 #if defined(MCFW_DEFAULT_ROOT_EN) && MCFW_DEFAULT_ROOT_EN
     {
         const u32 def_root[8] = {
@@ -864,6 +868,7 @@ static u32 comp_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     mc_alert_store_native(0u);
 #endif
     g_comp_ble_pin   = 0u;
+    g_rptr_ble_en    = 1u;
     g_comp_bonds_len = 0u;
     g_comp_mcrs_base = 0u;
     g_comp_mcrs_lent = 0u;
@@ -1289,6 +1294,8 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     g_comp_ota_policy.min_build = (u32)(MCFW_COUNTER);
 
     mc_cli_prefs_ensure_init();
+    g_rptr_wifi_en = 1u;
+    g_rptr_ble_en  = 1u;
 #if defined(MCFW_DEFAULT_ROOT_EN) && MCFW_DEFAULT_ROOT_EN
     {
         const u32 def_root[8] = {
@@ -1507,6 +1514,7 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }
     mc_buf_puts(scratch_4k, cap, &pos, "wifi_enabled="); mc_buf_put_u32(scratch_4k, cap, &pos, g_rptr_wifi_en); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "ble_enabled="); mc_buf_put_u32(scratch_4k, cap, &pos, g_rptr_ble_en ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "fw_mode="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->fw_mode); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "fw_channel="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->fw_channel); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     if (cp->fw_server[0]) {

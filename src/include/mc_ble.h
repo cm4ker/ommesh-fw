@@ -162,9 +162,12 @@ typedef struct {
     u32     rx_len;             /* +252 */
     u8      rx_buf[180];        /* +256 */
     BleBond bonds[BLE_MAX_BONDS];/* +436 (176B) */
-    u8      _tail[28];          /* +612 -> 640 */
+    u32     prepared_len;       /* +612, bytes staged in rx_buf for ATT Execute */
+    u8      _tail[24];          /* +616 -> 640 */
 } BleHost;
 _Static_assert(sizeof(BleHost) == 640u, "Xtensa BleHost size");
+_Static_assert(offsetof(BleHost, prepared_len) == 612u, "Xtensa prepared write length");
+_Static_assert(sizeof(((BleHost *)0)->rx_buf) >= COMP_MAX_FRAME_SIZE, "NUS RX frame capacity");
 _Static_assert(offsetof(BleHost, bond_count)       == 30u,  "Xtensa BLE_OFF_BOND_COUNT");
 _Static_assert(offsetof(BleHost, smp_fail_count)   == 32u,  "Xtensa BLE_OFF_FAIL_COUNT");
 _Static_assert(offsetof(BleHost, lockout_until_ms) == 36u,  "Xtensa BLE_OFF_LOCKOUT_UNTIL");

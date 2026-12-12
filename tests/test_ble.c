@@ -136,6 +136,90 @@ static void rev_copy(u8 *dst, const u8 *src, u32 n) {
     for (u32 i = 0; i < n; i++) dst[i] = src[n - 1 - i];
 }
 
+#if defined(ARCH_XTENSA)
+static void check_prepare(const u8 *pdu, u32 len) {
+    u8 rsp[23];
+    CHECK_EQ(mc_ble_handle_att(g_ble, pdu, len, rsp, sizeof(rsp)), len, "att_prepare_length");
+    CHECK_EQ(rsp[0], 0x17, "att_prepare_response");
+    CHECK_MEM(rsp + 1, pdu + 1, len - 1, "att_prepare_echo");
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_prepare_no_partial_frame");
+}
+
+static void test_queued_write(const u8 *addr) {
+    /* Peer GATT server indication (0x1D) must get Confirmation (0x1E); 0x1B/0x23 ignored. */
+    u8 rsp[23];
+    const u8 ind[] = { 0x1D, 0x05, 0x00, 0x01, 0x00, 0xFF, 0xFF };
+    const u8 ntf[] = { 0x1B, 0x05, 0x00, 0xAA };
+    mc_ble_init(g_ble, addr, 123456u);
+    CHECK(mc_ble_handle_att(g_ble, ind, sizeof(ind), rsp, sizeof(rsp)) == 1u && rsp[0] == 0x1Eu,
+          "att_indication_confirm");
+    CHECK_EQ(mc_ble_handle_att(g_ble, ntf, sizeof(ntf), rsp, sizeof(rsp)), 0u,
+             "att_notification_ignore");
+
+    /* A 22-byte APP_START fits in two Prepare Writes at the default MTU. */
+    u8 first[23] = { 0x16, 9, 0, 0, 0, CMD_APP_START, 3, 0, 0, 0, 0,
+                     'a','b','c','d','e','f','g','h','i','j','k','l' };
+    const u8 last[] = { 0x16, 9, 0, 18, 0, 'm','n','o','p' };
+    const u8 execute[] = { 0x18, 1 }, cancel[] = { 0x18, 0 }, bad[] = { 0x18, 2 };
+    CHECK_EQ(rd_le16(g_ble + BLE_OFF_MTU), 23, "att_prepare_default_mtu");
+    u32 n = mc_ble_handle_att(g_ble, first, sizeof(first), rsp, sizeof(rsp));
+    CHECK(n == 5 && rsp[0] == 1 && rsp[1] == 0x16 && rsp[4] == ATT_ERR_INSUFF_AUTH, "att_prepare_auth");
+    g_ble[BLE_OFF_AUTH] = 1;
+    first[1] = 12; /* CCCD is writable, but not a queued NUS RX target. */
+    n = mc_ble_handle_att(g_ble, first, sizeof(first), rsp, sizeof(rsp));
+    CHECK(n == 5 && rsp[0] == 1 && rsp[1] == 0x16 && rd_le16(rsp + 2) == 12, "att_prepare_wrong_handle");
+    first[1] = 9;
+    check_prepare(first, sizeof(first));
+    g_ble[BLE_OFF_AUTH] = 0;
+    n = mc_ble_handle_att(g_ble, execute, sizeof(execute), rsp, sizeof(rsp));
+    CHECK(n == 5 && rsp[0] == 1 && rsp[1] == 0x18 && rsp[4] == ATT_ERR_INSUFF_AUTH, "att_execute_auth");
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_auth_lost_no_frame");
+    g_ble[BLE_OFF_AUTH] = 1;
+    n = mc_ble_handle_att(g_ble, last, sizeof(last), rsp, sizeof(rsp));
+    CHECK(n == 5 && rsp[0] == 1 && rsp[4] == ATT_ERR_INVALID_OFFSET, "att_prepare_gap");
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_rejected_prepare_no_frame");
+
+    check_prepare(first, sizeof(first));
+    check_prepare(last, sizeof(last));
+    n = mc_ble_handle_att(g_ble, execute, sizeof(execute), rsp, sizeof(rsp));
+    CHECK(n == 1 && rsp[0] == 0x19, "att_execute_response");
+    CHECK_EQ(ble_rx_len(g_ble), 22, "att_execute_frame_length");
+    CHECK_MEM(ble_rx_buf(g_ble), first + 5, 18, "att_execute_first");
+    CHECK_MEM(ble_rx_buf(g_ble) + 18, last + 5, 4, "att_execute_last");
+    wr_le32(g_ble + 252, 0); /* Simulate the consumer draining RX. */
+    mc_ble_handle_att(g_ble, execute, sizeof(execute), rsp, sizeof(rsp));
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_execute_no_replay");
+
+    check_prepare(first, sizeof(first));
+    n = mc_ble_handle_att(g_ble, cancel, sizeof(cancel), rsp, sizeof(rsp));
+    CHECK(n == 1 && rsp[0] == 0x19, "att_cancel_response");
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_cancel_no_frame");
+    mc_ble_handle_att(g_ble, execute, sizeof(execute), rsp, sizeof(rsp));
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_cancel_clears_queue");
+
+    check_prepare(first, sizeof(first));
+    n = mc_ble_handle_att(g_ble, bad, sizeof(bad), rsp, sizeof(rsp));
+    CHECK(n == 5 && rsp[0] == 1 && rsp[1] == 0x18 && rsp[4] == ATT_ERR_INVALID_PDU, "att_execute_bad_flag");
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_bad_flag_no_frame");
+    mc_ble_handle_att(g_ble, execute, sizeof(execute), rsp, sizeof(rsp));
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_bad_flag_clears_queue");
+
+    /* Keep every fragment within MTU, exceeding only the assembled frame limit. */
+    u32 off = 0;
+    for (; off + 18 <= COMP_MAX_FRAME_SIZE; off += 18) {
+        wr_le16(first + 3, (u16)off);
+        check_prepare(first, sizeof(first));
+    }
+    wr_le16(first + 3, (u16)off);
+    n = mc_ble_handle_att(g_ble, first, sizeof(first), rsp, sizeof(rsp));
+    CHECK(n == 5 && rsp[0] == 1 && rsp[4] == ATT_ERR_INVALID_LEN, "att_prepare_oversize");
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_oversize_no_frame");
+    mc_ble_handle_att(g_ble, execute, sizeof(execute), rsp, sizeof(rsp));
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_oversize_clears_queue");
+    t_pass("att_authenticated_queued_nus_rx_mtu23");
+}
+#endif
+
 int test_main(void) {
     u8 pubA[64], pubB[64], dh1[32], dh2[32], mac[16], mk[16], ltk[16], h3[3];
     u8 rsp[256], req[128];
@@ -235,6 +319,10 @@ int test_main(void) {
     rlen = mc_ble_handle_att(g_ble, att_svc, sizeof(att_svc), rsp, sizeof(rsp));
     CHECK(rlen >= 8 && rsp[0] == 0x11, "att_primary_svc_disc");
     t_pass("att_nus_discovery_mtu_and_auth_gate");
+
+#if defined(ARCH_XTENSA)
+    test_queued_write(loc_addr);
+#endif
 
     /* 6. Full 20-round SMP LESC Passkey handshake + authenticated NUS RX/TX/Notify */
     mc_ble_init(g_ble, loc_addr, 654321u);

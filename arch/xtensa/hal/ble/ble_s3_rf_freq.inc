@@ -10,9 +10,20 @@
  * RW-BLE 5.0 Link Layer autonomously hops across all 40 BLE RF channels.
  * ============================================================================ */
 
+/* Keep MMIO and ROM terminals replaceable by the Xtensa test harness. */
+#ifndef S3_RFPLL_CTRL
+#define S3_RFPLL_CTRL   0x6000E0C4
+#define S3_RFPLL_READ   0x6000E0C0
+#define S3_RFPLL_WRITE  0x6000E148
+#define S3_RFPLL_DELAY  0x40000600
+#define S3_RFPLL_I2CRD  0x40005D48
+#endif
+
     .section .bss.s3_rf_track, "aw", @nobits
     .align 4
 g_s3_rf_ref_cap:        .space 4        /* Last calibrated 9-bit VCO cap at 2437 MHz */
+    .globl g_s3_rf_track_timeouts
+g_s3_rf_track_timeouts: .space 4        /* Lifetime periodic lock failures */
 g_s3_rf_cal_cnt:        .space 4        /* Count of thermal RFPLL LUT adjustments */
 
     .section .rodata.s3_rf_freq_tbl, "a", @progbits
@@ -158,7 +169,7 @@ s3_rf_tune_read_cap:
     movi    a5, 50
 .Lrftr_poll:
     movi    a10, 20
-    movi    a8, 0x40000600              /* ets_delay_us */
+    movi    a8, S3_RFPLL_DELAY          /* ets_delay_us */
     callx8  a8
     movi    a10, 98
     movi    a11, 1
@@ -170,11 +181,12 @@ s3_rf_tune_read_cap:
     addi    a5, a5, -1
     bnez    a5, .Lrftr_poll
 .Lrftr_lock:
+    mov     a3, a5                      /* second return: 1..50 locked, 0 timeout */
     /* read_pll_cap(): (readReg_Mask(98,1,7,2,2) << 8) | readReg(98,1,5) */
     movi    a10, 98
     movi    a11, 1
     movi    a12, 5
-    movi    a8, 0x40005D48              /* rom_i2c_readReg */
+    movi    a8, S3_RFPLL_I2CRD          /* rom_i2c_readReg */
     callx8  a8
     extui   a5, a10, 0, 8               /* cap_lo */
     movi    a10, 98
@@ -205,8 +217,8 @@ s3_wr_rf_freq_mem:
     s32i    a5, sp, 8
     extui   a2, a2, 0, 8
     addx2   a2, a2, a2                  /* a2 = ch * 3 */
-    movi    a6, 0x6000E0C4
-    movi    a7, 0x6000E148
+    movi    a6, S3_RFPLL_CTRL
+    movi    a7, S3_RFPLL_WRITE
     movi    a8, 0                       /* j = 0..2 */
     movi    a9, 0xFFFFFF00
     movi    a10, 0x200
@@ -275,14 +287,14 @@ s3_bt_rf_hw_freq_init:
     memw
 
     /* 3. Temporarily disable HW freq hopping while calibrating & loading LUT */
-    movi    a4, 0x6000E0C4
+    movi    a4, S3_RFPLL_CTRL
     l32i    a5, a4, 0
     movi    a6, 0x02000000
     or      a5, a5, a6
     s32i    a5, a4, 0
     memw
     movi    a10, 2
-    movi    a8, 0x40000600              /* ets_delay_us */
+    movi    a8, S3_RFPLL_DELAY          /* ets_delay_us */
     callx8  a8
 
     movi    a2, g_s3_phy_funs
@@ -348,11 +360,11 @@ s3_bt_rf_hw_freq_init:
     movi    a10, 98; movi a11, 1; movi a12, 11; movi a13, 6; movi a14, 6; movi a15, 1
     callx8  a8
     movi    a10, 98; movi a11, 1; movi a12, 11
-    movi    a8, 0x40005D48              /* rom_i2c_readReg(98,1,11) */
+    movi    a8, S3_RFPLL_I2CRD          /* rom_i2c_readReg(98,1,11) */
     callx8  a8
     extui   a4, a10, 0, 8               /* a4 = val_98_11 */
     movi    a10, 99; movi a11, 1; movi a12, 0
-    movi    a8, 0x40005D48              /* rom_i2c_readReg(99,1,0) */
+    movi    a8, S3_RFPLL_I2CRD          /* rom_i2c_readReg(99,1,0) */
     callx8  a8
     extui   a5, a10, 0, 8               /* a5 = val_99_0 */
 
@@ -384,7 +396,7 @@ s3_bt_rf_hw_freq_init:
     s32i    a5, a4, 0
     memw
 
-    movi    a4, 0x6000E0C4
+    movi    a4, S3_RFPLL_CTRL
     l32i    a5, a4, 0
     /* Clear cnt[14:10], field[23:16], bit 25 (disable), bit 29 */
     movi    a6, 0xDD0083FF
@@ -444,26 +456,36 @@ s3_bt_track_rfpll:
     call8   s3_osi_int_disable
 
     /* 1. Pause HW auto-frequency hopping */
-    movi    a4, 0x6000E0C4
+    movi    a4, S3_RFPLL_CTRL
     l32i    a5, a4, 0
     movi    a6, 0x02000000
     or      a5, a5, a6
     s32i    a5, a4, 0
     memw
     movi    a10, 4
-    movi    a8, 0x40000600              /* ets_delay_us(4) */
+    movi    a8, S3_RFPLL_DELAY          /* ets_delay_us(4) */
     callx8  a8
 
     /* 2. Re-measure exact 9-bit VCO cap at 2437 MHz */
     movi    a10, 2437
     call8   s3_rf_tune_read_cap
     mov     a4, a10                     /* a4 = cap_now (0..511) */
+    mov     a5, a11                     /* preserve lock result across fixed-cap restore */
 
     /* 3. Restore fixed-cap LUT mode: writeReg_Mask(98, 1, 11, 6, 6, 1) */
     l32i    a8, a2, 0x198
     movi    a10, 98; movi a11, 1; movi a12, 11; movi a13, 6; movi a14, 6; movi a15, 1
     callx8  a8
 
+    /* Do not shift the entire shared channel table from an unlocked
+     * measurement. Resume hopping and unmask IRQs as on normal exit. */
+    bnez    a5, .Lrft_locked
+    movi    a6, g_s3_rf_track_timeouts
+    l32i    a5, a6, 0
+    addi    a5, a5, 1
+    s32i    a5, a6, 0
+    j       .Lrft_resume
+.Lrft_locked:
     /* 4. Check delta = cap_now - g_s3_rf_ref_cap */
     movi    a6, g_s3_rf_ref_cap
     l32i    a5, a6, 0
@@ -472,9 +494,9 @@ s3_bt_track_rfpll:
     s32i    a4, a6, 0                   /* update reference cap */
 
     /* Shift all 85 RFPLL LUT entries (addr = 0, 3, ..., 252) in-place */
-    movi    a6, 0x6000E0C4
-    movi    a7, 0x6000E0C0              /* LUT read port */
-    movi    a3, 0x6000E148              /* LUT write port */
+    movi    a6, S3_RFPLL_CTRL
+    movi    a7, S3_RFPLL_READ           /* LUT read port */
+    movi    a3, S3_RFPLL_WRITE          /* LUT write port */
     movi    a4, 0                       /* addr = 0..252 step 3 */
 .Lrft_lut_lp:
     memw
@@ -532,7 +554,7 @@ s3_bt_track_rfpll:
 
 .Lrft_resume:
     /* 5. Resume HW auto-frequency hopping (clear bit 25, ensure bit 24 & 30 set) */
-    movi    a4, 0x6000E0C4
+    movi    a4, S3_RFPLL_CTRL
     l32i    a5, a4, 0
     movi    a6, 0xFDFFFFFF
     and     a5, a5, a6

@@ -68,6 +68,7 @@ static u8  g_wifi_app_rx[1536] __attribute__((aligned(4)));
 static u8  g_wifi_app_tx[1280] __attribute__((aligned(4)));
 
 static u32        g_wifi_active;
+static u32        g_wifi_cli_stopped;
 static i32        g_wifi_init_err;
 static u32        g_wifi_init_fails;
 static u32        g_wifi_eth_cnt;
@@ -81,6 +82,7 @@ static u32        g_wifi_sntp_ms;
 static u32        g_wifi_sntp_tries;
 static u8         g_wifi_sntp_http_inflight;
 static u32        g_wifi_hs_tries;
+static u32        g_wifi_dhcp_tries;
 
 static u32           g_wifi_rx_last_ms;
 static u32           g_wifi_rx_stalls;
@@ -293,6 +295,7 @@ static void wrt_reset_session_vars(u32 ps_enable) {
     g_wifi_sntp_tries     = 0u;
     g_wifi_sntp_http_inflight = 0u;
     g_wifi_hs_tries       = 0u;
+    g_wifi_dhcp_tries     = 0u;
 #if !defined(ROLE_COMPANION)
     memset(g_mqtt_brk, 0, sizeof(g_mqtt_brk));
     g_mqtt_brk[0].sk      = TCPSOCK_MAX;
@@ -353,6 +356,7 @@ i32 mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_le
     wrt_tx_raw(g_wifi_tx802, plen);
 
     wrt_reset_session_vars(1u);
+    g_wifi_cli_stopped = 0u;
     g_wifi_init_err = 0;
     g_wifi_active = 1u;
     return 0;
@@ -388,6 +392,7 @@ i32 mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd
     mc_wapp_ota_start(&g_wifi_app, ota_code, now_ms);
 
     wrt_reset_session_vars(0u);
+    g_wifi_cli_stopped = 0u;
     g_wifi_init_err = 0;
     g_wifi_active = 1u;
     return 0;
@@ -404,13 +409,26 @@ i32 mc_wifi_rt_send_espnow(const u8 *pkt_wire, u32 pkt_len) {
 }
 
 void mc_wifi_rt_stop(void) {
-    g_wifi_ps_asleep  = 0u;
-    g_wifi_active     = 0u;
-    g_wifi_init_err   = 0;
-    g_wifi_init_fails = 0u;
+    g_wifi_cli_stopped   = 0u;
+    g_wifi_ps_asleep     = 0u;
+    g_wifi_active        = 0u;
+    g_wifi_init_err      = 0;
+    g_wifi_init_fails    = 0u;
+    g_wifi_tcp_ota_until = 0u;
+    g_wifi_scan_ch       = 0u;
+    g_wifi_hs_tries      = 0u;
+    g_wifi_dhcp_tries    = 0u;
+    g_wifi_mac.state     = 0u;
+    g_wifi_net.ip        = 0u;
+    g_wifi_net.gw        = 0u;
+    g_wifi_net.dns       = 0u;
+    g_wifi_net.dhcp_state = 0u;
+    g_wifi_net.dhcp_ms   = 0u;
     void (*deinit)(void) = (void (*)(void))mc_weak_ptr(hal_wifi_deinit);
     if (deinit) deinit();
 }
+
+u32  mc_wifi_rt_was_stopped(void)    { return g_wifi_cli_stopped; }
 
 u32  mc_wifi_rt_get_ip(void)         { return g_wifi_net.ip; }
 u32  mc_wifi_rt_get_state(void)      { return g_wifi_mac.state; }
@@ -1753,11 +1771,27 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
         if (dst == DHCP_ST_DISCOVER || dst == DHCP_ST_REQUEST) {
             if ((u32)(now_ms - g_wifi_net.dhcp_ms) >= 2000u) {
                 g_wifi_net.dhcp_ms = now_ms;
-                u32 mtype = (dst == DHCP_ST_DISCOVER) ? DHCP_MSG_DISCOVER : DHCP_MSG_REQUEST;
-                u32 elen = mc_net_build_dhcp(&g_wifi_net, mtype, g_wifi_eth_tx);
-                wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+                if (dst == DHCP_ST_REQUEST && g_wifi_dhcp_tries >= 3u) {
+                    g_wifi_net.dhcp_state = DHCP_ST_DISCOVER;
+                    dst = DHCP_ST_DISCOVER;
+                    g_wifi_dhcp_tries = 0u;
+                } else if (dst == DHCP_ST_DISCOVER && g_wifi_dhcp_tries >= 5u) {
+                    /* No DHCP OFFER after 10s in CONNECTED (e.g., AP missed EAPOL M4): re-auth */
+                    g_wifi_dhcp_tries = 0u;
+                    g_wifi_mac.flags &= (u8)~WIFI_FLG_PTK_VALID;
+                    g_wifi_mac.state  = WIFI_ST_AUTH;
+                    g_wifi_scan_ms    = now_ms;
+                    u32 mlen = mc_wifi_build_mgmt(&g_wifi_mac, WLAN_SUB_AUTH, g_wifi_tx802);
+                    wrt_tx_raw(g_wifi_tx802, mlen);
+                } else {
+                    g_wifi_dhcp_tries++;
+                    u32 mtype = (dst == DHCP_ST_DISCOVER) ? DHCP_MSG_DISCOVER : DHCP_MSG_REQUEST;
+                    u32 elen = mc_net_build_dhcp(&g_wifi_net, mtype, g_wifi_eth_tx);
+                    wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+                }
             }
         } else if (dst == DHCP_ST_BOUND) {
+            g_wifi_dhcp_tries = 0u;
             NodeState *nd = g_wifi_node_ptr;
             if (nd && g_wifi_net.sntp_epoch != 0u &&
                 g_wifi_net.sntp_epoch != g_wifi_sntp_applied) {
@@ -2098,14 +2132,17 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
     (void)out_cap;
     u8 *p = out;
 
-    /* 1. "start ota" */
-    if (wcli_pfx(cmd, cmd_len, "start ota", 9u)) {
+#if !defined(ROLE_COMPANION)
+    /* 1. "start ota" or "start ota wifi" (exact match so "start ota ble" reaches BLE OTA!) */
+    if ((cmd_len == 9u && wcli_pfx(cmd, cmd_len, "start ota", 9u)) ||
+        (cmd_len == 14u && wcli_pfx(cmd, cmd_len, "start ota wifi", 14u))) {
         if (mc_wifi_rt_start_ap_ota((const u8 *)"MeshCore-OTA", 12u,
                                     (const u8 *)"meshcore1", 9u, 123456u, now_ms) != 0) {
             return (u32)(wcli_cp(p, "ERR wifi", 8u) - out);
         }
         return (u32)(wcli_cp(p, "OK OTA AP MeshCore-OTA 192.168.4.1 code=123456", 46u) - out);
     }
+#endif
 
     /* 2. "wifi sta <ssid> [pwd]" */
     if (wcli_pfx(cmd, cmd_len, "wifi sta ", 9u)) {
@@ -2120,6 +2157,7 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
         return (u32)(wcli_cp(p, "OK WIFI STA", 11u) - out);
     }
 
+#if !defined(ROLE_COMPANION)
     /* 3. "wifi espnow" */
     if (wcli_pfx(cmd, cmd_len, "wifi espnow", 11u)) {
         if (mc_wifi_rt_start_sta((const u8 *)"", 0u, (const u8 *)"", 0u) != 0) {
@@ -2130,6 +2168,7 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
         if (g_wifi_node_ptr) g_wifi_node_ptr->flags &= (u16)~NODE_FLAG_POWERSAVING;
         return (u32)(wcli_cp(p, "OK WIFI ESPNOW", 14u) - out);
     }
+#endif
 
     /* 4. "wifi stop" */
     if (wcli_pfx(cmd, cmd_len, "wifi stop", 9u)) {
@@ -2137,12 +2176,8 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
         void (*sync_fn)(u32, const char *, u32) =
             (void (*)(u32, const char *, u32))mc_weak_ptr(mc_fwstore_sync);
         if (sync_fn) sync_fn(0u, k_om_host, mc_udivmod32(now_ms, 1000u, 0));
-        g_wifi_ps_asleep  = 0u;
-        g_wifi_active     = 0u;
-        g_wifi_init_err   = 0;
-        g_wifi_init_fails = 0u;
-        void (*deinit)(void) = (void (*)(void))mc_weak_ptr(hal_wifi_deinit);
-        if (deinit) deinit();
+        mc_wifi_rt_stop();
+        g_wifi_cli_stopped = 1u;
         return (u32)(wcli_cp(p, "OK WIFI OFF", 11u) - out);
     }
 

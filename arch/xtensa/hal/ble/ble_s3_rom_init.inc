@@ -87,6 +87,11 @@
 .equ ROM_RWIP_WLCOEX_SET,       0x40004E6C  /* r_rwip_wlcoex_set */
 .equ ROM_LLD_ADV_END_IND_HND,   0x40002EE0  /* lld_adv_end_ind_handler */
 
+    .weak g_s3_wifi_ch_pend
+    .weak hal_wifi_set_channel
+    .weak s3_wifi_flush_pending_tx
+    .weak hal_delay_ms
+
 /* --- Static BSS State & Cooperative Pool for ROM BLE Controller --- */
     .section .bss.s3_ble_ctrl, "aw", @nobits
     .align 16
@@ -113,7 +118,8 @@ g_s3_ble_adv_active:    .space 4
 g_s3_ble_bdaddr:        .space 8            /* 6-byte LE public BD_ADDR from eFuse */
 g_s3_ble_diag_stage:    .space 4            /* boot progress diagnostic word */
 g_s3_coex_last_us:      .space 4            /* last TDM phase switch (ms) */
-g_s3_coex_phase:        .space 4            /* 0 = Wi-Fi phase (37ms), 1 = BT phase (53ms) */
+    .globl g_s3_coex_phase
+g_s3_coex_phase:        .space 4            /* 0 = Wi-Fi phase (32ms), 1 = BT phase (47ms) */
 g_s3_coex_bt_boost_ms:  .space 4            /* hold BT phase until this ms (1.5s conn setup) */
 g_s3_llc_enc_state:     .space 4            /* 4B LLC encryption state bitmap for ROM */
 g_s3_ble_qa_cfg:        .space 40           /* 40B ble_ll_qa_config for ROM */
@@ -1316,6 +1322,7 @@ s3_ble_ctrl_stop:
     call8   s3_rwble_hw_disable
     movi    a4, g_s3_ble_running;    movi a5, 0; s32i a5, a4, 0
     movi    a4, g_s3_ble_adv_active;             s32i a5, a4, 0
+    movi    a4, g_s3_coex_phase;                 s32i a5, a4, 0
     /* Disable BT HW auto-frequency hopping so Wi-Fi I2C RFPLL reg writes take effect */
     movi    a4, 0x6000E0C4
     l32i    a5, a4, 0
@@ -1324,7 +1331,9 @@ s3_ble_ctrl_stop:
     movi    a6, 0x02000000          /* set bit 25 (disable) */
     or      a5, a5, a6
     s32i    a5, a4, 0
-    /* Release coex arbiter overrides & restore Wi-Fi-only PHY route */
+    /* RF-6: Clear BT PTI & BT coex enable (bit 0), release arbiter overrides & restore Wi-Fi route */
+    movi    a4, 0x6003115C; movi a5, 0; s32i a5, a4, 0
+    movi    a4, 0x60031160;             s32i a5, a4, 0
     movi    a4, 0x600350A8
     l32i    a5, a4, 0; movi a6, 0x20FFFFFF; and a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x600350B0
@@ -1332,7 +1341,7 @@ s3_ble_ctrl_stop:
     movi    a4, 0x60035100
     l32i    a5, a4, 0; and a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x60035084
-    l32i    a5, a4, 0; movi a6, 2; or a5, a5, a6; s32i a5, a4, 0
+    l32i    a5, a4, 0; movi a6, -2; and a5, a5, a6; movi a6, 2; or a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x6002600C
     l32i    a5, a4, 0; movi a6, 2; or a5, a5, a6; s32i a5, a4, 0
     memw
@@ -1348,6 +1357,9 @@ s3_ble_ctrl_stop:
     bnez    a10, 2f
     movi    a10, 1
 2:  callx8  a8
+    movi    a8, s3_wifi_flush_pending_tx
+    beqz    a8, 1f
+    callx8  a8
 1:  retw.n
     .size s3_ble_ctrl_stop, .-s3_ble_ctrl_stop
 
@@ -1402,16 +1414,27 @@ s3_ble_ctrl_poll:
 .Ltdm_chk_phase:
     bnez    a7, .Ltdm_in_bt
 
-    /* Currently in Phase 0 (Wi-Fi): 32ms steady-state, 25ms during GATT boost (defer if TXQ0 busy) */
+    /* Currently in Phase 0 (Wi-Fi): 32ms steady-state, 25ms during GATT boost
+     * (defer up to +8ms grace if TXQ0 busy, then abort stuck TXQ0 so BLE never freezes!) */
     movi    a10, 32
     beqz    a13, 1f
     movi    a10, 25
-1:  bltu    a9, a10, .Ltdm_done
-    movi    a10, 0x60033D08                 /* S3_WMAC_TXQ0_PLCP0: defer if Wi-Fi TX in-flight */
+1:  bltu    a9, a10, .Ltdm_p0_service
+    movi    a11, 0x60033D08                 /* S3_WMAC_TXQ0_PLCP0: check Wi-Fi TX in-flight */
     memw
-    l32i    a11, a10, 0
-    movi    a12, 0xC0000000
-    bany    a11, a12, .Ltdm_done
+    l32i    a12, a11, 0
+    movi    a14, 0xC0000000
+    bnone   a12, a14, .Ltdm_enter_bt
+    addi    a14, a10, 8                     /* RF-3: max +8ms grace past Phase 0 end */
+    bltu    a9, a14, .Ltdm_done
+    /* Past +8ms grace: abort stuck TXQ0 bits so Phase 1 (BLE) is never starved */
+    movi    a14, 0x3FFFFFFF
+    and     a12, a12, a14
+    s32i    a12, a11, 0
+    movi    a11, 0x60033CA4
+    movi    a12, 0x00FF07FF
+    s32i    a12, a11, 0
+    memw
 
 .Ltdm_enter_bt:
     /* Enter Phase 1 (Pristine BLE window — clear 0x60035084 bit 1 so Wi-Fi never steals T_IFS!) */
@@ -1456,6 +1479,28 @@ s3_ble_ctrl_poll:
     movi    a4, 0x6002600C
     l32i    a9, a4, 0; movi a10, 2; or a9, a9, a10; s32i a9, a4, 0
     memw
+
+.Ltdm_p0_service:
+    /* RF-2 + RF-3: Inside Phase 0 (BLE muted, Wi-Fi owns RF), apply any deferred
+     * Wi-Fi channel switch FIRST, then flush any deferred Wi-Fi TX frame! */
+    movi    a4, g_s3_wifi_ch_pend
+    beqz    a4, 3f
+    l32i    a5, a4, 0
+    beqz    a5, 3f
+    movi    a5, 0
+    s32i    a5, a4, 0
+    movi    a8, hal_wifi_set_channel
+    beqz    a8, 3f
+    movi    a10, 1
+    movi    a4, g_s3_wifi_ch
+    beqz    a4, 4f
+    l32i    a5, a4, 0
+    beqz    a5, 4f
+    mov     a10, a5
+4:  callx8  a8
+3:  movi    a8, s3_wifi_flush_pending_tx
+    beqz    a8, .Ltdm_done
+    callx8  a8
     j       .Ltdm_done
 
 .Ltdm_bt_only:
@@ -1537,7 +1582,20 @@ s3_ble_ctrl_start_adv:
     movi    a8, ROM_LLD_ADV_STOP; callx8 a8
     movi    a4, g_s3_ble_adv_active; movi a5, 0; s32i a5, a4, 0
     call8   s3_ble_ctrl_poll
+    movi    a8, hal_delay_ms
+    beqz    a8, 12f
+    movi    a10, 5
+    callx8  a8
+12: call8   s3_ble_ctrl_poll
 1:
+    /* The stop/poll above may deliver a connection before we re-arm.
+     * Never rewrite the live link's ROM activity slots in that case. */
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a5, a4, 0
+    beqz    a5, 13f
+    movi    a2, 0x0C
+    retw.n
+13:
     /* Allocate (once) & copy ADV data into Exchange Memory (reuse across reconnects to avoid 10-buf pool leak!) */
     movi    a5, g_s3_ble_adv_em_buf
     l32i    a4, a5, 0

@@ -351,6 +351,7 @@ extern u8  g_rptr_ota_owners[128];
 extern u8  g_rptr_wifi_ssid[36];
 extern u8  g_rptr_wifi_pwd[68];
 extern u32 g_rptr_wifi_en;
+extern u32 g_rptr_ble_en;
 extern u8  g_rptr_mqtt_iata[16];
 extern u32 g_rptr_mqtt_brokers;
 
@@ -482,6 +483,7 @@ typedef struct {
     /* Companion-only opt-ins. Never inherit the shared/repeater defaults. */
     u8 comp_local_2m, comp_flood_h;
     u8 comp_advert_rearm; /* volatile bit mask; not serialized */
+    u8 ble_apply_req;     /* volatile: 0=none, 1=start BLE, 2=stop BLE; not serialized */
 } CliPrefs;
 
 #define MC_COMP_ADV_LOCAL 1u

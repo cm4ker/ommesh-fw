@@ -6,7 +6,16 @@
 #include "mc_alerts.h"
 
 u8 g_comp_cli_non_serial;
-extern u32 hal_sensors_format_scan(u8 *out, u32 cap) __attribute__((weak));
+extern u32  hal_sensors_format_scan(u8 *out, u32 cap) __attribute__((weak));
+extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap) __attribute__((weak));
+extern void hal_ble_diag(u32 out4[4]) __attribute__((weak));
+extern u32  app_ble_format_status(u8 *out, u32 cap) __attribute__((weak));
+
+static u32 comp_call_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 cap) {
+    u32 (*wcli)(const u8 *, u32, u32, u8 *, u32) =
+        (u32 (*)(const u8 *, u32, u32, u8 *, u32))mc_weak_ptr((void *)mc_wifi_rt_cli);
+    return wcli ? wcli(cmd, cmd_len, now_ms, out, cap) : 0u;
+}
 
 static const char k_cmp_build[] = "2026-12-04";
 static const char k_cmp_fw[]    = OMMESH_FW_VER_RS;
@@ -407,13 +416,43 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
     } else if (w->pos < w->cap && (r = mc_alert_cli_cmd(node, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
 #endif
+    } else if (mc_str_eq(s, n, "ble on")) {
+        g_cli_prefs.ble_apply_req = 1u;
+        put_cstr(w, "OK BLE ON");
+    } else if (mc_str_eq(s, n, "ble off")) {
+        g_cli_prefs.ble_apply_req = 2u;
+        put_cstr(w, "OK BLE OFF");
+    } else if (mc_str_eq(s, n, "ble status")) {
+        u32 (*st_fn)(u8 *, u32) = (u32 (*)(u8 *, u32))mc_weak_ptr((void *)app_ble_format_status);
+        if (st_fn && w->pos < w->cap) {
+            w->pos += st_fn(w->buf + w->pos, w->cap - w->pos);
+        } else {
+            put_cstr(w, g_rptr_ble_en ? "> ble=on" : "> ble=off");
+        }
+    } else if (mc_str_eq(s, n, "ble diag")) {
+        void (*diag_fn)(u32 *) = (void (*)(u32 *))mc_weak_ptr((void *)hal_ble_diag);
+        if (diag_fn && w->pos + 40u <= w->cap) {
+            static const char k_hex[] = "0123456789ABCDEF";
+            u32 dw[4] = { 0u, 0u, 0u, 0u };
+            diag_fn(dw);
+            put_cstr(w, "BLE ");
+            for (u32 i = 0u; i < 4u; i++) {
+                if (i > 0u) cmp_put8(w, ' ');
+                for (u32 j = 0u; j < 8u; j++) {
+                    cmp_put8(w, (u8)k_hex[(dw[i] >> (28u - j * 4u)) & 0xFu]);
+                }
+            }
+        } else {
+            put_cstr(w, "> ble diag unavailable");
+        }
     } else if (w->pos < w->cap && (r = mc_cli_radio_prefs(node, (g_comp_cli_non_serial == 0u) ? 1u : 0u, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
-#if !(defined(ARCH_ARM) && defined(ROLE_COMPANION))
     } else if (w->pos < w->cap && (r = mc_cli_wifi_mqtt_cmd(node, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
-#endif
     } else if (w->pos < w->cap && (r = mc_cli_fw_ota_cmd(node, (g_comp_cli_non_serial == 0u) ? 1u : 0u, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
+        w->pos += r;
+    } else if (w->pos < w->cap && mc_str_starts(s, n, "wifi ") != 0u && !mc_str_starts(s, n, "wifi espnow") &&
+               (r = comp_call_wifi_rt_cli(s, n, node->uptime_ms, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
     } else if (w->pos < w->cap && (r = mc_cli_gps_ext(node, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
