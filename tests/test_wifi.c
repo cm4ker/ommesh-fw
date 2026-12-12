@@ -172,6 +172,9 @@ static u32 g_test_reject_tx, g_test_tx_success_zero;
 extern void mc_wifi_rt_companion_push(const u8 *frame, u32 len);
 extern void mc_wifi_rt_comp_diag(u32 out[20]);
 extern void mc_wifi_rt_rx_diag(u32 out[20]);
+extern void mc_wifi_rt_inbox_diag(u32 out[20]);
+static u32 g_test_inbox_depth;
+u32 app_tcp_inbox_depth(void) { return g_test_inbox_depth; }
 static u32 g_test_contact_next;
 u32 app_tcp_contacts_next(u8 *out) {
     if (!g_test_contact_next || g_test_contact_next > 3u) return 0u;
@@ -1410,6 +1413,89 @@ static void test_wifi_apps(void) {
         CHECK_EQ(rx_after[19], rx_before[19], "no blocked SEND frames");
         CHECK_EQ(g_tcp_app_calls, send_calls, "channel resume needed no new APP_START");
         t_pass("S3 channel text after idle, split TCP frames and lost ACKs");
+
+        /* Six tagged events fill the push budget while BLE owns the radio.
+         * Two arrivals in the same inbox need a single deferred wake-up. */
+        u32 inbox_before[20], inbox_after[20];
+        mc_wifi_rt_inbox_diag(inbox_before);
+        mc_wifi_rt_comp_diag(diag_before);
+        mc_wifi_rt_rx_diag(rx_before);
+        g_s3_ble_running = g_s3_coex_phase = 1u;
+        u8 event[11] = {COMP_FRAME_OUT, 8u, 0u, PUSH_CODE_LOGIN_FAIL, 0u};
+        for (u32 i = 0u; i < 6u; ++i) {
+            event[5] = (u8)(i + 1u);
+            mc_wifi_rt_companion_push(event, sizeof(event));
+        }
+        g_test_inbox_depth = 1u;
+        mc_wifi_rt_companion_push(push, sizeof(push));
+        g_test_inbox_depth = 2u;
+        mc_wifi_rt_companion_push(push, sizeof(push));
+        mc_wifi_rt_poll(tick++);
+        CHECK_EQ(g_hal_tx_qn, 0u, "push burst respects BLE window");
+        mc_wifi_rt_comp_diag(diag_after);
+        CHECK_EQ(diag_after[18], 6u, "WTCP reserves two command reply slots");
+        mc_wifi_rt_inbox_diag(inbox_after);
+        CHECK_EQ(inbox_after[1] - inbox_before[1], 2u, "two message notifications observed");
+        CHECK_EQ(inbox_after[2], inbox_before[2], "no room for waiting push yet");
+        CHECK_EQ(inbox_after[3] - inbox_before[3], 2u, "both waiting pushes deferred");
+        CHECK_EQ(inbox_after[4], inbox_before[4], "no deferred push sent in BLE window");
+        CHECK_EQ(inbox_after[5], 1u, "one pending inbox wake-up");
+
+        g_s3_coex_phase = 0u;
+        for (u32 i = 0u; i < 7u; ++i) {
+            mc_wifi_rt_poll(tick++);
+            CHECK_EQ(g_hal_tx_qn, 1u, "one pending push sent per ACK");
+            el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+            CHECK_EQ(el, 54u + (i < 6u ? sizeof(event) : sizeof(push)), "complete push segment");
+            mc_net_rx_eth(ap_net, eth_tmp, (u32)el, tick++, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+            if (i < 6u) {
+                event[5] = (u8)(i + 1u);
+                CHECK_EQ(app_l, sizeof(event), "ordinary push length");
+                CHECK_MEM(app_in, event, sizeof(event), "ordinary pushes retain FIFO order");
+            } else {
+                CHECK_EQ(app_l, sizeof(push), "deferred waiting push length");
+                CHECK_MEM(app_in, push, sizeof(push), "one waiting push follows all six events");
+            }
+            CHECK_EQ(tx_l, 54u, "phone ACKs each complete push");
+            g_hal_tx_qn = 0u;
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            last_ack = tick++;
+            mc_wifi_rt_poll(last_ack);
+        }
+        mc_wifi_rt_poll(last_ack + 1u);
+        mc_wifi_rt_poll(last_ack + 241u);
+        CHECK_EQ(g_hal_tx_qn, 0u, "no eighth push or duplicate waiting notice");
+        mc_wifi_rt_inbox_diag(inbox_after);
+        CHECK_EQ(inbox_after[2] - inbox_before[2], 1u, "one waiting notice admitted");
+        CHECK_EQ(inbox_after[4] - inbox_before[4], 1u, "one deferred notice sent");
+        CHECK_EQ(inbox_after[5], 0u, "deferred flag cleared");
+        mc_wifi_rt_comp_diag(diag_after);
+        CHECK_EQ(diag_after[15] - diag_before[15], 7u, "WTCP all seven pushes acknowledged");
+        CHECK_EQ(diag_after[18], 0u, "WTCP push queue drained");
+        mc_wifi_rt_rx_diag(rx_after);
+        CHECK_EQ(rx_after[2], 1u, "WRXD RS session remains open");
+        CHECK_EQ(rx_after[13], rx_before[13], "WRXD ACKs dispatch no companion commands");
+        /* No application read followed the notification. Send one bounded
+         * reminder, then remain silent even if the inbox is still nonempty. */
+        tick = last_ack + 5000u;
+        mc_wifi_rt_poll(tick);
+        CHECK_EQ(g_hal_tx_qn, 1u, "one reminder after missed inbox check");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        CHECK_EQ(el, 54u + sizeof(push), "reminder contains no message");
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, tick + 1u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_MEM(app_in, push, sizeof(push), "remind using standard waiting notification");
+        CHECK_EQ(tx_l, 54u, "phone ACKs reminder");
+        g_hal_tx_qn = 0u;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        last_ack = tick + 2u;
+        mc_wifi_rt_poll(last_ack);
+        mc_wifi_rt_poll(last_ack + 5500u);
+        CHECK_EQ(g_hal_tx_qn, 0u, "no repeating reminder loop");
+        mc_wifi_rt_inbox_diag(inbox_after);
+        CHECK_EQ(inbox_after[13] - inbox_before[13], 1u, "one reminder counted");
+        CHECK_EQ(inbox_after[14], 2u, "reminder does not retrieve the inbox");
+        g_s3_ble_running = g_test_inbox_depth = 0u;
+        t_pass("S3 deferred inbox notification coalesces behind six queued pushes");
 #endif
 
         /* No packets arrive from that client again: send a keepalive, then

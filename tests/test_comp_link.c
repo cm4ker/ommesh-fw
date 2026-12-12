@@ -34,6 +34,10 @@ void mc_wifi_rt_rx_diag(u32 out[20]) {
     mc_wifi_rt_comp_diag(out);
     out[19] = 0x55u;
 }
+void mc_wifi_rt_inbox_diag(u32 out[20]) {
+    mc_wifi_rt_comp_diag(out);
+    out[14] = app_tcp_inbox_depth();
+}
 u32 mc_wifi_rt_dhcp_rejected(void) { return 7u; }
 
 int test_main(void) {
@@ -139,6 +143,14 @@ int test_main(void) {
     CHECK_EQ(serial_n, 188u, "WRXD diagnostic length");
     CHECK_MEM(serial, "[WRXD] 00000001 ", 16u, "versioned receive counters");
     CHECK_MEM(serial+7u+19u*9u, "00000055", 8u, "WRXD has its own counter set");
+    CHECK(mc_companion_push_msg(inbox, sizeof(inbox)), "queue for inbox diagnostic");
+    comp_report_wifi_serial(4u);
+    CHECK_EQ(serial_n, 188u, "WMSG diagnostic length");
+    CHECK_MEM(serial, "[WMSG] 00000001 ", 16u, "versioned inbox counters");
+    CHECK_MEM(serial+7u+14u*9u, "00000001", 8u, "WMSG reports pending message count");
+    CHECK_EQ(app_tcp_inbox_depth(), 1u, "WMSG does not consume any messages");
+    CHECK_MEM(serial+7u+18u*9u, "00000003", 8u, "WMSG counts all three BLE sync attempts");
+    CHECK_MEM(serial+7u+19u*9u, "00000000", 8u, "BLE pulls are not USB sync requests");
     t_pass("S3 USB LINK diagnostic layout");
     return 0;
 }

@@ -195,6 +195,25 @@ enum {
     CAPP_IDLE_CLOSE, CAPP_DEPTH, CAPP_RETRY_CLOSE
 };
 static u32 g_capp_diag[20] = {1u};
+/* Only retain the fact that the inbox needs attention, never another
+ * copy of a message. Recheck access and queue depth before announcing. */
+enum {
+    INBOX_SEEN = 1, INBOX_QUEUED, INBOX_DEFERRED, INBOX_RESUMED, INBOX_PENDING,
+    INBOX_SYNC, INBOX_CHANNEL, INBOX_DIRECT, INBOX_DATA, INBOX_EMPTY,
+    INBOX_ERROR, INBOX_OFFLINE, INBOX_REMINDER, INBOX_DEPTH
+};
+static u32 g_inbox_diag[20] = {1u};
+static u32 g_inbox_remind_ms;
+static u8 g_inbox_remind;
+extern u32 app_tcp_inbox_depth(void) __attribute__((weak));
+static u32 wrt_inbox_depth(void) {
+    u32 (*depth)(void) = (u32 (*)(void))mc_weak_ptr(app_tcp_inbox_depth);
+    return depth ? depth() : 0u;
+}
+void mc_wifi_rt_inbox_diag(u32 out[20]) {
+    memcpy(out, g_inbox_diag, sizeof(g_inbox_diag));
+    out[INBOX_DEPTH] = wrt_inbox_depth();
+}
 #else
 #define CAPP_TX_MAX 260u
 #endif
@@ -213,6 +232,7 @@ void mc_wifi_rt_comp_diag(u32 out[20]) {
 static void wrt_comp_tx_clear(void) {
 #if defined(ARCH_XTENSA)
     g_capp_local_retry = 0u;
+    g_inbox_diag[INBOX_PENDING] = g_inbox_remind = 0u;
 #endif
     g_capp_head = 0u;
     g_capp_count = 0u;
@@ -515,8 +535,62 @@ static u32 wrt_app_allowed(u32 sock) {
            (i32)(g_wifi_app_deadline - g_wifi_app_clock) > 0;
 }
 
+#if defined(ARCH_XTENSA)
+/* A missed push must not strand the queue. Coalesce while busy, keep
+ * two slots for replies and send at most one reminder per notification.
+ * The client alone may request the next message. */
+static void wrt_inbox_notify(u32 sock, u32 now, u32 reminder) {
+    static const u8 waiting[] = {COMP_FRAME_OUT, 1u, 0u, PUSH_CODE_MSG_WAITING};
+    wrt_tcp_tx(sock, waiting, sizeof(waiting));
+    ++g_inbox_diag[INBOX_QUEUED];
+    if (g_inbox_diag[INBOX_PENDING]) ++g_inbox_diag[INBOX_RESUMED];
+    g_inbox_diag[INBOX_PENDING] = 0u;
+    g_inbox_remind = !reminder;
+    g_inbox_remind_ms = now + 5000u;
+    if (reminder) ++g_inbox_diag[INBOX_REMINDER];
+}
+static void wrt_inbox_poll(u32 sock, u32 now) {
+    u32 deferred = g_inbox_diag[INBOX_PENDING];
+    if (!deferred && (!g_inbox_remind || (i32)(now - g_inbox_remind_ms) < 0)) return;
+    if (!wrt_app_allowed(sock) || !wrt_inbox_depth()) {
+        g_inbox_diag[INBOX_PENDING] = g_inbox_remind = 0u;
+        return;
+    }
+    if (g_capp_count < 6u && (deferred || !g_capp_count))
+        wrt_inbox_notify(sock, now, !deferred);
+}
+static void wrt_inbox_sync(u32 n, const u8 *frame) {
+    ++g_inbox_diag[INBOX_SYNC];
+    g_inbox_diag[INBOX_PENDING] = g_inbox_remind = 0u;
+    u32 op = n >= 4u ? frame[3] : RESP_CODE_ERR;
+    if (op == RESP_CODE_CHANNEL_MSG_RX || op == RESP_CODE_CHANNEL_MSG_V3)
+        ++g_inbox_diag[INBOX_CHANNEL];
+    else if (op == RESP_CODE_CONTACT_MSG_RX || op == RESP_CODE_CONTACT_MSG_V3)
+        ++g_inbox_diag[INBOX_DIRECT];
+    else if (op == RESP_CODE_CHANNEL_DATA_RECV) ++g_inbox_diag[INBOX_DATA];
+    else if (op == RESP_CODE_NO_MORE_MSGS) ++g_inbox_diag[INBOX_EMPTY];
+    else ++g_inbox_diag[INBOX_ERROR];
+}
+#endif
+
 void mc_wifi_rt_companion_push(const u8 *frame, u32 len) {
     u32 sock = g_wifi_app.comp_listen_sock;
+#if defined(ARCH_XTENSA)
+    if (len == 4u && frame[3] == PUSH_CODE_MSG_WAITING) {
+        ++g_inbox_diag[INBOX_SEEN];
+        if (!wrt_app_allowed(sock)) {
+            ++g_inbox_diag[INBOX_OFFLINE];
+            return;
+        }
+        if (g_capp_count >= 6u) {
+            ++g_inbox_diag[INBOX_DEFERRED];
+            g_inbox_diag[INBOX_PENDING] = 1u;
+        } else {
+            wrt_inbox_notify(sock, g_wifi_app_clock, 0u);
+        }
+        return;
+    }
+#endif
     if (!wrt_app_allowed(sock)) return;
     if (wrt_reliable_peer(&g_wifi_net.socks[sock]) && len >= 4u) {
         u32 limit = frame[3] == PUSH_CODE_LOG_RX_DATA ? 2u : 6u;
@@ -1526,6 +1600,7 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem) {
 #if defined(ARCH_XTENSA)
                             if (cmd == CMD_APP_START) ++g_capp_diag[CAPP_START];
                             if (cmd == CMD_GET_CONTACTS) ++g_capp_diag[CAPP_CONTACT_REQ];
+                            if (cmd == CMD_SYNC_NEXT_MESSAGE) wrt_inbox_sync(n, g_wifi_app_tx);
                             if (cmd == CMD_GET_CHANNEL) {
                                 ++g_capp_diag[CAPP_CHANNEL_REQ];
                                 if (n >= 5u && g_wifi_app_tx[3] == RESP_CODE_CHANNEL_INFO)
@@ -2393,6 +2468,9 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
             }
         }
     }
+#if defined(ARCH_XTENSA)
+    wrt_inbox_poll(comp, now_ms);
+#endif
     if (wrt_app_allowed(comp) && !g_capp_count &&
         g_wifi_net.socks[comp].snd_nxt == g_wifi_net.socks[comp].snd_una) {
         u32 (*next)(u8 *) = (u32 (*)(u8 *))mc_weak_ptr(app_tcp_contacts_next);

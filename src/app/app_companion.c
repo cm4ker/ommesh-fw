@@ -534,6 +534,8 @@ extern volatile u32 g_s3_link_epoch;
 static u32 g_ble_iter_epoch;
 static McContactCursor g_ble_contacts;
 static u32 g_ble_hello[4]; /* START, SELF admitted, QUERY, DEVICE admitted */
+/* WMSG words 15..19. These are counts, never identifiers or data. */
+static u32 g_inbox_events[5];
 
 static u32 comp_ble_can_reply(void) {
     return (hal_s3_ble_link_info() & 0x30000u) == 0x30000u && hal_ble_tx_has_room();
@@ -667,6 +669,9 @@ u32 app_tcp_companion(const u8 *frame, u32 len, u8 *out, u32 cap) {
     return n;
 }
 
+#if defined(ARCH_XTENSA)
+u32 app_tcp_inbox_depth(void) { return g_msgq_count; }
+#endif
 u32 app_tcp_contacts_next(u8 *out) {
     comp_swap_tcp_cursor();
     u32 n = mc_companion_poll_iter_frame(out);
@@ -1516,6 +1521,7 @@ static void comp_ble_handle_legacy(const u8 *frame, u32 plen) {
 #if defined(ARCH_XTENSA)
     const u8 op = frame[0];
     if (op == CMD_SYNC_NEXT_MESSAGE) {
+        ++g_inbox_events[3];
         mc_companion_ble_sync_request(hal_millis(), hal_ble_send_frame);
         if (g_comp_ble_msg_sync_pending && comp_ble_can_reply()) {
             /* The queue had room, so the record did not fit this MTU. */
@@ -1955,6 +1961,13 @@ static void comp_poll_radio_rx(u32 now_ms) {
 
     if (!consumed) {
         u32 push_len = mc_companion_rx_packet(&g_node_state, &g_pkt, g_frm_out, &g_ack_pkt);
+#if defined(ARCH_XTENSA)
+        if (ptype == MC_PT_GRP_TXT) ++g_inbox_events[0];
+        if (push_len == 4u && g_frm_out[3] == PUSH_CODE_MSG_WAITING) {
+            if (ptype == MC_PT_GRP_TXT) ++g_inbox_events[1];
+            if (ptype == MC_PT_TXT_MSG) ++g_inbox_events[2];
+        }
+#endif
         if (push_len > 0u) {
             comp_send_push(g_frm_out, push_len);
             ui_dirty = 1u;
@@ -2065,6 +2078,7 @@ static void comp_report_wifi_serial(u32 link) {
     extern void mc_wifi_rt_link_stats(u32 out[8]);
     extern void mc_wifi_rt_comp_diag(u32 out[20]);
     extern void mc_wifi_rt_rx_diag(u32 out[20]);
+    extern void mc_wifi_rt_inbox_diag(u32 out[20]);
     extern u32 mc_wifi_rt_dhcp_rejected(void);
     extern volatile u32 g_s3_att_diag[3];
     static const char hex[] = "0123456789abcdef";
@@ -2072,7 +2086,11 @@ static void comp_report_wifi_serial(u32 link) {
     u32 count = link ? 20u : 16u;
     u8 out[7u + 20u * 9u + 2u];
     u32 pos = 7u;
-    if (link == 3u) {
+    if (link == 4u) {
+        mc_wifi_rt_inbox_diag(words);
+        memcpy(words + 15u, g_inbox_events, sizeof(g_inbox_events));
+        memcpy(out, "[WMSG] ", 7u);
+    } else if (link == 3u) {
         mc_wifi_rt_rx_diag(words);
         memcpy(out, "[WRXD] ", 7u);
     } else if (link == 2u) {
@@ -2182,6 +2200,10 @@ static void comp_poll_serial(u32 now_ms) {
                             comp_report_wifi_serial(3u);
                             return;
                         }
+                        if (mc_str_eq(g_line_buf, n, "$OMMESH,WMSG")) {
+                            comp_report_wifi_serial(4u);
+                            return;
+                        }
 #endif
                         u32 ok = mc_gps_parse_nmea(g_gps_st, g_line_buf, n, now_ms);
 #if defined(ARCH_RV32)
@@ -2241,6 +2263,8 @@ static void comp_poll_serial(u32 now_ms) {
                 g_frm_state = 0u;
 #if defined(ARCH_ARM)
                 g_comp_reply_link = 0u;
+#elif defined(ARCH_XTENSA)
+                if (need && g_frm_in[3] == CMD_SYNC_NEXT_MESSAGE) ++g_inbox_events[4];
 #endif
                 comp_dispatch_frame(need, now_ms);
                 return;
