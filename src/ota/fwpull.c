@@ -1444,6 +1444,10 @@ u32 mc_fwpull_format_info(void *node_p, void *ota_sess, u32 serial, u32 is_comp,
     return pos;
 }
 
+u32 mc_fwpull_transfer_busy(void) {
+    return g_fwp.wifi_fetching || g_fwp.step != FWP_STEP_SLEEP;
+}
+
 u32 mc_fwpull_is_ready(void) {
     return (g_fwp.step == FWP_STEP_READY || g_fwp.step == FWP_STEP_INSTALL) ? 1u : 0u;
 }

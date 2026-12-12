@@ -726,6 +726,10 @@ void mc_ota_sync_active_policy(const ReleasePolicy *pol) {
 #endif
 }
 
+u32 mc_ota_session_busy(const void *session) {
+    return session && os_get_state((const OtaSession *)session) != 0u;
+}
+
 u32 mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap) {
     if (!g_ota_active_sess) return 0u;
     return mc_ota_handle_req(g_ota_active_sess, req_type, in, in_len, out, out_cap);

@@ -146,6 +146,11 @@ extern u32  g_comp_ble_pin;
 extern u8   g_comp_hash_mode;
 extern u8   g_comp_fg_en;
 extern u8   g_cli_prefs[];
+extern u8   g_comp_cli_non_serial;
+/* This suite tests persistence without a physical Wi-Fi companion. */
+u32 app_tcp_companion(const u8 *in, u32 len, u8 *out, u32 cap) {
+    (void)in; (void)len; (void)out; (void)cap; return 0u;
+}
 
 #if defined(ARCH_RV32)
 extern u32  mc_room_cli(void *room, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
@@ -4673,6 +4678,14 @@ static void test_sec26_comp_full_persistence(void) {
     comp_cmd("set wifi.ssid CompNet");
     comp_cmd("set wifi.pwd SecretPass99");
     comp_cmd("set wifi.enabled 1");
+    n = comp_cmd("get wifi.app");
+    expect_eq("c26: RS Wi-Fi closed by default", t_resp, n, "> off");
+    g_comp_cli_non_serial = 1u;
+    n = comp_cmd("set wifi.app rs");
+    expect_pfx("c26: RS Wi-Fi cannot be enabled remotely", t_resp, n, "Error:");
+    g_comp_cli_non_serial = 0u;
+    n = comp_cmd("set wifi.app rs");
+    expect_pfx("c26: RS Wi-Fi opt-in via USB", t_resp, n, "OK");
     comp_cmd("set fw.auto download");
     comp_cmd("set fw.channel dev");
     comp_cmd("set fw.server ota.example.net");
@@ -4843,6 +4856,9 @@ static void test_sec26_comp_full_persistence(void) {
     n = comp_cmd("get wifi.ssid");             expect_eq("c26: get wifi.ssid", t_resp, n, "> CompNet");
     n = comp_cmd("get wifi.pwd");              expect_eq("c26: get wifi.pwd", t_resp, n, "> SecretPass99");
     n = comp_cmd("get wifi.enabled");          expect_eq("c26: get wifi.enabled", t_resp, n, "> 1");
+    n = comp_cmd("get wifi.app");              expect_eq("c26: RS Wi-Fi opt-in survives reload", t_resp, n, "> rs (trusted LAN only)");
+    comp_cmd("set wifi.ssid DifferentNetwork");
+    n = comp_cmd("get wifi.app");              expect_eq("c26: RS Wi-Fi opt-in does not follow a new network", t_resp, n, "> off");
     n = comp_cmd("get fw.auto");               expect_eq("c26: get fw.auto", t_resp, n, "> download");
     n = comp_cmd("get fw.channel");            expect_eq("c26: get fw.channel", t_resp, n, "> dev");
     n = comp_cmd("get fw.server");             expect_eq("c26: get fw.server", t_resp, n, "> ota.example.net");

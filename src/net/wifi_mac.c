@@ -43,26 +43,7 @@ static void wmac_next_seq(WifiMacState *st, u8 *hdr24) {
     st->seq = (u16)((s + 1u) & 0x0FFFu);
 }
 
-void mc_wifi_init(WifiMacState *st, const u8 *mac6, u32 mode,
-                  const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len) {
-    memset(st, 0, sizeof(*st));
-    st->mode = (u8)mode;
-    memcpy(st->mac, mac6, 6u);
-
-    if (ssid_len > 32u) ssid_len = 32u;
-    st->ssid_len = (u8)ssid_len;
-    if (ssid_len != 0u) memcpy(st->ssid, ssid, ssid_len);
-
-    if (pwd_len > 63u) pwd_len = 63u;
-    st->pwd_len = (u8)pwd_len;
-    if (pwd_len != 0u) {
-        memcpy(st->pwd, pwd, pwd_len);
-        if (pwd_len >= 8u) {
-            st->flags = (u8)WIFI_FLG_WPA2;
-            mc_pbkdf2_sha1(st->pwd, pwd_len, st->ssid, ssid_len, 4096u, st->pmk);
-        }
-    }
-
+static void wmac_start_session(WifiMacState *st, u32 mode) {
     void (*rng)(u8 *, u32) = (void (*)(u8 *, u32))mc_weak_ptr(hal_rng_fill);
     if (rng) {
         rng(st->anonce, 32u);
@@ -92,6 +73,45 @@ void mc_wifi_init(WifiMacState *st, const u8 *mac6, u32 mode,
         st->channel = 1u;
     }
 }
+
+void mc_wifi_init(WifiMacState *st, const u8 *mac6, u32 mode,
+                  const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len) {
+    memset(st, 0, sizeof(*st));
+    st->mode = (u8)mode;
+    memcpy(st->mac, mac6, 6u);
+
+    if (ssid_len > 32u) ssid_len = 32u;
+    st->ssid_len = (u8)ssid_len;
+    if (ssid_len != 0u) memcpy(st->ssid, ssid, ssid_len);
+
+    if (pwd_len > 63u) pwd_len = 63u;
+    st->pwd_len = (u8)pwd_len;
+    if (pwd_len != 0u) {
+        memcpy(st->pwd, pwd, pwd_len);
+        if (pwd_len >= 8u) {
+            st->flags = (u8)WIFI_FLG_WPA2;
+            mc_pbkdf2_sha1(st->pwd, pwd_len, st->ssid, ssid_len, 4096u, st->pmk);
+        }
+    }
+
+    wmac_start_session(st, mode);
+}
+
+#if defined(ARCH_XTENSA)
+/* Called only for an already-initialized, matching WPA2 station. Keep
+ * MAC and the exact credential block, but no association, pairwise/group
+ * keys, nonces, packet numbers, replay counters, or timers. */
+void mc_wifi_rejoin_sta(WifiMacState *st) {
+    memset(st, 0, offsetof(WifiMacState, mac));
+    memset((u8 *)st + offsetof(WifiMacState, bssid), 0,
+           offsetof(WifiMacState, ssid_len) - offsetof(WifiMacState, bssid));
+    memset((u8 *)st + offsetof(WifiMacState, anonce), 0,
+           sizeof(*st) - offsetof(WifiMacState, anonce));
+    st->mode = WIFI_MODE_STA;
+    st->flags = WIFI_FLG_WPA2;
+    wmac_start_session(st, WIFI_MODE_STA);
+}
+#endif
 
 static void wmac_derive_ptk_into(const WifiMacState *st, const u8 *anonce,
                                  const u8 *snonce, u8 *out_ptk48) {

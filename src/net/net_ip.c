@@ -59,6 +59,14 @@ void mc_net_init(NetState *net, const u8 *mac6, u32 is_ap) {
     }
 }
 
+void mc_net_restart_dhcp(NetState *net, u32 entropy) {
+    if (net->is_ap) return;
+    net->dhcp_xid += (entropy | 1u);
+    net->dhcp_state = (u8)DHCP_ST_DISCOVER;
+    net->dhcp_offer = net->dhcp_srv = net->ip = net->mask = net->gw = net->dns = 0u;
+    net->dns_result = 0u;
+    memset(net->arp, 0, sizeof(net->arp));
+}
 void mc_net_arp_update(NetState *net, u32 ip_nbo, const u8 *mac6) {
     /* Pin default gateway in slot 0 */
     if (net->gw != 0u && ip_nbo == net->gw) {
@@ -270,30 +278,59 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
         u16 dport = mc_rd_be16(eth + 36u);
 
         if (dport == (u16)UDP_PORT_DHCP_CLI) {
-            if (len < 42u + 244u || mc_rd_le32(eth + 46u) != net->dhcp_xid) return 0;
+            if (len < 42u + 244u || mc_rd_le32(eth + 46u) != net->dhcp_xid ||
+                net->is_ap || net->dhcp_state == DHCP_ST_BOUND) return 0;
+            /* Parse options into a candidate. A delayed OFFER, a second
+             * server or a mismatched ACK must not overwrite live settings. */
+            u32 mask = net->mask, gw = net->gw, dns = net->dns, server = 0u;
             u8 msg_type = 0u;
             const u8 *p = eth + 282u, *end = eth + len;
             while (p < end) {
                 u8 opt = *p;
                 if (opt == 255u) break;
                 if (opt == 0u) { p++; continue; }
-                if (p + 2u > end) break;
+                if ((u32)(end - p) < 2u) return 0;
                 u8 olen = p[1];
-                if (p + 2u + olen > end) break;
+                if ((u32)(end - p) < 2u + olen) return 0;
                 if (opt == 53u && olen >= 1u)      msg_type = p[2];
-                else if (opt == 1u && olen >= 4u)  net->mask     = mc_rd_le32(p + 2u);
-                else if (opt == 3u && olen >= 4u)  net->gw       = mc_rd_le32(p + 2u);
-                else if (opt == 6u && olen >= 4u)  net->dns      = mc_rd_le32(p + 2u);
-                else if (opt == 54u && olen >= 4u) net->dhcp_srv = mc_rd_le32(p + 2u);
+                else if (opt == 1u && olen >= 4u)  mask   = mc_rd_le32(p + 2u);
+                else if (opt == 3u && olen >= 4u)  gw     = mc_rd_le32(p + 2u);
+                else if (opt == 6u && olen >= 4u)  dns    = mc_rd_le32(p + 2u);
+                else if (opt == 54u && olen >= 4u) server = mc_rd_le32(p + 2u);
                 p += 2u + olen;
             }
-            if (msg_type == (u8)DHCP_MSG_OFFER) {
+            if (net->dhcp_state == DHCP_ST_REQUEST) {
+                u32 wrong_server = server && net->dhcp_srv && server != net->dhcp_srv;
+                if (msg_type == DHCP_MSG_ACK &&
+                    (wrong_server || !net->dhcp_offer || mc_rd_le32(eth + 58u) != net->dhcp_offer)) {
+                    ++net->dhcp_ack_rejected;
+                    return 0;
+                }
+                if (wrong_server) return 0;
+            }
+            /* A NAK rejects the pending offer, not an already bound lease.
+             * Ignore unrelated or obsolete transactions (XID checked above). */
+            if (msg_type == 6u && net->dhcp_state == DHCP_ST_REQUEST) {
+                mc_net_restart_dhcp(net, now_ms);
+                net->dhcp_ms = now_ms;
+                *tx_len_out = mc_net_build_dhcp(net, (u32)DHCP_MSG_DISCOVER, tx_out);
+                return 3;
+            }
+            if (msg_type == (u8)DHCP_MSG_OFFER && net->dhcp_state == DHCP_ST_DISCOVER) {
+                if (!mc_rd_le32(eth + 58u) || !server) return 0;
+                net->dhcp_srv = server;
+                net->mask = mask;
+                net->gw = gw;
+                net->dns = dns;
                 net->dhcp_offer = mc_rd_le32(eth + 58u);
                 net->dhcp_state = (u8)DHCP_ST_REQUEST;
                 *tx_len_out = mc_net_build_dhcp(net, (u32)DHCP_MSG_REQUEST, tx_out);
                 return 3;
             }
-            if (msg_type == (u8)DHCP_MSG_ACK) {
+            if (msg_type == (u8)DHCP_MSG_ACK && net->dhcp_state == DHCP_ST_REQUEST) {
+                net->mask = mask;
+                net->gw = gw;
+                net->dns = dns;
                 net->ip         = mc_rd_le32(eth + 58u);
                 net->dhcp_state = (u8)DHCP_ST_BOUND;
                 return 3;

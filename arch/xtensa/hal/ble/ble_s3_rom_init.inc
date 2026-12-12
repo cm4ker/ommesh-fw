@@ -113,7 +113,8 @@ g_s3_ble_adv_active:    .space 4
 g_s3_ble_bdaddr:        .space 8            /* 6-byte LE public BD_ADDR from eFuse */
 g_s3_ble_diag_stage:    .space 4            /* boot progress diagnostic word */
 g_s3_coex_last_us:      .space 4            /* last TDM phase switch (ms) */
-g_s3_coex_phase:        .space 4            /* 0 = Wi-Fi phase (37ms), 1 = BT phase (53ms) */
+    .globl g_s3_coex_phase
+g_s3_coex_phase:        .space 4            /* 0 = Wi-Fi, 1 = BLE */
 g_s3_coex_bt_boost_ms:  .space 4            /* hold BT phase until this ms (1.5s conn setup) */
 g_s3_llc_enc_state:     .space 4            /* 4B LLC encryption state bitmap for ROM */
 g_s3_ble_qa_cfg:        .space 40           /* 40B ble_ll_qa_config for ROM */
@@ -1538,6 +1539,14 @@ s3_ble_ctrl_start_adv:
     movi    a4, g_s3_ble_adv_active; movi a5, 0; s32i a5, a4, 0
     call8   s3_ble_ctrl_poll
 1:
+    /* The stop/poll above may deliver a connection before we re-arm.
+     * Never rewrite the live link's ROM activity slots in that case. */
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a5, a4, 0
+    beqz    a5, 12f
+    movi    a2, 0x0C
+    retw.n
+12:
     /* Allocate (once) & copy ADV data into Exchange Memory (reuse across reconnects to avoid 10-buf pool leak!) */
     movi    a5, g_s3_ble_adv_em_buf
     l32i    a4, a5, 0

@@ -482,6 +482,7 @@ typedef struct {
     /* Companion-only opt-ins. Never inherit the shared/repeater defaults. */
     u8 comp_local_2m, comp_flood_h;
     u8 comp_advert_rearm; /* volatile bit mask; not serialized */
+    u8  wifi_app_rs;           /* explicit trusted-LAN TCP companion access, off by default */
 } CliPrefs;
 
 #define MC_COMP_ADV_LOCAL 1u

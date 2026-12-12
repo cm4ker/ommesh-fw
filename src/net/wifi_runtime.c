@@ -36,6 +36,7 @@ extern u32       mc_cli_get_mqtt_flags(void) __attribute__((weak));
 extern u32       g_board_cfg[]       __attribute__((weak));
 extern PowerSaveState g_ps_state     __attribute__((weak));
 extern u32       g_s3_ble_running    __attribute__((weak));
+extern u32       g_ui_ble_pin_active __attribute__((weak));
 extern u32       g_esp_booted_slot   __attribute__((weak));
 extern const char *mc_cli_fw_server_str(void) __attribute__((weak));
 extern const FlashOps g_esp_flash_ops __attribute__((weak));
@@ -73,6 +74,23 @@ static u32        g_wifi_init_fails;
 static u32        g_wifi_eth_cnt;
 static u32        g_wifi_scan_ms;
 static u32        g_wifi_scan_ch;
+/* Same retry boundary as MeshCore RS r291 StationTask: drop the old
+ * network session immediately, then allow a new connection after 5 s. */
+static u32        g_sta_retry_at;
+static u32        g_sta_attempt_at;
+static u8         g_sta_retry_wait, g_sta_link_was_up, g_sta_attempt_started;
+static u32        g_sta_dhcp_at;
+static u8         g_sta_dhcp_started, g_sta_dhcp_step, g_sta_dhcp_requeue;
+static u32        g_sta_m4_deadline;
+static u16        g_sta_m4_len;
+static u8         g_sta_scan_timed;
+static u8         g_sta_initial_probe_pending;
+static u8         g_sta_m4[180];
+#if defined(ARCH_XTENSA)
+static u32        g_sta_m4_accepted_at;
+static u16        g_sta_m4_cached_len;
+static u8         g_sta_m4_left, g_sta_m3_mic[16];
+#endif
 static NodeState *g_wifi_node_ptr;
 static u32        g_wifi_dns_ms;
 static u32        g_wifi_dns_tries;
@@ -84,6 +102,17 @@ static u32        g_wifi_hs_tries;
 
 static u32           g_wifi_rx_last_ms;
 static u32           g_wifi_rx_stalls;
+#if defined(ARCH_XTENSA)
+extern u32 hal_s3_wifi_txq_sample(u32 *ticket) __attribute__((weak));
+extern void hal_s3_wifi_reset_wmac(void) __attribute__((weak));
+static u32 g_s3_txq_since;
+static u32 g_s3_txq_ticket;
+static u32 g_s3_txq_last_reset;
+static u32 g_s3_txq_resets;
+static u8  g_s3_txq_seen;
+static u8  g_s3_restart_pending;
+static u32 g_s3_restart_at;
+#endif
 
 #if !defined(ROLE_COMPANION)
 /* Dual-Broker MQTT Observer FSM (0=meshcoretel.ru, 1=nw.ommesh.ru) + per-broker ARQ + 8-slot LoRa queue */
@@ -148,7 +177,50 @@ static u8  g_wifi_tf_rx[512];
 static u8  g_wifi_tf_host[64];
 static u8  g_wifi_comp_rx[512];
 static u32 g_wifi_comp_rx_len;
+static u32 g_wifi_comp_discard;
+/* One unacknowledged TCP segment for RS and USB-granted transports. Keep its
+ * response until TCP ACK so retrying the segment never repeats app commands. */
+#define CAPP_TX_CAP 8u
+#define CAPP_TX_MAX 260u
+typedef struct { u16 len; u8 bytes[CAPP_TX_MAX]; } CompTcpTx;
+static CompTcpTx g_capp_tx[CAPP_TX_CAP];
+static u8 g_capp_head, g_capp_count, g_capp_inflight, g_capp_retries, g_capp_overflow;
+static u32 g_capp_seq, g_capp_deadline;
+
+static void wrt_comp_tx_clear(void) {
+    g_capp_head = 0u;
+    g_capp_count = 0u;
+    g_capp_inflight = 0u;
+    g_capp_retries = 0u;
+    g_capp_overflow = 0u;
+}
 static u32 g_wifi_tcp_ota_until;
+
+/* Explicit, temporary same-LAN companion access, armed from USB only.
+ * A source address limits scope; it is NOT cryptographic authentication. */
+static u32 g_wifi_app_peer, g_wifi_app_deadline;
+static u8 g_wifi_app_grant_pending;
+static u32 g_wifi_app_clock;
+#if defined(ARCH_XTENSA)
+/* Software counters only. A successful submission is not an over-air ACK.
+ * D accepted/refused, R accepted/refused, OFFER, ACK, NAK, TCP retransmits. */
+static u32 g_link_net[8];
+void mc_wifi_rt_link_stats(u32 out[8]) {
+    memcpy(out, g_link_net, sizeof(g_link_net));
+}
+u32 mc_wifi_rt_dhcp_rejected(void) {
+    return g_wifi_net.dhcp_ack_rejected; /* since the most recent mc_net_init */
+}
+static void wrt_dhcp_submission(u32 state, i32 result) {
+    u32 base = state == DHCP_ST_REQUEST ? 2u : 0u;
+    ++g_link_net[base + (result <= 0)];
+}
+#endif
+extern u32 app_tcp_companion(const u8 *, u32, u8 *, u32) __attribute__((weak));
+extern u32 app_tcp_contacts_next(u8 *) __attribute__((weak));
+extern void app_tcp_companion_reset(u32) __attribute__((weak));
+extern u32 app_tcp_companion_peer(NodeState *, const u8 *, u32, u8 *, u32) __attribute__((weak));
+extern u32 app_tcp_companion_device_info(const u8 *, u32, u8 *, u32) __attribute__((weak));
 
 /* HTTP/1.1 Firmware Fetch Client (TCP_ROLE_FWSTREAM -> FlashFwStore) */
 #define FWF_IDLE    0u
@@ -227,23 +299,116 @@ static u32 wrt_pick_dns_ip(u32 attempt) {
     return k_dns_fb[mc_umod32(attempt, 3u)];
 }
 
-static void wrt_tx_raw(const u8 *frame, u32 len) {
+static i32 wrt_tx_raw(const u8 *frame, u32 len) {
     i32 (*fn)(const u8 *, u32) = (i32 (*)(const u8 *, u32))mc_weak_ptr(hal_wifi_tx_raw);
-    if (fn && len > 0u) fn(frame, len);
+    return (fn && len > 0u) ? fn(frame, len) : -1;
 }
 
-static void wrt_wrap_and_tx(const u8 *eth, u32 eth_len) {
-    if (eth_len == 0u) return;
+/* Negative only when raw TX refused the frame before DMA submission. */
+static i32 wrt_wrap_and_tx(const u8 *eth, u32 eth_len) {
+    if (eth_len == 0u) return 0;
     u32 wlen = mc_wifi_wrap_data(&g_wifi_mac, eth, eth_len, g_wifi_tx802, sizeof(g_wifi_tx802));
     if (wlen > 0u) {
         g_wifi_tx_cnt++;
-        wrt_tx_raw(g_wifi_tx802, wlen);
+        return wrt_tx_raw(g_wifi_tx802, wlen) < 0 ? -1 : 1;
     }
+    return 0;
+}
+
+static u32 wrt_app_rs_peer(u32 ip);
+/* Reliability must not grant access. APP_START still consumes the one-shot
+ * grant, and wrt_app_allowed() still checks it for every privileged request.
+ * Include a pending grant so DEVICE_QUERY before APP_START can be retried. */
+static u32 wrt_reliable_peer(const TcpSock *sk) {
+    return wrt_app_rs_peer(sk->rip) ||
+        (g_wifi_app_peer && sk->rip == g_wifi_app_peer &&
+         (g_wifi_app_grant_pending || (sk->user_state & WIFI_APP_TEMP)) &&
+         (i32)(g_wifi_app_deadline - g_wifi_app_clock) > 0);
+}
+
+static u32 wrt_comp_tx_pump(u32 sock, u32 now) {
+    if (!g_capp_count || sock >= TCPSOCK_MAX) return 0u;
+    TcpSock *sk = &g_wifi_net.socks[sock];
+    if (sk->state != TCP_ST_ESTABLISHED) return 0u;
+    CompTcpTx *f = &g_capp_tx[g_capp_head];
+    if (g_capp_inflight && (i32)(sk->snd_una - (g_capp_seq + (u32)f->len)) >= 0) {
+        g_capp_head = (g_capp_head + 1u) % CAPP_TX_CAP;
+        g_capp_count--;
+        g_capp_inflight = 0u;
+        g_capp_retries = 0u;
+        if (!g_capp_count) return 0u;
+        f = &g_capp_tx[g_capp_head];
+    }
+    u32 n = 0u;
+    if (!g_capp_inflight) {
+        g_capp_seq = sk->snd_nxt;
+        n = mc_tcp_send(&g_wifi_net, sock, f->bytes, f->len, g_wifi_eth_tx);
+        if (n) {
+            g_capp_inflight = 1u;
+            g_capp_deadline = now + 240u;
+        }
+    } else if ((i32)(now - g_capp_deadline) >= 0) {
+        if (g_capp_retries >= 5u) { g_capp_overflow = 1u; return 0u; }
+        i32 acked = (i32)(sk->snd_una - g_capp_seq);
+        u32 skip = acked > 0 ? (u32)acked : 0u;
+        n = mc_tcp_companion_resend(&g_wifi_net, sock, g_capp_seq + skip,
+                                    f->bytes + skip, f->len - skip, g_wifi_eth_tx);
+        u32 shift = g_capp_retries < 3u ? g_capp_retries : 3u;
+        g_capp_deadline = now + (480u << shift);
+        g_capp_retries++;
+#if defined(ARCH_XTENSA)
+        if (n) ++g_link_net[7];
+#endif
+    }
+    if (n) wrt_wrap_and_tx(g_wifi_eth_tx, n);
+    return n;
 }
 
 static void wrt_tcp_tx(u32 sock, const u8 *buf, u32 len) {
+    if (sock < TCPSOCK_MAX && sock == g_wifi_app.comp_listen_sock &&
+        wrt_reliable_peer(&g_wifi_net.socks[sock])) {
+        if (!len || len > CAPP_TX_MAX || g_capp_count == CAPP_TX_CAP) {
+            g_capp_overflow = 1u;
+            return;
+        }
+        CompTcpTx *f = &g_capp_tx[(g_capp_head + g_capp_count) % CAPP_TX_CAP];
+        f->len = (u16)len;
+        memcpy(f->bytes, buf, len);
+        g_capp_count++;
+        (void)wrt_comp_tx_pump(sock, g_wifi_app_clock);
+        return;
+    }
     u32 elen = mc_tcp_send(&g_wifi_net, sock, buf, len, g_wifi_eth_tx);
     if (elen > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+}
+
+static u32 wrt_app_rs_peer(u32 ip) {
+    u32 mask = g_wifi_net.mask;
+    return g_cli_prefs.wifi_app_rs && g_rptr_wifi_en && g_rptr_wifi_ssid[0] &&
+           g_wifi_active && g_wifi_mac.state == WIFI_ST_CONNECTED &&
+           mask && g_wifi_net.ip && ip && ip != g_wifi_net.ip &&
+           (ip & mask) == (g_wifi_net.ip & mask) &&
+           (ip & ~mask) != ~mask && (ip & ~mask) != 0u;
+}
+
+static u32 wrt_app_allowed(u32 sock) {
+    if (!g_wifi_active || g_wifi_mac.state != WIFI_ST_CONNECTED ||
+        sock >= TCPSOCK_MAX) return 0u;
+    TcpSock *sk = &g_wifi_net.socks[sock];
+    if (sk->state != TCP_ST_ESTABLISHED) return 0u;
+    if ((sk->user_state & WIFI_APP_RS) && wrt_app_rs_peer(sk->rip)) return 1u;
+    return (sk->user_state & WIFI_APP_TEMP) && g_wifi_app_peer && sk->rip == g_wifi_app_peer &&
+           (i32)(g_wifi_app_deadline - g_wifi_app_clock) > 0;
+}
+
+void mc_wifi_rt_companion_push(const u8 *frame, u32 len) {
+    u32 sock = g_wifi_app.comp_listen_sock;
+    if (!wrt_app_allowed(sock)) return;
+    if (wrt_reliable_peer(&g_wifi_net.socks[sock]) && len >= 4u) {
+        u32 limit = frame[3] == PUSH_CODE_LOG_RX_DATA ? 2u : 6u;
+        if (g_capp_count >= limit) return;
+    }
+    wrt_tcp_tx(sock, frame, len);
 }
 
 static void wrt_send_null(u32 pm_bit) {
@@ -287,6 +452,20 @@ u32 mc_wifi_rt_is_awake(void) {
 static void wrt_reset_session_vars(u32 ps_enable) {
     g_wifi_scan_ch        = 1u;
     g_wifi_scan_ms        = 0u;
+    g_sta_retry_at        = 0u;
+    g_sta_attempt_at      = 0u;
+    g_sta_retry_wait      = 0u;
+    g_sta_link_was_up     = 0u;
+    g_sta_attempt_started = 0u;
+    g_sta_dhcp_started    = 0u;
+    g_sta_dhcp_step       = 0u;
+    g_sta_dhcp_requeue    = 0u;
+    g_sta_m4_len          = 0u;
+#if defined(ARCH_XTENSA)
+    g_sta_m4_left         = 0u;
+#endif
+    g_sta_scan_timed      = 0u;
+    g_sta_initial_probe_pending = 0u;
     g_wifi_dns_tries      = 0u;
     g_wifi_sntp_applied   = 0u;
     g_wifi_sntp_ms        = 0u;
@@ -313,7 +492,11 @@ static void wrt_reset_session_vars(u32 ps_enable) {
     g_wifi_ps_ms          = 0u;
     g_wifi_ps_cnt         = 0u;
     g_wifi_comp_rx_len    = 0u;
+    g_wifi_comp_discard   = 0u;
+    wrt_comp_tx_clear();
     g_wifi_tcp_ota_until  = 0u;
+    g_wifi_app_peer = 0u;
+    g_wifi_app_grant_pending = 0u;
     g_fwf_st              = FWF_IDLE;
     g_fwf_sock            = 0xFFu;
     g_fwf_hdr_done        = 0u;
@@ -324,6 +507,35 @@ static void wrt_reset_session_vars(u32 ps_enable) {
 /* ============================================================================
  * Startup & ESP-NOW
  * ============================================================================ */
+/* Only the ESP32-S3 BLE HAL owns this phase. Wi-Fi-only targets and
+ * QEMU without that HAL have no shared RF window to wait for. */
+#if defined(ARCH_XTENSA)
+extern u32 g_s3_coex_phase __attribute__((weak));
+static u32 wrt_s3_wifi_window(void) {
+    const volatile u32 *ble = (const volatile u32 *)mc_weak_ptr(&g_s3_ble_running);
+    const volatile u32 *phase = (const volatile u32 *)mc_weak_ptr(&g_s3_coex_phase);
+    return !ble || !*ble || !phase || *phase == 0u;
+}
+#endif
+
+static void wrt_init_sta_mac(const u8 *mac, const u8 *ssid, u32 sl,
+                             const u8 *pwd, u32 pl) {
+#if defined(ARCH_XTENSA)
+    /* Reuse the active station's PMK only for an exact match. Avoid
+     * blocking the BLE task on another 4096-round PBKDF2 during recovery.
+     * No additional credential cache; the active profile owns the PMK. */
+    if (mc_weak_ptr(app_tcp_companion) && g_wifi_mac.mode == WIFI_MODE_STA &&
+        (g_wifi_mac.flags & WIFI_FLG_WPA2) && sl && sl <= 32u && pl >= 8u && pl <= 63u &&
+        g_wifi_mac.ssid_len == sl && g_wifi_mac.pwd_len == pl &&
+        !memcmp(g_wifi_mac.mac, mac, 6u) && !memcmp(g_wifi_mac.ssid, ssid, sl) &&
+        !memcmp(g_wifi_mac.pwd, pwd, pl)) {
+        mc_wifi_rejoin_sta(&g_wifi_mac);
+        return;
+    }
+#endif
+    mc_wifi_init(&g_wifi_mac, mac, WIFI_MODE_STA, ssid, sl, pwd, pl);
+}
+
 i32 mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len) {
     void (*read_mac)(u8 *)   = (void (*)(u8 *))mc_weak_ptr(hal_wifi_read_mac);
     i32  (*hw_init)(const u8 *) = (i32 (*)(const u8 *))mc_weak_ptr(hal_wifi_init);
@@ -342,17 +554,23 @@ i32 mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_le
         return -1;
     }
 
-    mc_wifi_init(&g_wifi_mac, mac, WIFI_MODE_STA, ssid, ssid_len, pwd, pwd_len);
+    wrt_init_sta_mac(mac, ssid, ssid_len, pwd, pwd_len);
     mc_net_init(&g_wifi_net, mac, 0u);
     mc_wapp_init(&g_wifi_app);
 
     i32 lsk = mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
     g_wifi_app.comp_listen_sock = (u8)lsk;
 
-    u32 plen = mc_wifi_build_mgmt(&g_wifi_mac, WLAN_SUB_PROBE_REQ, g_wifi_tx802);
-    wrt_tx_raw(g_wifi_tx802, plen);
-
     wrt_reset_session_vars(1u);
+#if defined(ARCH_XTENSA)
+    if (!wrt_s3_wifi_window()) {
+        g_sta_initial_probe_pending = 1u;
+    } else
+#endif
+    {
+        u32 plen = mc_wifi_build_mgmt(&g_wifi_mac, WLAN_SUB_PROBE_REQ, g_wifi_tx802);
+        wrt_tx_raw(g_wifi_tx802, plen);
+    }
     g_wifi_init_err = 0;
     g_wifi_active = 1u;
     return 0;
@@ -404,6 +622,12 @@ i32 mc_wifi_rt_send_espnow(const u8 *pkt_wire, u32 pkt_len) {
 }
 
 void mc_wifi_rt_stop(void) {
+#if defined(ARCH_XTENSA)
+    g_sta_m4_left = 0u;
+    g_s3_restart_pending = 0u;
+#endif
+    g_wifi_app_peer = 0u;
+    g_wifi_app_grant_pending = 0u;
     g_wifi_ps_asleep  = 0u;
     g_wifi_active     = 0u;
     g_wifi_init_err   = 0;
@@ -412,11 +636,46 @@ void mc_wifi_rt_stop(void) {
     if (deinit) deinit();
 }
 
-u32  mc_wifi_rt_get_ip(void)         { return g_wifi_net.ip; }
+u32  mc_wifi_rt_get_ip(void) {
+    if (!g_wifi_active) return 0u;
+    if (g_wifi_mac.mode == WIFI_MODE_STA &&
+        (g_wifi_mac.state != WIFI_ST_CONNECTED || g_wifi_net.dhcp_state != DHCP_ST_BOUND))
+        return 0u;
+    return g_wifi_net.ip;
+}
 u32  mc_wifi_rt_get_state(void)      { return g_wifi_mac.state; }
 i32  mc_wifi_rt_get_init_err(void)   { return g_wifi_init_err; }
 u32  mc_wifi_rt_get_init_fails(void) { return g_wifi_init_fails; }
 u32  mc_wifi_rt_is_active(void)      { return g_wifi_active; }
+
+#if defined(ARCH_XTENSA)
+/* USB diagnostic ABI, version 1. Software counters only: no packets,
+ * credentials, addresses, keys or reads of clear-on-read registers. */
+void mc_wifi_rt_coex_diag(u32 out[16]) {
+    out[0] = 1u;
+    out[1] = g_wifi_active;
+    out[2] = g_wifi_mac.state;
+    out[3] = g_wifi_net.dhcp_state;
+    out[4] = g_wifi_scan_ch;
+    out[5] = g_wifi_rx_cnt;
+    out[6] = g_wifi_tx_cnt;
+    out[7] = g_s3_txq_resets;
+    out[8] = g_sta_retry_wait;
+    out[9] = g_wifi_hs_tries;
+    out[10] = g_sta_initial_probe_pending;
+    out[11] = g_sta_m4_len != 0u;
+    out[12] = (u32)g_wifi_init_err;
+    out[13] = g_wifi_init_fails;
+    out[14] = mc_wifi_rt_get_ip() != 0u;
+    out[15] = g_s3_restart_pending;
+}
+
+u32 mc_wifi_rt_ble_recovery_safe(u32 now_ms) {
+    return g_fwf_st == FWF_IDLE && !g_wifi_app.ota_active &&
+           (!g_wifi_tcp_ota_until || (i32)(g_wifi_tcp_ota_until - now_ms) <= 0);
+}
+#endif
+
 void mc_wifi_rt_set_node(void *node) { g_wifi_node_ptr = (NodeState *)node; }
 
 static u32 wrt_om_ip(void) {
@@ -1006,6 +1265,13 @@ static void wrt_tf_rx(const u8 *data, u32 len) {
 static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem) {
     u32 replied = 0u;
     while (rem > 0u) {
+        if (g_wifi_comp_discard) {
+            u32 skip = (rem < g_wifi_comp_discard) ? rem : g_wifi_comp_discard;
+            g_wifi_comp_discard -= skip;
+            rem -= skip;
+            data += skip;
+            if (!rem) break;
+        }
         u32 cur = g_wifi_comp_rx_len;
         u32 space = (u32)sizeof(g_wifi_comp_rx) - cur;
         if (space == 0u) { cur = 0u; space = (u32)sizeof(g_wifi_comp_rx); }
@@ -1020,49 +1286,136 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem) {
             u32 need = 1u;
             if (g_wifi_comp_rx[0] == COMP_FRAME_IN) {
                 u32 flen = (u32)g_wifi_comp_rx[1] | ((u32)g_wifi_comp_rx[2] << 8);
-                if (flen > 0u && flen <= 300u) {
+                if (flen > 300u) {
+                    /* RS FrameParser discards the whole declared body. Do
+                     * not treat a '<' inside it as another command. */
+                    u32 bytes = flen + 3u;
+                    if (bytes > cur) {
+                        g_wifi_comp_discard = bytes - cur;
+                        cur = 0u;
+                        break;
+                    }
+                    need = bytes;
+                } else if (flen == 0u) {
+                    need = 3u;
+                } else {
                     need = flen + 3u;
                     if (cur < need) break;
+                    if (sock < TCPSOCK_MAX && wrt_reliable_peer(&g_wifi_net.socks[sock]) &&
+                        g_capp_count == CAPP_TX_CAP) {
+                        /* Never pop an inbox item or transmit on LoRa if
+                         * there is no buffer slot for its TCP response. */
+                        g_capp_overflow = 1u;
+                        g_wifi_comp_rx_len = 0u;
+                        g_wifi_comp_discard = 0u;
+                        return replied;
+                    }
 
                     u8 cmd = g_wifi_comp_rx[3];
                     if (cmd == CMD_DEVICE_QUERY) {
-                        u8 *body = g_wifi_app_tx + 3u;
-                        memset(body, 0, 82u);
-                        body[0] = RESP_CODE_DEVICE_INFO;
-                        body[1] = 14u;
-                        body[2] = 100u;
-                        body[3] = 8u;
-                        memcpy(body + 8u, k_fw_brand, 9u);
-                        const char *mname = k_fw_brand;
+                        TcpSock *sk = &g_wifi_net.socks[sock];
+                        if (flen >= 2u) sk->user_state =
+                            (u16)((sk->user_state & WIFI_APP_BITS) | ((u16)g_wifi_comp_rx[4] << 8));
+                        u32 (*info)(const u8 *, u32, u8 *, u32) =
+                            (u32 (*)(const u8 *, u32, u8 *, u32))mc_weak_ptr(app_tcp_companion_device_info);
+                        u32 info_n = info && flen <= COMP_MAX_FRAME_SIZE
+                            ? info(g_wifi_comp_rx, flen + 3u, g_wifi_app_tx, 260u) : 0u;
+                        if (info_n) {
+                            wrt_tcp_tx(sock, g_wifi_app_tx, info_n);
+                            replied = 1u;
+                        } else {
+                            u8 *body = g_wifi_app_tx + 3u;
+                            memset(body, 0, 82u);
+                            body[0] = RESP_CODE_DEVICE_INFO;
+                            body[1] = 14u;
+                            body[2] = 100u;
+                            body[3] = 8u;
+                            memcpy(body + 8u, k_fw_brand, 9u);
+                            const char *mname = k_fw_brand;
 #if defined(ARCH_XTENSA)
-                        const u32 *bcfg = (const u32 *)mc_weak_ptr(g_board_cfg);
-                        if (bcfg && bcfg[7] != 0u) mname = (const char *)(uintptr_t)bcfg[7];
+                            const u32 *bcfg = (const u32 *)mc_weak_ptr(g_board_cfg);
+                            if (bcfg && bcfg[7] != 0u) mname = (const char *)(uintptr_t)bcfg[7];
 #elif defined(ARCH_RV32)
-                        mname = "XIAO C6";
+                            mname = "XIAO C6";
 #endif
-                        for (u32 k = 0; k < 39u && mname[k] != 0; k++) body[20u + k] = (u8)mname[k];
-                        memcpy(body + 60u, k_fw_ver, 14u);
-                        g_wifi_app_tx[0] = COMP_FRAME_OUT;
-                        g_wifi_app_tx[1] = 82u;
-                        g_wifi_app_tx[2] = 0u;
-                        wrt_tcp_tx(sock, g_wifi_app_tx, 85u);
-                        replied = 1u;
+                            for (u32 k = 0; k < 39u && mname[k] != 0; k++) body[20u + k] = (u8)mname[k];
+                            memcpy(body + 60u, k_fw_ver, 14u);
+                            g_wifi_app_tx[0] = COMP_FRAME_OUT;
+                            g_wifi_app_tx[1] = 82u;
+                            g_wifi_app_tx[2] = 0u;
+                            wrt_tcp_tx(sock, g_wifi_app_tx, 85u);
+                            replied = 1u;
+                        }
                     } else if (cmd == MCEP_OPCODE) {
                         u32 (*mcep_fn)(void *, const u8 *, u32, u8 *, u32) =
                             (u32 (*)(void *, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_mcep_handle_cmd);
                         NodeState *nd = g_wifi_node_ptr ? g_wifi_node_ptr
                                                         : (NodeState *)mc_weak_ptr(&g_node_state);
+                        u32 rlen = 0u;
+                        u8 sub = flen >= 2u ? g_wifi_comp_rx[4] : 0xFFu;
+                        /* screen_grab uses MCEP without APP_START. While the
+                         * local passkey is shown, block snapshots and remote
+                         * actions before the UI renderer/handler runs. */
+                        const u32 *pin_active = (const u32 *)mc_weak_ptr(&g_ui_ble_pin_active);
                         if (mcep_fn && nd && flen >= 2u
-                            && (g_wifi_comp_rx[4] == MCEP_SUB_INFO || g_wifi_comp_rx[4] == MCEP_SUB_SCREEN)) {
-                            u32 rlen = mcep_fn(nd, g_wifi_comp_rx + 3u, flen, g_wifi_app_tx + 3u, 255u);
-                            if (rlen > 0u) {
-                                g_wifi_app_tx[0] = COMP_FRAME_OUT;
-                                g_wifi_app_tx[1] = (u8)(rlen & 0xFFu);
-                                g_wifi_app_tx[2] = (u8)(rlen >> 8);
-                                wrt_tcp_tx(sock, g_wifi_app_tx, rlen + 3u);
-                                replied = 1u;
+                            && (sub == MCEP_SUB_INFO ||
+                                (sub == MCEP_SUB_SCREEN && (!pin_active || !*pin_active)))) {
+                            rlen = mcep_fn(nd, g_wifi_comp_rx + 3u, flen, g_wifi_app_tx + 3u, 255u);
+                        } else if (nd && wrt_app_allowed(sock)
+                            && ((sub == MCEP_SUB_SYNC_PEER_DATA && flen == 2u) ||
+                                (sub == MCEP_SUB_SEND_PEER_DATA && flen <= COMP_MAX_FRAME_SIZE))) {
+                            u32 (*peer)(NodeState *, const u8 *, u32, u8 *, u32) =
+                                (u32 (*)(NodeState *, const u8 *, u32, u8 *, u32))mc_weak_ptr(app_tcp_companion_peer);
+                            if (peer) rlen = peer(nd, g_wifi_comp_rx + 3u, flen, g_wifi_app_tx + 3u, 255u);
+                        }
+                        if (!rlen) {
+                            rlen = 2u;
+                            g_wifi_app_tx[3] = RESP_CODE_ERR;
+                            g_wifi_app_tx[4] = ERR_CODE_UNSUPPORTED_CMD;
+                        }
+                        g_wifi_app_tx[0] = COMP_FRAME_OUT;
+                        g_wifi_app_tx[1] = (u8)(rlen & 0xFFu);
+                        g_wifi_app_tx[2] = (u8)(rlen >> 8);
+                        wrt_tcp_tx(sock, g_wifi_app_tx, rlen + 3u);
+                        replied = 1u;
+                    } else if (cmd < REQ_TYPE_OTA_BEGIN &&
+                               mc_weak_ptr(app_tcp_companion) != NULL) {
+                        TcpSock *sk = &g_wifi_net.socks[sock];
+                        if (cmd == CMD_APP_START && flen >= 8u && flen <= COMP_MAX_FRAME_SIZE &&
+                            sk->state == TCP_ST_ESTABLISHED) {
+                            u32 opened = 0u;
+                            if (wrt_app_rs_peer(sk->rip)) opened = WIFI_APP_RS | WIFI_APP_RS_SOCKET;
+                            else if (g_wifi_app_grant_pending && sk->rip == g_wifi_app_peer &&
+                                     (i32)(g_wifi_app_deadline - g_wifi_app_clock) > 0) {
+                                g_wifi_app_grant_pending = 0u;
+                                opened = WIFI_APP_TEMP;
+                            }
+                            if (opened) sk->user_state |= (u16)opened;
+                            if (wrt_app_allowed(sock)) {
+                                void (*reset)(u32) = (void (*)(u32))mc_weak_ptr(app_tcp_companion_reset);
+                                if (reset) reset((u32)(sk->user_state >> 8));
                             }
                         }
+                        u32 n = 0u;
+                        if (wrt_app_allowed(sock) && flen <= COMP_MAX_FRAME_SIZE) {
+                            u32 (*rx)(const u8 *, u32, u8 *, u32) =
+                                (u32 (*)(const u8 *, u32, u8 *, u32))mc_weak_ptr(app_tcp_companion);
+                            n = rx(g_wifi_comp_rx, flen + 3u, g_wifi_app_tx, 260u);
+                            /* RS-compatible channel snapshots must use the real channel key.
+                             * A false zero key tells older clients to discard channel history.
+                             * Wi-Fi clients only need the name of the node's default scope. */
+                            if ((sk->user_state & WIFI_APP_RS) && cmd == CMD_GET_DEFAULT_FLOOD_SCOPE && n == 51u)
+                                memset(g_wifi_app_tx + n - 16u, 0, 16u);
+                        }
+                        if (!n) {
+                            static const u8 unsupported[5] = {
+                                COMP_FRAME_OUT, 2u, 0u, RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD
+                            };
+                            memcpy(g_wifi_app_tx, unsupported, sizeof(unsupported));
+                            n = sizeof(unsupported);
+                        }
+                        wrt_tcp_tx(sock, g_wifi_app_tx, n);
+                        replied = 1u;
                     } else if (cmd >= REQ_TYPE_OTA_BEGIN && cmd <= REQ_TYPE_OTA_MANIFEST) {
                         u32 (*ota_fn)(u8, const u8 *, u32, u8 *, u32) =
                             (u32 (*)(u8, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_ota_dispatch_active);
@@ -1090,6 +1443,7 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem) {
 
     if (sock < TCPSOCK_MAX && g_wifi_net.socks[sock].state == TCP_ST_CLOSED) {
         g_wifi_comp_rx_len = 0u;
+        g_wifi_comp_discard = 0u;
         i32 lsk = mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
         g_wifi_app.comp_listen_sock = (u8)lsk;
     }
@@ -1146,6 +1500,27 @@ static u32 fwf_parse_ipv4(const char *s, u32 *out_ip_nbo) {
     }
     if (*p != 0) return 0u;
     *out_ip_nbo = ip;
+    return 1u;
+}
+
+u32 mc_wifi_rt_grant_companion(const char *peer) {
+    if (mc_weak_ptr(app_tcp_companion) == NULL) return 0u;
+    g_wifi_app_grant_pending = 0u;
+    g_wifi_app_peer = 0u;
+    u32 sock = g_wifi_app.comp_listen_sock;
+    if (sock < TCPSOCK_MAX) g_wifi_net.socks[sock].user_state = 0u;
+    wrt_comp_tx_clear();
+    if (!peer || (peer[0] == 'o' && peer[1] == 'f' && peer[2] == 'f' && peer[3] == 0)) return 1u;
+
+    u32 ip;
+    if (!fwf_parse_ipv4(peer, &ip) || !g_wifi_active || g_wifi_mac.state != WIFI_ST_CONNECTED ||
+        !g_wifi_net.ip || !g_wifi_net.mask || !ip || ip == g_wifi_net.ip ||
+        (ip & g_wifi_net.mask) != (g_wifi_net.ip & g_wifi_net.mask) ||
+        (ip & ~g_wifi_net.mask) == ~g_wifi_net.mask || (ip & ~g_wifi_net.mask) == 0u)
+        return 0u;
+    g_wifi_app_peer = ip;
+    g_wifi_app_grant_pending = 1u;
+    g_wifi_app_deadline = g_wifi_app_clock + 15u * 60u * 1000u;
     return 1u;
 }
 
@@ -1627,12 +2002,254 @@ static u32 wrt_fwfetch_poll(u32 now_ms) {
 /* ============================================================================
  * Main Wi-Fi Runtime Poll Loop
  * ============================================================================ */
+#if defined(ARCH_XTENSA)
+static u32 wrt_s3_txq_recover(u32 now_ms) {
+    u32 ticket = 0u;
+    if (!g_wifi_active || g_wifi_mac.mode != WIFI_MODE_STA ||
+        g_wifi_mac.ssid_len == 0u || g_wifi_ps_asleep ||
+        !mc_weak_ptr(app_tcp_companion) || !mc_weak_ptr(hal_s3_wifi_txq_sample) ||
+        !mc_weak_ptr(hal_s3_wifi_reset_wmac) || !hal_s3_wifi_txq_sample(&ticket)) {
+        g_s3_txq_seen = 0u;
+        return 0u;
+    }
+    if (!g_s3_txq_seen || g_s3_txq_ticket != ticket) {
+        g_s3_txq_seen = 1u;
+        g_s3_txq_ticket = ticket;
+        g_s3_txq_since = now_ms;
+        return 0u;
+    }
+    if ((u32)(now_ms - g_s3_txq_since) < 750u ||
+        (g_s3_txq_resets && (u32)(now_ms - g_s3_txq_last_reset) < 15000u) ||
+        g_fwf_st != FWF_IDLE ||
+        (g_wifi_tcp_ota_until && (i32)(g_wifi_tcp_ota_until - now_ms) > 0)) return 0u;
+
+    /* Only the same stalled DMA submission can reach here. Reinitialize
+       association/TCP/DHCP together rather than advertising a stale IP. */
+    u8 ssid[sizeof(g_wifi_mac.ssid)], pwd[sizeof(g_wifi_mac.pwd)];
+    u32 sl = g_wifi_mac.ssid_len, pl = g_wifi_mac.pwd_len;
+    memcpy(ssid, g_wifi_mac.ssid, sl);
+    memcpy(pwd, g_wifi_mac.pwd, pl);
+    g_s3_txq_seen = 0u;
+    g_s3_txq_last_reset = now_ms;
+    g_s3_txq_resets++;
+    mc_wifi_rt_stop();
+    hal_s3_wifi_reset_wmac();
+    if (mc_wifi_rt_start_sta(ssid, sl, pwd, pl) != 0) {
+        g_s3_restart_pending = 1u;
+        g_s3_restart_at = now_ms + 5000u;
+    }
+    return 1u;
+}
+#endif
+
+static u32 wrt_rs_companion_station(void) {
+#if defined(ARCH_XTENSA)
+    return g_wifi_mac.mode == WIFI_MODE_STA && mc_weak_ptr(app_tcp_companion) != NULL;
+#else
+    return 0u;
+#endif
+}
+
+#if defined(ARCH_XTENSA)
+/* Only the clear outer 802.11 frame carrying a WPA2-CCMP pairwise
+ * M3 is eligible. Reuse MAC validation without consuming a CCMP PN.
+ * This is called after normal RX and only for a consumed M3 or a
+ * rejected, otherwise unused frame; g_wifi_eth_rx is scratch here. */
+static u8 *wrt_rs_m3(u32 len) {
+    const u8 *f = g_wifi_rx802;
+    if (len < 32u || (f[0] != 0x08u && f[0] != 0x88u) ||
+        (f[1] & (WLAN_FC1_PROTECTED | 0x04u)) || (f[22] & 15u) ||
+        (g_wifi_mac.flags & (WIFI_FLG_WPA2 | WIFI_FLG_PTK_VALID)) !=
+            (WIFI_FLG_WPA2 | WIFI_FLG_PTK_VALID)) return NULL;
+    i32 n = mc_wifi_unwrap_data(&g_wifi_mac, f, len, g_wifi_eth_rx, sizeof(g_wifi_eth_rx));
+    if (n < 113 || n > 113 + 136 ||
+        memcmp(g_wifi_eth_rx, g_wifi_mac.mac, 6u) ||
+        memcmp(g_wifi_eth_rx + 6u, g_wifi_mac.bssid, 6u) ||
+        mc_rd_be16(g_wifi_eth_rx + 12u) != ETHERTYPE_EAPOL) return NULL;
+    u8 *ep = g_wifi_eth_rx + 14u;
+    if ((ep[0] != 1u && ep[0] != 2u) || ep[1] != EAPOL_TYPE_KEY ||
+        mc_rd_be16(ep + 2u) != (u32)n - 18u || ep[4] != EAPOL_KEY_DESC_RSN ||
+        mc_rd_be16(ep + 5u) != WPA2_M3_INFO ||
+        mc_rd_be16(ep + 97u) != (u32)n - 113u ||
+        memcmp(ep + 9u, g_wifi_mac.replay_cnt, 8u) ||
+        memcmp(ep + 17u, g_wifi_mac.anonce, 32u)) return NULL;
+    return ep;
+}
+
+/* Validate both the current MIC and its identity with the original
+ * accepted M3. Never re-enter key installation or reset any PN. */
+static u32 wrt_rs_repeat_m3(u32 len) {
+    u8 *ep = wrt_rs_m3(len);
+    if (!ep) return 0u;
+    u8 mic[16], calc[20];
+    memcpy(mic, ep + 81u, 16u);
+    memset(ep + 81u, 0, 16u);
+    mc_hmac_sha1(g_wifi_mac.ptk, 16u, ep, mc_rd_be16(ep + 2u) + 4u, calc);
+    u32 diff = 0u;
+    for (u32 i = 0u; i < 16u; ++i)
+        diff |= (mic[i] ^ calc[i]) | (mic[i] ^ g_sta_m3_mic[i]);
+    return diff == 0u;
+}
+#endif
+
+static void wrt_rs_station_lost(u32 now_ms) {
+    u8 mac[6], ssid[sizeof(g_wifi_mac.ssid)], pwd[sizeof(g_wifi_mac.pwd)];
+    u32 sl = g_wifi_mac.ssid_len, pl = g_wifi_mac.pwd_len;
+    memcpy(mac, g_wifi_mac.mac, sizeof(mac));
+    memcpy(ssid, g_wifi_mac.ssid, sl);
+    memcpy(pwd, g_wifi_mac.pwd, pl);
+    if (g_fwf_st != FWF_IDLE) wrt_fwfetch_fail(now_ms, "wifi");
+    /* mc_net_init drops all sockets. wrt_reset_session_vars below also
+     * clears both MQTT broker contexts in non-Companion builds. */
+    wrt_init_sta_mac(mac, ssid, sl, pwd, pl);
+    mc_net_init(&g_wifi_net, mac, 0u);
+    mc_wapp_init(&g_wifi_app);
+    g_wifi_app.comp_listen_sock =
+        (u8)mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
+    wrt_reset_session_vars(0u);
+    g_sta_retry_at = now_ms + 5000u;
+    g_sta_retry_wait = 1u;
+}
+
 i32 mc_wifi_rt_poll(u32 now_ms) {
+    g_wifi_app_clock = now_ms;
+#if defined(ARCH_XTENSA)
+    /* After deinit, g_s3_wifi_up is zero and the scheduler grants BLE
+     * only. Recover the WMAC before waiting for a Wi-Fi window. As on
+     * cold boot, channel selection and probing still require the grant. */
+    if (g_s3_restart_pending) {
+        if (!g_rptr_wifi_en || !g_rptr_wifi_ssid[0] || g_wifi_active) {
+            g_s3_restart_pending = 0u;
+        } else if ((i32)(now_ms - g_s3_restart_at) >= 0) {
+            u32 sl = 0u, pl = 0u;
+            while (sl < 32u && g_rptr_wifi_ssid[sl]) sl++;
+            while (pl < 64u && g_rptr_wifi_pwd[pl]) pl++;
+            if (mc_wifi_rt_start_sta(g_rptr_wifi_ssid, sl, g_rptr_wifi_pwd, pl) == 0)
+                g_s3_restart_pending = 0u;
+            else g_s3_restart_at = now_ms + 5000u;
+        }
+    }
+    if (g_sta_m4_left && ((u32)(now_ms - g_sta_m4_accepted_at) >= 5000u ||
+        g_wifi_net.dhcp_state == DHCP_ST_BOUND ||
+        (g_wifi_mac.state != WIFI_ST_CONNECTED && !g_sta_m4_len)))
+        g_sta_m4_left = 0u;
+    /* Do not advance management/data TX or channel hopping while the
+     * controller has selected BLE. Return before building frames so that
+     * DHCP/TCP/EAPOL state is not advanced for a frame we cannot send. */
+    if (!wrt_s3_wifi_window()) return 0;
+    if (wrt_s3_txq_recover(now_ms)) return 1;
+#endif
     if (!g_wifi_active) return 0;
+    u32 rs_sta = wrt_rs_companion_station();
+#if defined(ARCH_XTENSA)
+    /* One S3 RX ring per poll at most, including any discarded frames.
+     * Keep CPU time bounded even if DMA refills during the loop. */
+    u32 rx_budget = 8u; /* S3_RX_DESC_CNT */
+#endif
+    if (rs_sta) {
+        if (g_sta_m4_len) {
+            if (wrt_tx_raw(g_sta_m4, g_sta_m4_len) >= 0) {
+                g_sta_m4_len = 0u;
+                g_wifi_mac.state = WIFI_ST_CONNECTED;
+            } else {
+                if ((i32)(now_ms - g_sta_m4_deadline) >= 0) wrt_rs_station_lost(now_ms);
+                return 0;
+            }
+        }
+        if (g_sta_retry_wait) {
+#if defined(ARCH_XTENSA)
+            /* WMAC is still listening on the old channel. Recycle stale
+             * descriptors during backoff, without feeding the new session.
+             * The HAL also returns zero for a recycled short frame, so
+             * check the whole ring once when the retry becomes due. */
+            u32 (*drop)(u8 *, u32) = (u32 (*)(u8 *, u32))mc_weak_ptr(hal_wifi_poll_rx);
+            while (drop && rx_budget && wrt_s3_wifi_window()) {
+                --rx_budget;
+                if (!drop(g_wifi_rx802, sizeof(g_wifi_rx802)) &&
+                    (i32)(now_ms - g_sta_retry_at) < 0) break;
+            }
+            if (!wrt_s3_wifi_window()) return 0;
+#endif
+            if ((i32)(now_ms - g_sta_retry_at) < 0) return 0;
+            g_sta_retry_wait = 0u;
+            g_sta_initial_probe_pending = 1u; /* retune to ch 1, then full dwell */
+            g_sta_scan_timed = 0u;
+        }
+        if (g_wifi_mac.state == WIFI_ST_CONNECTED) {
+            g_sta_link_was_up = 1u;
+            g_sta_attempt_started = 0u;
+        } else if (g_sta_link_was_up) {
+            wrt_rs_station_lost(now_ms);
+            return 0;
+        } else if (g_wifi_mac.state != WIFI_ST_SCAN) {
+            if (!g_sta_attempt_started) {
+                g_sta_attempt_at = now_ms;
+                g_sta_attempt_started = 1u;
+            } else if ((u32)(now_ms - g_sta_attempt_at) >= 5000u) {
+                /* Bound the handshake as a whole; individual AUTH/EAPOL
+                 * retries must not hold one stale BSSID for a minute. */
+                wrt_rs_station_lost(now_ms);
+                return 0;
+            }
+        }
+    }
+    if (g_wifi_app_peer && (g_wifi_mac.state != WIFI_ST_CONNECTED ||
+        (i32)(g_wifi_app_deadline - now_ms) <= 0)) {
+        /* Discard unacknowledged temporary data before the next peer.
+         * Never touch the queue of an independent persistent RS socket. */
+        u32 i = g_wifi_app.comp_listen_sock;
+        if (i < TCPSOCK_MAX && g_wifi_net.socks[i].rip == g_wifi_app_peer &&
+            !wrt_app_rs_peer(g_wifi_app_peer)) {
+            g_wifi_net.socks[i].user_state &= (u16)~WIFI_APP_TEMP;
+            wrt_comp_tx_clear();
+        }
+        g_wifi_app_peer = 0u;
+        g_wifi_app_grant_pending = 0u;
+    }
+    u32 comp = g_wifi_app.comp_listen_sock;
+    if (comp < TCPSOCK_MAX && wrt_reliable_peer(&g_wifi_net.socks[comp])) {
+        (void)wrt_comp_tx_pump(comp, now_ms);
+        if (g_capp_overflow) {
+            u32 n = mc_tcp_close(&g_wifi_net, comp, g_wifi_eth_tx);
+            if (n) wrt_wrap_and_tx(g_wifi_eth_tx, n);
+            g_wifi_net.socks[comp].state = TCP_ST_CLOSED;
+            g_wifi_comp_rx_len = 0u;
+            g_wifi_comp_discard = 0u;
+            wrt_comp_tx_clear();
+            comp = (u32)mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
+            g_wifi_app.comp_listen_sock = (u8)comp;
+        }
+    }
+    if (comp < TCPSOCK_MAX && wrt_app_rs_peer(g_wifi_net.socks[comp].rip)) {
+        TcpSock *sk = &g_wifi_net.socks[comp];
+        if (sk->user_state & WIFI_APP_RS_SOCKET) {
+            /* A missed final ACK must not reserve the only listening
+             * socket for the full established-connection idle timeout. */
+            u32 idle = sk->state == TCP_ST_SYN_RCVD ? 8000u : 60000u;
+            if ((u32)(now_ms - sk->app_last_rx_ms) >= idle) {
+                sk->state = TCP_ST_CLOSED;
+                g_wifi_comp_rx_len = 0u;
+                g_wifi_comp_discard = 0u;
+                wrt_comp_tx_clear();
+                comp = (u32)mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
+                g_wifi_app.comp_listen_sock = (u8)comp;
+            } else if ((u32)(now_ms - sk->app_probe_ms) >= 15000u) {
+                sk->app_probe_ms = now_ms;
+                u32 n = mc_tcp_companion_probe(&g_wifi_net, comp, g_wifi_eth_tx);
+                if (n) wrt_wrap_and_tx(g_wifi_eth_tx, n);
+            }
+        }
+    }
+    if (wrt_app_allowed(comp) && !g_capp_count &&
+        g_wifi_net.socks[comp].snd_nxt == g_wifi_net.socks[comp].snd_una) {
+        u32 (*next)(u8 *) = (u32 (*)(u8 *))mc_weak_ptr(app_tcp_contacts_next);
+        u32 n = next ? next(g_wifi_app_tx) : 0u;
+        if (n) wrt_tcp_tx(comp, g_wifi_app_tx, n);
+    }
 
     /* 0. Modem-Sleep wake gate (Xtensa / targets providing hal_wifi_rf_sleep) */
     if (g_wifi_ps_asleep) {
-        if (g_fwf_st != FWF_IDLE) {
+        if (g_cli_prefs.wifi_app_rs || g_fwf_st != FWF_IDLE) {
             wrt_ps_wake(now_ms, 0u);
         } else if (g_wifi_app.tf_state != 0u && g_wifi_app.tf_state < 4u) {
             wrt_ps_wake(now_ms, 0u);
@@ -1680,7 +2297,22 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
 #else
             250u;
 #endif
-        if ((u32)(now_ms - g_wifi_scan_ms) >= scan_iv) {
+        if (g_sta_initial_probe_pending) {
+            void (*set_ch)(u32) = (void (*)(u32))mc_weak_ptr(hal_wifi_set_channel);
+            if (set_ch) set_ch(g_wifi_scan_ch);
+            u32 n = mc_wifi_build_mgmt(&g_wifi_mac, WLAN_SUB_PROBE_REQ, g_wifi_tx802);
+            if (wrt_tx_raw(g_wifi_tx802, n) >= 0) {
+                g_sta_initial_probe_pending = 0u;
+                g_wifi_scan_ms = now_ms;
+                g_sta_scan_timed = 1u;
+            }
+        }
+        if (rs_sta && !g_sta_scan_timed) {
+            /* The startup probe on channel 1 needs a full dwell too. */
+            g_wifi_scan_ms = now_ms;
+            g_sta_scan_timed = 1u;
+        }
+        if (!g_sta_initial_probe_pending && (u32)(now_ms - g_wifi_scan_ms) >= scan_iv) {
             g_wifi_scan_ms = now_ms;
             u32 ch = g_wifi_scan_ch + 1u;
             if (ch >= 14u) ch = 1u;
@@ -1745,19 +2377,67 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                     g_wifi_rx_stalls = 0u;
                     g_wifi_mac.flags &= (u8)~WIFI_FLG_PTK_VALID;
                     g_wifi_mac.state = WIFI_ST_AUTH;
+                    if (rs_sta) {
+                        wrt_rs_station_lost(now_ms);
+                        return 0;
+                    }
                 }
             }
         }
 #endif
         u8 dst = g_wifi_net.dhcp_state;
         if (dst == DHCP_ST_DISCOVER || dst == DHCP_ST_REQUEST) {
-            if ((u32)(now_ms - g_wifi_net.dhcp_ms) >= 2000u) {
+            u32 send_dhcp = (u32)(now_ms - g_wifi_net.dhcp_ms) >= 2000u;
+            if (rs_sta) {
+                /* Match r291 embassy-net/smoltcp retry cadence. OFFER and
+                 * NAK trigger their immediate replies in the DHCP parser. */
+                send_dhcp = 0u;
+                if (!g_sta_dhcp_started) {
+                    g_sta_dhcp_started = 1u;
+                    g_sta_dhcp_at = now_ms;
+                    g_sta_dhcp_step = 0u;
+                    send_dhcp = 1u;
+                } else if (dst == DHCP_ST_DISCOVER) {
+                    if ((u32)(now_ms - g_sta_dhcp_at) >= 10000u) {
+                        mc_net_restart_dhcp(&g_wifi_net, now_ms);
+                        g_sta_dhcp_at = now_ms;
+                        send_dhcp = 1u;
+                    }
+                } else {
+                    static const u16 due[5] = {5000u, 10000u, 20000u, 30000u, 50000u};
+                    if ((u32)(now_ms - g_sta_dhcp_at) >= due[g_sta_dhcp_step]) {
+                        if (g_sta_dhcp_step == 4u) {
+                            mc_net_restart_dhcp(&g_wifi_net, now_ms);
+                            g_sta_dhcp_at = now_ms;
+                            g_sta_dhcp_step = 0u;
+                            dst = DHCP_ST_DISCOVER;
+                        } else {
+                            g_sta_dhcp_step++;
+                        }
+                        send_dhcp = 1u;
+                    }
+                }
+            }
+            /* The S3 has a single TX descriptor. A final WPA response
+             * may still own it. Retry a locally refused DHCP packet once,
+             * in a Wi-Fi window, without rotating XID or advancing the
+             * network retry ladder. A due network retry takes precedence. */
+            u32 elapsed = now_ms - g_wifi_net.dhcp_ms;
+            u32 local_retry = rs_sta && !send_dhcp && g_sta_dhcp_requeue && elapsed >= 100u;
+            if (send_dhcp || local_retry) {
                 g_wifi_net.dhcp_ms = now_ms;
                 u32 mtype = (dst == DHCP_ST_DISCOVER) ? DHCP_MSG_DISCOVER : DHCP_MSG_REQUEST;
                 u32 elen = mc_net_build_dhcp(&g_wifi_net, mtype, g_wifi_eth_tx);
-                wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+                i32 rc = wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+#if defined(ARCH_XTENSA)
+                wrt_dhcp_submission(dst, rc);
+#endif
+                if (local_retry && rc > 0) g_sta_dhcp_at += elapsed;
+                g_sta_dhcp_requeue = rs_sta && !local_retry && rc < 0;
             }
         } else if (dst == DHCP_ST_BOUND) {
+            g_sta_dhcp_requeue = 0u;
+            g_sta_dhcp_started = 0u;
             NodeState *nd = g_wifi_node_ptr;
             if (nd && g_wifi_net.sntp_epoch != 0u &&
                 g_wifi_net.sntp_epoch != g_wifi_sntp_applied) {
@@ -1872,13 +2552,19 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
     }
 
 rx_poll:;
+#if defined(ARCH_XTENSA)
+    if (rs_sta) {
+        if (!rx_budget || !wrt_s3_wifi_window()) return 0;
+        --rx_budget;
+    }
+#endif
     /* 2. Poll raw 802.11 RX frame */
     u32 (*poll_rx)(u8 *, u32) = (u32 (*)(u8 *, u32))mc_weak_ptr(hal_wifi_poll_rx);
     u32 rx_len = poll_rx ? poll_rx(g_wifi_rx802, sizeof(g_wifi_rx802)) : 0u;
     if (rx_len == 0u) {
         /* Idle RX: enter Modem-Sleep when eligible (only if hal_wifi_rf_sleep is linked) */
         void (*rf_sleep)(void) = (void (*)(void))mc_weak_ptr(hal_wifi_rf_sleep);
-        if (!rf_sleep || !g_wifi_ps_en || g_wifi_ps_asleep) return 0;
+        if (!rf_sleep || !g_wifi_ps_en || g_wifi_ps_asleep || g_cli_prefs.wifi_app_rs) return 0;
         if (g_fwf_st != FWF_IDLE) return 0;
         if (g_wifi_app.tf_state != 0u && g_wifi_app.tf_state < 4u) return 0;
         if (g_wifi_tcp_ota_until != 0u) {
@@ -1921,9 +2607,36 @@ rx_poll:;
     g_wifi_rx_last_ms = now_ms ? now_ms : 1u;
     g_wifi_rx_stalls  = 0u;
     u32 tx_len = 0, eth_len = 0;
+    u8 prior_sta = g_wifi_mac.state;
     i32 ev = mc_wifi_handle_rx(&g_wifi_mac, g_wifi_rx802, rx_len,
                                g_wifi_tx802, &tx_len, g_wifi_eth_rx, &eth_len);
+#if defined(ARCH_XTENSA)
+    /* Ignore neighboring beacons without spending a full main-loop
+     * iteration on each. Never batch data, a state change, or a reply. */
+    if (rs_sta && !ev && !tx_len && !eth_len && prior_sta == g_wifi_mac.state &&
+        (g_wifi_rx802[0] & 0x0Cu) != WLAN_FC_TYPE_DATA) goto rx_poll;
+#endif
     if (ev == 3) g_wifi_scan_ms = now_ms;
+    if (rs_sta && g_sta_link_was_up && g_wifi_mac.state != WIFI_ST_CONNECTED) {
+        /* Do not send the legacy immediate AUTH generated on a Deauth. */
+        wrt_rs_station_lost(now_ms);
+        return 0;
+    }
+
+#if defined(ARCH_XTENSA)
+    if (rs_sta && prior_sta == WIFI_ST_CONNECTED && g_sta_m4_left) {
+        if ((ev == 1 && !(g_wifi_rx802[4] & 1u)) || ev == 3 ||
+            g_wifi_mac.state != WIFI_ST_CONNECTED) {
+            /* Unicast data or a new key/association exchange ends the retry window. */
+            g_sta_m4_left = 0u;
+        } else if (!ev && !tx_len && !eth_len && wrt_rs_repeat_m3(rx_len) &&
+                   wrt_s3_wifi_window()) {
+            --g_sta_m4_left;
+            if (wrt_tx_raw(g_sta_m4, g_sta_m4_cached_len) >= 0) g_wifi_tx_cnt++;
+            return 0;
+        }
+    }
+#endif
 
     if (g_wifi_mac.state != WIFI_ST_SCAN && g_wifi_mac.channel != 0u &&
         (u32)g_wifi_mac.channel != g_wifi_scan_ch) {
@@ -1934,7 +2647,37 @@ rx_poll:;
 
     if (tx_len > 0u) {
         g_wifi_tx_cnt++;
-        wrt_tx_raw(g_wifi_tx802, tx_len);
+        i32 tx_rc = wrt_tx_raw(g_wifi_tx802, tx_len);
+#if defined(ARCH_XTENSA)
+        if (rs_sta && prior_sta == WIFI_ST_EAPOL_M3 &&
+            g_wifi_mac.state == WIFI_ST_CONNECTED && tx_len <= sizeof(g_sta_m4)) {
+            /* The normal stack already authenticated M3 and generated M4.
+             * The existing local-DMA retry buffer holds the exact response. */
+            u8 *ep = wrt_rs_m3(rx_len);
+            g_sta_m4_left = 0u;
+            if (ep) {
+                memcpy(g_sta_m3_mic, ep + 81u, 16u);
+                memcpy(g_sta_m4, g_wifi_tx802, tx_len);
+                g_sta_m4_cached_len = (u16)tx_len;
+                g_sta_m4_accepted_at = now_ms;
+                g_sta_m4_left = 3u;
+            }
+        }
+#endif
+        if (rs_sta && prior_sta == WIFI_ST_EAPOL_M3 &&
+            g_wifi_mac.state == WIFI_ST_CONNECTED && tx_rc < 0) {
+            /* The chip owns the lone TX descriptor for an earlier frame.
+             * Keep the exact M4 for retry, and do not start DHCP early. */
+            if (tx_len > sizeof(g_sta_m4)) {
+                wrt_rs_station_lost(now_ms);
+            } else {
+                memcpy(g_sta_m4, g_wifi_tx802, tx_len);
+                g_sta_m4_len = (u16)tx_len;
+                g_sta_m4_deadline = now_ms + 300u;
+                g_wifi_mac.state = WIFI_ST_EAPOL_M3;
+            }
+            return 0;
+        }
         if (g_wifi_mac.mode == WIFI_MODE_AP &&
             g_wifi_rx802[0] == (u8)WLAN_SUB_ASSOC_REQ &&
             (g_wifi_mac.flags & WIFI_FLG_WPA2) != 0u) {
@@ -1956,23 +2699,75 @@ rx_poll:;
 
     if (ev == 1) {
         g_wifi_eth_cnt++;
-        u32 net_tx_len = 0, app_len = 0, app_sock = 0;
+        u32 net_tx_len = 0, app_len = 0, app_sock = TCPSOCK_MAX;
+        u8 before_dhcp = g_wifi_net.dhcp_state;
         ev = mc_net_rx_eth(&g_wifi_net, g_wifi_eth_rx, eth_len, now_ms,
                            g_wifi_eth_tx, &net_tx_len, g_wifi_app_rx, &app_len, &app_sock);
+#if defined(ARCH_XTENSA)
+        if (rs_sta && before_dhcp != g_wifi_net.dhcp_state) {
+            if (g_wifi_net.dhcp_state == DHCP_ST_REQUEST) ++g_link_net[4];
+            if (g_wifi_net.dhcp_state == DHCP_ST_BOUND) ++g_link_net[5];
+            if (g_wifi_net.dhcp_state == DHCP_ST_DISCOVER) ++g_link_net[6];
+        }
+#endif
+        if (rs_sta && before_dhcp != g_wifi_net.dhcp_state &&
+            g_wifi_net.dhcp_state != DHCP_ST_BOUND) {
+            g_sta_dhcp_at = now_ms;
+            g_sta_dhcp_step = 0u;
+            g_sta_dhcp_started = 1u;
+        }
         if (ev != 0 || net_tx_len != 0u) g_wifi_ps_ms = now_ms;
 
-        /* Piggyback TCP ACK on TCP :5000 Companion/OTA reply */
+        /* A fresh SYN (or its retry) starts with an empty frame parser. */
+        if (app_sock == (u32)g_wifi_app.comp_listen_sock && net_tx_len == 54u &&
+            g_wifi_eth_tx[47] == (TCP_FLG_SYN | TCP_FLG_ACK)) {
+            g_wifi_comp_rx_len = 0u;
+            g_wifi_comp_discard = 0u;
+            wrt_comp_tx_clear();
+            if (app_sock < TCPSOCK_MAX && wrt_app_rs_peer(g_wifi_net.socks[app_sock].rip))
+                g_wifi_net.socks[app_sock].user_state |= WIFI_APP_RS_SOCKET;
+        }
+
+        /* Piggyback TCP ACK on TCP :5000 Companion/OTA reply. A closed
+         * connection cannot receive a response; do not dispatch its data. */
+        if (ev == 1 && app_sock == (u32)g_wifi_app.comp_listen_sock &&
+            app_sock < TCPSOCK_MAX && g_wifi_net.socks[app_sock].state == TCP_ST_CLOSED) {
+            app_len = 0u;
+            ev = 2;
+        }
         if (ev == 1 && app_sock == (u32)g_wifi_app.comp_listen_sock) {
-            if (!wrt_comp_rx(app_sock, g_wifi_app_rx, app_len) && net_tx_len > 0u) {
+            /* Queueing a reply does not ACK received bytes. Preserve the
+             * original bare ACK until we know if a reply was sent. */
+            u32 reliable = (app_sock < TCPSOCK_MAX) && wrt_reliable_peer(&g_wifi_net.socks[app_sock]);
+            u8 ack[54];
+            u32 before = reliable ? g_wifi_net.socks[app_sock].snd_nxt : 0u;
+            if (reliable && net_tx_len == sizeof(ack)) memcpy(ack, g_wifi_eth_tx, sizeof(ack));
+            u32 replied = wrt_comp_rx(app_sock, g_wifi_app_rx, app_len);
+            if (reliable && net_tx_len == sizeof(ack) &&
+                g_wifi_net.socks[app_sock].snd_nxt == before) {
+                wrt_wrap_and_tx(ack, sizeof(ack));
+            } else if (!reliable && !replied && net_tx_len > 0u) {
                 wrt_wrap_and_tx(g_wifi_eth_tx, net_tx_len);
             }
             return ev;
         }
 
-        if (net_tx_len > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, net_tx_len);
+        if (net_tx_len > 0u) {
+            i32 rc = wrt_wrap_and_tx(g_wifi_eth_tx, net_tx_len);
+            /* Immediate REQUEST in response to an OFFER, or DISCOVER on NAK. */
+            if (rs_sta && before_dhcp != g_wifi_net.dhcp_state &&
+                g_wifi_net.dhcp_state != DHCP_ST_BOUND) {
+                g_wifi_net.dhcp_ms = now_ms;
+                g_sta_dhcp_requeue = rc < 0;
+#if defined(ARCH_XTENSA)
+                wrt_dhcp_submission(g_wifi_net.dhcp_state, rc);
+#endif
+            }
+        }
 
         if (ev == 3 && app_sock == (u32)g_wifi_app.comp_listen_sock) {
             g_wifi_comp_rx_len = 0u;
+            g_wifi_comp_discard = 0u;
         } else if (ev == 2) {
             u32 handled = 0u;
 #if !defined(ROLE_COMPANION)
@@ -1990,6 +2785,8 @@ rx_poll:;
                 wrt_fwfetch_closed(now_ms);
             } else if (app_sock == (u32)g_wifi_app.comp_listen_sock) {
                 g_wifi_comp_rx_len = 0u;
+                g_wifi_comp_discard = 0u;
+                wrt_comp_tx_clear();
                 i32 lsk = mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
                 g_wifi_app.comp_listen_sock = (u8)lsk;
             } else if (app_sock == (u32)g_wifi_app.ota_sock) {
@@ -2228,6 +3025,7 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
 #endif
 #if defined(ARCH_XTENSA)
         p = wcli_cp(p, " slp=", 5u); p = wcli_u32(p, g_wifi_ps_cnt);
+        p = wcli_cp(p, " txrst=", 7u); p = wcli_u32(p, g_s3_txq_resets);
 #endif
         if (g_wifi_init_err != 0) {
             p = wcli_cp(p, " err=", 5u);

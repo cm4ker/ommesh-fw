@@ -138,6 +138,10 @@ g_xt_irq12_arg: .space 4
 g_xt_irq13_fn:  .space 4            /* CPU IRQ 13 handler (RWBLE source 8) */
 g_xt_irq13_arg: .space 4
 g_xt_irq_cnt:   .space 4            /* Diagnostic: BLE IRQ count */
+    .globl g_xt_irq_rwble
+g_xt_irq_rwble: .space 4
+    .globl g_xt_irq_btbb
+g_xt_irq_btbb:  .space 4
 
     .section .iram0.text, "ax"
     .align 4
@@ -335,6 +339,10 @@ _xt_irq_dispatch_c:
     l32i    a6, a5, 0
     addi    a6, a6, 1
     s32i    a6, a5, 0
+    movi    a5, g_xt_irq_rwble
+    l32i    a6, a5, 0
+    addi    a6, a6, 1
+    s32i    a6, a5, 0
     movi    a5, g_xt_irq13_fn
     l32i    a8, a5, 0
     beqz    a8, 2f
@@ -345,6 +353,10 @@ _xt_irq_dispatch_c:
     /* CPU IRQ 12: BT_BB (peripheral source 5) */
     bbci    a4, 12, 3f
     movi    a5, g_xt_irq_cnt
+    l32i    a6, a5, 0
+    addi    a6, a6, 1
+    s32i    a6, a5, 0
+    movi    a5, g_xt_irq_btbb
     l32i    a6, a5, 0
     addi    a6, a6, 1
     s32i    a6, a5, 0

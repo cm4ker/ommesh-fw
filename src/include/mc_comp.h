@@ -1,5 +1,5 @@
 /* ============================================================================
- * MeshCore Freestanding C — Companion Protocol v14 Internal Header
+ * MeshCore Freestanding C вЂ” Companion Protocol v14 Internal Header
  * Shared structs, constants, state externs & helpers for comp_*.c.
  * ============================================================================ */
 #ifndef MC_COMP_H
@@ -229,6 +229,21 @@ extern u8 g_comp_ble_msg_sync_pending;
 u32  mc_companion_ui_pending_messages(void);
 void mc_companion_ui_mark_seen(void);
 u32  mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32));
+#endif
+#if defined(ARCH_XTENSA)
+/* The protocol core runs synchronously. Save only iterator state here:
+ * app version is also used to format incoming radio traffic outside dispatch. */
+typedef struct { u32 iter, since, max_ts, session; u8 owner; } McContactCursor;
+static inline void mc_companion_swap_contacts(McContactCursor *p) {
+    McContactCursor tmp = { g_comp_contact_iter, g_comp_contact_since, g_comp_contact_max_ts,
+                            g_comp_iter_session, g_comp_iter_owner };
+    g_comp_contact_iter = p->iter;
+    g_comp_contact_since = p->since;
+    g_comp_contact_max_ts = p->max_ts;
+    g_comp_iter_session = p->session;
+    g_comp_iter_owner = p->owner;
+    *p = tmp;
+}
 #endif
 void mc_companion_apply_flood_scope(Packet *pkt);
 u32  cmp_build_self_advert(NodeState *node, Packet *pkt, u32 flood, u32 automatic);
