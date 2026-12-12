@@ -2818,11 +2818,44 @@ static void test_sec20_issues_14_24(void) {
                 ip0 != ip1 && ip1 != ip2 && ip2 != ip3 && ip0 != ip3 && ip3 == 0x0023EFD8u,
                 "sntp_rotation");
     n = rptr_cmd("get mqtt.status");
-    expect_cond("#22: get mqtt.status includes wifi/ntp/iata/ommesh/pub",
+    expect_cond("#22: get mqtt.status includes wifi/ntp/iata/meshcoretel/ommesh/pub",
                 t_strfind((const char *)t_resp, n, "wifi:") >= 0 &&
                 t_strfind((const char *)t_resp, n, "ntp:") >= 0 &&
+                t_strfind((const char *)t_resp, n, "meshcoretel:") >= 0 &&
                 t_strfind((const char *)t_resp, n, "ommesh:") >= 0 &&
                 t_strfind((const char *)t_resp, n, "pub=") >= 0, "mqtt_status_fmt");
+    {
+        extern u32 mc_cli_get_mqtt_flags(void);
+        u32 saved_brk = g_rptr_mqtt_brokers;
+        rptr_cmd("set mqtt.iata OMS");
+        rptr_cmd("set mqtt.meshcoretel off");
+        rptr_cmd("set mqtt.ommesh on");
+        n = rptr_cmd("get mqtt.status");
+        expect_cond("mqtt.status: meshcoretel:off ommesh:wait",
+                    t_strfind((const char *)t_resp, n, "meshcoretel:off") >= 0 &&
+                    t_strfind((const char *)t_resp, n, "ommesh:wait") >= 0, "mct_off");
+        rptr_cmd("set mqtt.meshcoretel on");
+        n = rptr_cmd("get mqtt.status");
+        expect_cond("mqtt.status: meshcoretel:wait ommesh:wait",
+                    t_strfind((const char *)t_resp, n, "meshcoretel:wait") >= 0 &&
+                    t_strfind((const char *)t_resp, n, "ommesh:wait") >= 0, "mct_wait");
+        rptr_cmd("set mqtt.iata");
+        n = rptr_cmd("get mqtt.status");
+        expect_cond("mqtt.status: UNSET -> invalid iata",
+                    t_strfind((const char *)t_resp, n, "meshcoretel:invalid iata") >= 0 &&
+                    t_strfind((const char *)t_resp, n, "ommesh:invalid iata") >= 0, "mct_inv_iata");
+        rptr_cmd("set mqtt.iata OMS");
+        rptr_cmd("set mqtt.status off");
+        rptr_cmd("set mqtt.packets on");
+        rptr_cmd("set mqtt.tx off");
+        rptr_cmd("set mqtt.raw on");
+        expect_cond("mqtt flags bitmask matches CLI prefs",
+                    mc_cli_get_mqtt_flags() == 0x0Au, "mqtt_flags");
+        rptr_cmd("set mqtt.status on");
+        rptr_cmd("set mqtt.tx on");
+        rptr_cmd("set mqtt.raw off");
+        g_rptr_mqtt_brokers = saved_brk;
+    }
 
     /* --- Issues #23 & #24: radio.fem.rxgain live toggle on T096 & Heltec V4.3, rejected on V4.2 --- */
     t_node_r[NODE_OFF_BOARD_ID] = BOARD_T096;

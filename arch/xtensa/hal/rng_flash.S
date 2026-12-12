@@ -367,7 +367,10 @@ hal_read_batt_mv:
     l8ui    a6, a4, BCFG_OFF_BATT_POL
     l8ui    a8, a4, BCFG_OFF_BOARD_ID_RF
     movi    a9, BOARD_HELTEC_V3
+    beq     a8, a9, .Lbatt_apply_flip
+    movi    a9, BOARD_HELTEC_PAPER
     bne     a8, a9, .Lbatt_store_ctrl
+.Lbatt_apply_flip:
     movi    a8, g_batt_v3_pol_flip
     l32i    a8, a8, 0
     xor     a6, a6, a8
@@ -375,20 +378,39 @@ hal_read_batt_mv:
     s32i    a5, sp, 12
     s32i    a6, sp, 16
     movi    a8, 0
-    s32i    a8, sp, 24              /* sp+24 = tried_v3_flip (0) */
+    s32i    a8, sp, 24              /* sp+24 = tried_pol_flip (0) */
 
     /* On UART0 boards using GPIO19/20 (Heltec Paper), detach USB_SERIAL_JTAG PHY pads
-     * BEFORE toggling GPIO19 divider switch or sampling GPIO20 ADC2_CH9! */
+     * and override USB D+ pull-up (PAD_PULL_OVERRIDE=1, DP_PULLUP=0) BEFORE toggling
+     * GPIO19 divider switch or sampling GPIO20 ADC2_CH9! */
     l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE_RF
     beqz    a8, .Lbatt_en_ctrl
     l32i    a8, sp, 0
     movi    a9, 19
     bltu    a8, a9, .Lbatt_en_ctrl
+    /* Ensure USB_DEVICE APB clock (SYSTEM_PERIP_CLK_EN1 bit 10) is enabled */
+    movi    a8, SYSTEM_BASE_RF
+    l32i    a9, a8, 0x1C
+    movi    a10, (1 << 10)          /* USB_DEVICE_CLK_EN */
+    or      a9, a9, a10
+    s32i    a9, a8, 0x1C
+    memw
+    /* Clear USB_PAD_ENABLE(14) + DM/DP pulls(12:9) AND set PAD_PULL_OVERRIDE(8)
+     * (matches ESP-IDF gpio_ll_pullup_dis / rtcio_ll_pullup_disable for GPIO20 USB_DP) */
     movi    a8, USB_DEVICE_CONF0_RF
     l32i    a9, a8, 0
-    movi    a10, ~0x7E00            /* clear USB_PAD_ENABLE(14) + DP/DM pullup/pulldown(12:9) */
+    movi    a10, ~0x7E00
     and     a9, a9, a10
+    movi    a10, (1 << 8)           /* USB_SERIAL_JTAG_PAD_PULL_OVERRIDE */
+    or      a9, a9, a10
     s32i    a9, a8, 0
+    memw
+    /* Enable RTC_IO clock (IOMUX_CLK_EN bit 31) BEFORE writing RTC_IO_RTC_PAD19_REG */
+    movi    a8, SENS_SAR_BASE
+    l32i    a9, a8, 0x104
+    movi    a10, (1 << 31)          /* SENS_IOMUX_CLK_EN */
+    or      a9, a9, a10
+    s32i    a9, a8, 0x104
     memw
     /* Ensure GPIO19 RTC_PAD19 is digital (MUX_SEL=0, RUE=0, RDE=0) */
     movi    a8, RTC_IO_BASE + 0xD0
@@ -448,6 +470,9 @@ hal_read_batt_mv:
     ssl     a5
     sll     a8, a8
     s32i    a8, a4, 0x28            /* GPIO_ENABLE_W1TC */
+    movi    a4, RTC_IO_BASE
+    slli    a9, a8, 10              /* RTC_GPIO_ENABLE_W1TC[31:10] = 1 << (pin + 10) */
+    s32i    a9, a4, 0x14
     movi    a4, IO_MUX_BASE_RF + 4
     addx4   a4, a5, a4
     movi    a8, 0x00001000          /* MCU_SEL=1, IE=0, WPU=0, WPD=0 */
@@ -457,7 +482,7 @@ hal_read_batt_mv:
     l32i    a8, a4, 0
     movi    a9, (1 << 19)           /* MUX_SEL = 1 (RTC analog) */
     or      a8, a8, a9
-    movi    a9, ~((1 << 13) | (1 << 27) | (1 << 28)) /* FUN_IE=0, RUE=0, RDE=0 */
+    movi    a9, ~((1 << 13) | (3 << 17) | (1 << 27) | (1 << 28)) /* FUN_IE=0, FUN_SEL=0, RUE=0, RDE=0 */
     and     a8, a8, a9
     s32i    a8, a4, 0
     memw
@@ -536,6 +561,17 @@ hal_read_batt_mv:
     movi    a9, 0x80
     or      a8, a8, a9
     s32i    a8, a4, 0
+    /* Enable I2C_SAR_ADC analog bus (matches ESP-IDF regi2c_ctrl_ll_i2c_saradc_enable
+     * and hal_read_temp_dC): ANA_CONFIG_REG[18]=0, ANA_CONFIG2_REG[16]=1 */
+    movi    a4, 0x6000E044
+    l32i    a8, a4, 0
+    movi    a9, ~(1 << 18)
+    and     a8, a8, a9
+    s32i    a8, a4, 0
+    l32i    a8, a4, 4               /* ANA_CONFIG2_REG = 0x6000E048 */
+    movi    a9, (1 << 16)
+    or      a8, a8, a9
+    s32i    a8, a4, 4
     memw
     /* reg_base: 0 for SAR1 (regs 0,1,2), 3 for SAR2 (regs 3,4,5) */
     l32i    a6, sp, 20
@@ -563,6 +599,16 @@ hal_read_batt_mv:
     mov     a12, a7                 /* reg 0 (SAR1_LOW) or reg 3 (SAR2_LOW) */
     movi    a13, 7
     movi    a14, 0
+    callx8  a4
+    /* Ensure internal GND calibration switch is off (reg 7, bit 5 for SAR1 / bit 7 for SAR2) */
+    movi    a10, 0x69
+    movi    a11, 1
+    movi    a12, 7
+    movi    a13, 5
+    beqz    a6, 2f
+    movi    a13, 7
+2:  mov     a14, a13
+    movi    a15, 0
     callx8  a4
 
     /* 5. Configure SENS (0x60008800) for RTC SW ADC1/ADC2 oneshot @ 11dB attenuation */
@@ -625,21 +671,24 @@ hal_read_batt_mv:
 
 .Lbatt_sens_adc2:
     /* ADC2 SENS + APB_SARADC arbiter setup */
-    l32i    a8, a4, 0x24            /* SAR_READER2_CTRL |= SAR2_CLK_GATED(18) */
+    l32i    a8, a4, 0x24            /* SAR_READER2_CTRL: SAR2_CLK_GATED(18)=1, SAR2_DATA_INV(29)=0 */
+    movi    a9, ~(1 << 29)
+    and     a8, a8, a9
     movi    a9, (1 << 18)
     or      a8, a8, a9
     s32i    a8, a4, 0x24
-    l32i    a8, a4, 0x34            /* SAR_MEAS2_MUX |= SAR2_RTC_FORCE(31) */
-    movi    a9, 0x80000000
+    l32i    a8, a4, 0x34            /* SAR_MEAS2_MUX: SAR2_RTC_FORCE(31)=1 | PWDET_CCT(30:28)=4 */
+    movi    a9, 0x0FFFFFFF
+    and     a8, a8, a9
+    movi    a9, 0xC0000000
     or      a8, a8, a9
     s32i    a8, a4, 0x34
     l32i    a8, a4, 0x38            /* SAR_ATTEN2 */
     or      a8, a8, a10
     s32i    a8, a4, 0x38
     movi    a11, APB_SARADC_BASE
-    l32i    a8, a11, 0x38           /* APB_SARADC_ARB_CTRL |= RTC_FORCE(3) */
-    movi    a9, (1 << 3)
-    or      a8, a8, a9
+    /* Shield arbiter to RTC: FIX_PRI(12)|RTC_PRI=2(9:8)|APB_PRI=1(7:6)|GRANT_FORCE(5)|RTC_FORCE(3) */
+    movi    a8, 0x00001268
     s32i    a8, a11, 0x38
 
 .Lbatt_save_cal:
@@ -665,10 +714,15 @@ hal_read_batt_mv:
     addi    a13, a4, 0x0C
     j       .Lbatt_samp_go
 .Lbatt_ptr_adc2:
-    movi    a11, APB_SARADC_BASE
-    l32i    a8, a11, 0x38
-    movi    a9, (1 << 3)
+    /* Re-assert ADC2 RTC mux + shielded arbiter on every read (survives Wi-Fi/BLE init) */
+    l32i    a8, a4, 0x34
+    movi    a9, 0x0FFFFFFF
+    and     a8, a8, a9
+    movi    a9, 0xC0000000
     or      a8, a8, a9
+    s32i    a8, a4, 0x34
+    movi    a11, APB_SARADC_BASE
+    movi    a8, 0x00001268
     s32i    a8, a11, 0x38
     memw
     addi    a13, a4, 0x30
@@ -699,6 +753,11 @@ hal_read_batt_mv:
     bnez    a11, .Lbatt_wait_done
     j       .Lbatt_samp_err
 .Lbatt_got_s:
+    l32i    a9, sp, 20
+    beqz    a9, .Lbatt_acc_s
+    extui   a9, a8, 14, 2           /* ADC2 arbiter flag[15:14]: 0=valid */
+    bnez    a9, .Lbatt_samp_err
+.Lbatt_acc_s:
     extui   a8, a8, 0, 12
     add     a7, a7, a8
     s32i    a5, a13, 0              /* clear START */
@@ -820,12 +879,15 @@ hal_read_batt_mv:
     retw.n
 
 .Lbatt_try_flip:
-    /* Heltec V3.1 uses GPIO37 active-LOW (pol=0), V3.2 uses active-HIGH (pol=1).
-     * If reading is out of range on V3, flip polarity once and retry. */
+    /* Heltec V3.1 uses GPIO37 active-LOW (pol=0), V3.2 uses active-HIGH (pol=1);
+     * also allow one-shot polarity auto-flip on Heltec Paper (GPIO19). */
     movi    a4, g_board_cfg
     l8ui    a8, a4, BCFG_OFF_BOARD_ID_RF
     movi    a9, BOARD_HELTEC_V3
+    beq     a8, a9, .Lbatt_do_flip
+    movi    a9, BOARD_HELTEC_PAPER
     bne     a8, a9, .Lbatt_nom
+.Lbatt_do_flip:
     l32i    a8, sp, 24
     bnez    a8, .Lbatt_nom
     movi    a8, 1

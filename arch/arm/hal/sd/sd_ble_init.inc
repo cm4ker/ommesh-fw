@@ -3,6 +3,8 @@
  * ============================================================================ */
 
 /* _sd_memcpy(dst=r0, src=r1, len=r2) */
+    .section .text._sd_memcpy, "ax", %progbits
+    .balign 4
     .type _sd_memcpy, %function
     .thumb_func
 _sd_memcpy:
@@ -13,8 +15,11 @@ _sd_memcpy:
     subs    r2, r2, #1
     bne     1b
 2:  bx      lr
+    .size _sd_memcpy, . - _sd_memcpy
 
 /* _sd_memzero(dst=r0, len=r1) */
+    .section .text._sd_memzero, "ax", %progbits
+    .balign 4
     .type _sd_memzero, %function
     .thumb_func
 _sd_memzero:
@@ -25,8 +30,11 @@ _sd_memzero:
     subs    r1, r1, #1
     bne     1b
 2:  bx      lr
+    .size _sd_memzero, . - _sd_memzero
 
 /* _sd_rev_copy(dst=r0, src=r1, len=r2) — reverses byte order */
+    .section .text._sd_rev_copy, "ax", %progbits
+    .balign 4
     .type _sd_rev_copy, %function
     .thumb_func
 _sd_rev_copy:
@@ -38,8 +46,11 @@ _sd_rev_copy:
     subs    r2, r2, #1
     bne     1b
 2:  bx      lr
+    .size _sd_rev_copy, . - _sd_rev_copy
 
 /* _sd_cfg_set(id=r0, bytes_ptr=r1, len=r2) -> r0 (NRF_SUCCESS=0) */
+    .section .text._sd_cfg_set, "ax", %progbits
+    .balign 4
     .type _sd_cfg_set, %function
     .thumb_func
 _sd_cfg_set:
@@ -61,8 +72,12 @@ _sd_cfg_set:
     svc     #SVC_SD_BLE_CFG_SET
     add     sp, sp, #20
     pop     {r4-r6, pc}
+    .size _sd_cfg_set, . - _sd_cfg_set
+    .ltorg
 
 /* _sd_add_nus_char(svc_h=r0, vs_kind=r1, uuid16=r2, props=r3, [sp+0]=md_ptr, [sp+4]=cccd_ptr) -> val_handle or 0 */
+    .section .text._sd_add_nus_char, "ax", %progbits
+    .balign 4
     .type _sd_add_nus_char, %function
     .thumb_func
 _sd_add_nus_char:
@@ -114,8 +129,11 @@ _sd_add_nus_char:
     movne   r0, #0
     add     sp, sp, #68
     pop     {r4-r7, pc}
+    .size _sd_add_nus_char, . - _sd_add_nus_char
 
 /* _sd_gen_lesc_keypair() -> 1=ok, 0=err */
+    .section .text._sd_gen_lesc_keypair, "ax", %progbits
+    .balign 4
     .type _sd_gen_lesc_keypair, %function
     .thumb_func
 _sd_gen_lesc_keypair:
@@ -147,8 +165,12 @@ _sd_gen_lesc_keypair:
     movs    r0, #1
     add     sp, sp, #64
     pop     {r4, pc}
+    .size _sd_gen_lesc_keypair, . - _sd_gen_lesc_keypair
+    .ltorg
 
 /* _sd_start_advertising() -> r0 (0 = NRF_SUCCESS) */
+    .section .text._sd_start_advertising, "ax", %progbits
+    .balign 4
     .type _sd_start_advertising, %function
     .thumb_func
 _sd_start_advertising:
@@ -200,9 +222,13 @@ _sd_start_advertising:
     svc     #SVC_SD_GAP_ADV_START
 1:  add     sp, sp, #40
     pop     {r4, pc}
+    .size _sd_start_advertising, . - _sd_start_advertising
+    .ltorg
 
 /* Build UTF-8-safe truncated name "<pfx><node_name>" (<=29B) into sh_scan_buf+2,
  * set GAP device name & sh_scan_buf header -> returns name_len in r0 */
+    .section .text._sd_build_and_set_name, "ax", %progbits
+    .balign 4
     .type _sd_build_and_set_name, %function
     .thumb_func
 _sd_build_and_set_name:
@@ -276,6 +302,7 @@ _sd_build_and_set_name:
     mov     r0, r7
     add     sp, sp, #8
     pop     {r4-r7, pc}
+    .size _sd_build_and_set_name, . - _sd_build_and_set_name
 
     .ltorg
 
@@ -285,6 +312,8 @@ _sd_build_and_set_name:
  * ============================================================================ */
 
 /* _sd_bond_match_peer(bond_ptr=r0, addr7=r1) -> 1=match, 0=no */
+    .section .text._sd_bond_match_peer, "ax", %progbits
+    .balign 4
     .type _sd_bond_match_peer, %function
     .thumb_func
 _sd_bond_match_peer:
@@ -364,12 +393,16 @@ _sd_bond_match_peer:
     movs    r0, #0
     add     sp, sp, #212
     pop     {r4-r7, pc}
+    .size _sd_bond_match_peer, . - _sd_bond_match_peer
+    .ltorg
 
 /* ============================================================================
  * Public BLE API: Start, Stop, Set PIN, Update Name, Poll, Send/Recv Frames
  * ============================================================================ */
 
 /* void sd_ble_set_pin(u32 pin) — 0 = random screen passkey; 1..999999 = fixed PIN */
+    .section .text.sd_ble_set_pin, "ax", %progbits
+    .balign 4
     .global sd_ble_set_pin
     .type sd_ble_set_pin, %function
     .thumb_func
@@ -422,8 +455,11 @@ sd_ble_set_pin:
 3:  add     sp, sp, #16
     pop     {r4-r5, pc}
     .size sd_ble_set_pin, . - sd_ble_set_pin
+    .ltorg
 
 /* void sd_ble_update_name(const char *node_name, u32 is_ota) */
+    .section .text.sd_ble_update_name, "ax", %progbits
+    .balign 4
     .global sd_ble_update_name
     .type sd_ble_update_name, %function
     .thumb_func
@@ -454,9 +490,12 @@ sd_ble_update_name:
     bl      _sd_start_advertising
 2:  pop     {r4-r5, pc}
     .size sd_ble_update_name, . - sd_ble_update_name
+    .ltorg
 
 /* u32 sd_ble_start(const char *node_name=r0, u32 pin=r1, const u8 *bonds=r2, u32 bonds_len=r3, [sp+0]=is_ota)
  * Returns 1 if BLE started and advertising, 0 if SoftDevice absent/skipped. */
+    .section .text.sd_ble_start, "ax", %progbits
+    .balign 4
     .global sd_ble_start
     .type sd_ble_start, %function
     .thumb_func
@@ -713,8 +752,11 @@ sd_ble_start:
     add     sp, sp, #36
     pop     {r4-r9, pc}
     .size sd_ble_start, . - sd_ble_start
+    .ltorg
 
 /* Legacy 0-arg hook (starts OTA window with random PIN if called directly) */
+    .section .text.sd_ble_init_hook, "ax", %progbits
+    .balign 4
     .global sd_ble_init_hook
     .type sd_ble_init_hook, %function
     .thumb_func
@@ -731,8 +773,11 @@ sd_ble_init_hook:
     add     sp, sp, #8
     pop     {pc}
     .size sd_ble_init_hook, . - sd_ble_init_hook
+    .ltorg
 
 /* void sd_ble_stop() — disconnects active link and stops SoftDevice */
+    .section .text.sd_ble_stop, "ax", %progbits
+    .balign 4
     .global sd_ble_stop
     .type sd_ble_stop, %function
     .thumb_func

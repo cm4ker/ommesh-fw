@@ -54,9 +54,11 @@ void mc_cli_prefs_ensure_init(void) {
     g_cli_prefs.mqtt_status_cfg       = 1u;
     g_cli_prefs.mqtt_packets          = 1u;
     g_cli_prefs.mqtt_tx               = 1u;
+#if !defined(ROLE_COMPANION) && !(defined(ARCH_ARM) && defined(ROLE_REPEATER))
     if (g_rptr_mqtt_iata[0] == 0u) {
         memcpy(g_rptr_mqtt_iata, "UNSET", 6u);
     }
+#endif
 }
 
 bool mc_cli_is_valid_name(const u8 *s, u32 len) {
@@ -398,6 +400,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
 
+#if !defined(ROLE_COMPANION)
     /* tempradio <freq>,<bw>,<sf>,<cr>,<mins> (Repeater only) */
     if (!is_comp && (pfx = mc_str_starts(cmd, len, "tempradio ")) != 0u) {
         const u8 *f[5];
@@ -429,6 +432,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, " mins");
         return pos;
     }
+#endif
 
     /* get/set freq (set freq is serial-only on repeater) */
     if (mc_str_eq(cmd, len, "get freq")) {
@@ -436,6 +440,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         put_freq_mhz(resp, cap, &pos, node->radio.freq_hz);
         return pos;
     }
+#if !defined(ROLE_COMPANION)
     if (!is_comp && (pfx = mc_str_starts(cmd, len, "set freq ")) != 0u) {
         if (!serial) {
             mc_buf_puts(resp, cap, &pos, "unknown config: freq");
@@ -453,6 +458,10 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, "OK - reboot to apply");
         return pos;
     }
+#else
+    (void)serial;
+    (void)is_comp;
+#endif
 
     /* get/set tx */
     if (mc_str_eq(cmd, len, "get tx") || mc_str_starts(cmd, len, "get tx ") != 0u) {
@@ -764,6 +773,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
 
+#if !defined(ROLE_COMPANION)
     /* get/set dyncr (Repeater) */
     if (!is_comp && mc_str_eq(cmd, len, "get dyncr")) {
         mc_buf_puts(resp, cap, &pos, cp->dyncr ? "> on" : "> off");
@@ -774,6 +784,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, cp->dyncr ? "OK - dynamic coding rate on" : "OK - dynamic coding rate off");
         return pos;
     }
+#endif
 
     /* get/set batt.cutoff (off / 0, or 2.7-3.4V / 2700-3400mV; cannot exceed current battery) */
     if (mc_str_eq(cmd, len, "get batt.cutoff")) {
@@ -873,11 +884,13 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
 
+#if !defined(ROLE_COMPANION)
     /* get extra.sf */
     if (!is_comp && mc_str_eq(cmd, len, "get extra.sf")) {
         mc_buf_puts(resp, cap, &pos, "No extra SF configured");
         return pos;
     }
+#endif
 
     return 0u;
 }
@@ -936,6 +949,7 @@ u32 mc_cli_gps_ext(NodeState *node, u32 is_comp,
         return pos;
     }
 
+#if !defined(ROLE_COMPANION)
     /* gps interval [1..24] (meshcore-rs periodic GPS) */
     if (!is_comp && mc_str_eq(cmd, len, "gps interval")) {
         mc_buf_puts(resp, cap, &pos, "> ");
@@ -955,6 +969,10 @@ u32 mc_cli_gps_ext(NodeState *node, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, " h");
         return pos;
     }
+#else
+    (void)cp;
+    (void)is_comp;
+#endif
 
     return 0u;
 }

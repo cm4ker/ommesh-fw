@@ -283,6 +283,7 @@ i32  mc_wifi_rt_get_init_err(void);
 u32  mc_wifi_rt_get_init_fails(void);
 u32  mc_wifi_rt_is_active(void);
 void mc_wifi_rt_get_mqtt_info(u32 out5[5]);
+u32  mc_wifi_rt_get_mqtt_broker_state(u32 idx);
 u32  mc_wifi_rt_pick_sntp_ip(u32 attempt);
 void mc_wifi_rt_set_node(void *node);
 u32  mc_wifi_rt_is_awake(void);

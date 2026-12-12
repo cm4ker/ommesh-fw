@@ -328,23 +328,33 @@ _XTENSA_DISASM_VERIFIED: set[tuple[int, int, int]] = set()
 
 def verify_xtensa_disasm(board: str, role: str):
     objdump = toolchain.XTENSA_OBJDUMP
-    obj_root = ROOT / "build" / f"{board}-{role}" / "obj"
+    build_dir = ROOT / "build" / f"{board}-{role}"
+    obj_root = build_dir / "obj"
+    ltrans_dir = build_dir / "ltrans"
     use_cache = toolchain.is_cache_enabled()
-    for obj in sorted(obj_root.rglob("*.o")):
+
+    objs = sorted(obj_root.rglob("*.o"))
+    if ltrans_dir.is_dir():
+        ltrans_objs = sorted(ltrans_dir.glob("*.ltrans*.o"))
+        assert ltrans_objs, f"{ltrans_dir}: expected Xtensa LTO .ltrans*.o artifacts for opcode verification"
+        objs.extend(ltrans_objs)
+
+    for obj in objs:
+        is_ltrans = obj.parent == ltrans_dir
         st = obj.stat()
         sig = (st.st_ino, st.st_size, st.st_mtime_ns)
-        if use_cache and sig in _XTENSA_DISASM_VERIFIED:
+        if use_cache and not is_ltrans and sig in _XTENSA_DISASM_VERIFIED:
             continue
         res = subprocess.run(
             [str(objdump), "-d", str(obj)],
             capture_output=True, text=True,
         )
-        bad = re.findall(r"\t(muluh|mulsh|quou|remu)\b", res.stdout)
+        bad = re.findall(r"\t(muluh|mulsh|quou|remu|salt|saltu)\b", res.stdout)
         assert not bad, f"{obj}: forbidden Xtensa opcodes found: {set(bad)}"
         if obj.name == "mem.o":
             calls = re.findall(r"\t(call(?:0|4|8|12|x0|x4|x8|x12))\b", res.stdout)
             assert not calls, f"{obj}: unexpected call instruction in freestanding runtime primitive: {set(calls)}"
-        if use_cache:
+        if use_cache and not is_ltrans:
             _XTENSA_DISASM_VERIFIED.add(sig)
 
 
@@ -361,6 +371,11 @@ def verify_installer(board: str, expected_base: int, quiet: bool = False):
     return t, d, b, len(data), f"ARM @0x{expected_base:X} ({len(data)}B / 12KB OK)"
 
 
+# Core symbols guaranteed to survive full LTO on every board+role:
+# pure-ASM crypto primitives + multi-caller Phase 2 dispatch entry points.
+# Single-caller C helpers (mc_zlib_inflate_stream, mc_release_verify_envelope,
+# mc_inplace_build_plan, mc_gps_parse_nmea, mc_ui_render) are legally internalized
+# and inlined by LTO (and verified directly by all 33 QEMU suites).
 REQUIRED_LIVE_SYMBOLS = (
     "mc_sha256",
     "mc_aes128_encrypt_block",
@@ -368,20 +383,20 @@ REQUIRED_LIVE_SYMBOLS = (
     "mc_ed25519_verify",
     "mc_ed25519_key_exchange",
     "mc_ota_handle_req",
-    "mc_zlib_inflate_stream",
-    "mc_release_verify_envelope",
-    "mc_inplace_build_plan",
     "mc_p256_ecdh",
-    "mc_ble_handle_att",
-    "mc_ble_handle_smp",
     "mc_mcep_handle_cmd",
     "mc_timesync_verify_token",
-    "mc_gps_parse_nmea",
-    "mc_ui_render",
+)
+
+# ESP32-C6 / ESP32-S3 use our freestanding ATT/SMP stack called from ASM BLE HAL;
+# ARM nRF52840 firmware uses Nordic SoftDevice S140 for ATT/SMP instead.
+REQUIRED_ESP_BLE_SYMBOLS = (
+    "mc_ble_handle_att",
+    "mc_ble_handle_smp",
 )
 
 
-def verify_live_symbols(arch: str, elf_path: Path):
+def verify_live_symbols(arch: str, elf_path: Path, board: str = "", role: str = ""):
     nm_tool = toolchain.XTENSA_NM if arch == "xtensa" else toolchain.LLVM_NM
     res = subprocess.run([str(nm_tool), "--defined-only", str(elf_path)], capture_output=True, text=True, check=True)
     defined = set()
@@ -389,7 +404,10 @@ def verify_live_symbols(arch: str, elf_path: Path):
         parts = line.split()
         if len(parts) >= 3:
             defined.add(parts[2])
-    missing = [s for s in REQUIRED_LIVE_SYMBOLS if s not in defined]
+    expected = list(REQUIRED_LIVE_SYMBOLS)
+    if arch in ("rv32", "xtensa"):
+        expected.extend(REQUIRED_ESP_BLE_SYMBOLS)
+    missing = [s for s in expected if s not in defined]
     assert not missing, f"{elf_path}: missing live Phase 2 symbols (GC'd?): {missing}"
 
 
@@ -404,7 +422,7 @@ def _build_and_verify_board(board: str, role: str, cfg, quiet: bool = False):
     arch = cfg["arch"]
     toolchain.build_board(board, role, quiet=quiet)
     elf = ROOT / "dist" / f"{board}-{role}.elf"
-    verify_live_symbols(arch, elf)
+    verify_live_symbols(arch, elf, board=board, role=role)
     text_b, data_b, bss_b = parse_size(arch, elf)
     if cfg["pkg"] == "uf2":
         uf2 = ROOT / "dist" / f"{board}-{role}.uf2"

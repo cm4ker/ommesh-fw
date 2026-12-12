@@ -3,6 +3,8 @@
  * ============================================================================ */
 
 /* Internal: enqueue incoming NUS RX frame (ptr=r0, len=r1) */
+    .section .text._ble_rxq_push, "ax", %progbits
+    .balign 4
     .type _ble_rxq_push, %function
     .thumb_func
 _ble_rxq_push:
@@ -48,8 +50,12 @@ _ble_rxq_push:
     adds    r0, r6, #4
     bl      _sd_memcpy
 2:  pop     {r4-r6, pc}
+    .size _ble_rxq_push, . - _ble_rxq_push
+    .ltorg
 
 /* u32 sd_ble_recv_frame(u8 *out_buf=r0, u32 max_len=r1) -> u32 len (0 if empty) */
+    .section .text.sd_ble_recv_frame, "ax", %progbits
+    .balign 4
     .global sd_ble_recv_frame
     .type sd_ble_recv_frame, %function
     .thumb_func
@@ -84,8 +90,11 @@ sd_ble_recv_frame:
 2:  movs    r0, #0
     pop     {r4-r6, pc}
     .size sd_ble_recv_frame, . - sd_ble_recv_frame
+    .ltorg
 
 /* Internal: drain queued TX notifications via SD_BLE_GATTS_HVX */
+    .section .text._ble_txq_drain, "ax", %progbits
+    .balign 4
     .type _ble_txq_drain, %function
     .thumb_func
 _ble_txq_drain:
@@ -157,8 +166,12 @@ _ble_txq_drain:
 .Lbtd_done:
     add     sp, sp, #24
     pop     {r4-r7, pc}
+    .size _ble_txq_drain, . - _ble_txq_drain
+    .ltorg
 
 /* u32 sd_ble_send_frame(const u8 *buf=r0, u32 len=r1) -> 1=queued, 0=dropped */
+    .section .text.sd_ble_send_frame, "ax", %progbits
+    .balign 4
     .global sd_ble_send_frame
     .type sd_ble_send_frame, %function
     .thumb_func
@@ -201,12 +214,15 @@ sd_ble_send_frame:
 2:  movs    r0, #0
     pop     {r4-r6, pc}
     .size sd_ble_send_frame, . - sd_ble_send_frame
+    .ltorg
 
 #if defined(ROLE_COMPANION)
 #include "sd_ble_alert_notify.inc"
 #endif
 
 /* u32 sd_ble_tx_has_room() -> 1 if TX queue has room (or BLE disconnected), 0 if full */
+    .section .text.sd_ble_tx_has_room, "ax", %progbits
+    .balign 4
     .global sd_ble_tx_has_room
     .type sd_ble_tx_has_room, %function
     .thumb_func
@@ -224,8 +240,11 @@ sd_ble_tx_has_room:
 2:  movs    r0, #0
     bx      lr
     .size sd_ble_tx_has_room, . - sd_ble_tx_has_room
+    .ltorg
 
 /* u32 sd_ble_is_connected() -> 0 or 1 */
+    .section .text.sd_ble_is_connected, "ax", %progbits
+    .balign 4
     .global sd_ble_is_connected
     .type sd_ble_is_connected, %function
     .thumb_func
@@ -234,8 +253,11 @@ sd_ble_is_connected:
     ldr     r0, [r0]
     bx      lr
     .size sd_ble_is_connected, . - sd_ble_is_connected
+    .ltorg
 
 /* u32 sd_ble_take_bonds_dirty(const u8 **out_ptr=r0) -> byte_len (0 if clean) */
+    .section .text.sd_ble_take_bonds_dirty, "ax", %progbits
+    .balign 4
     .global sd_ble_take_bonds_dirty
     .type sd_ble_take_bonds_dirty, %function
     .thumb_func
@@ -256,8 +278,11 @@ sd_ble_take_bonds_dirty:
 1:  movs    r0, #0
     bx      lr
     .size sd_ble_take_bonds_dirty, . - sd_ble_take_bonds_dirty
+    .ltorg
 
 /* void sd_ble_poll(u32 now_ms=r0) — drains SoC events, BLE events, and TX notifications */
+    .section .text.sd_ble_poll, "ax", %progbits
+    .balign 4
     .global sd_ble_poll
     .type sd_ble_poll, %function
     .thumb_func
@@ -822,3 +847,4 @@ sd_ble_poll:
     add     sp, sp, #112
     pop     {r4-r10, pc}
     .size sd_ble_poll, . - sd_ble_poll
+    .ltorg

@@ -52,8 +52,12 @@ sd_ble_try_notify:
 2:  movs    r0, #0
     bx      lr
     .size sd_ble_try_notify, . - sd_ble_try_notify
+    .ltorg
+    .popsection
 
 /* An unauthenticated connection is still a live physical BLE link. */
+    .pushsection .text.sd_ble_alert_has_link, "ax", %progbits
+    .balign 4
     .global sd_ble_alert_has_link
     .type sd_ble_alert_has_link, %function
     .thumb_func

@@ -98,7 +98,12 @@ extern void mc_wifi_rt_set_node(void *node);
 extern i32  mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta);
 extern void mc_wifi_rt_mqtt_request_status(void);
 extern void mc_wifi_rt_set_noise_floor(i32 nf);
+extern void mc_wifi_rt_get_mqtt_info(u32 out5[5]);
+extern u32  mc_wifi_rt_get_mqtt_broker_state(u32 idx);
 extern u32  g_wifi_mqtt_pub_cnt;
+u32         g_rptr_mqtt_brokers = 0x08u;
+static u32  g_test_mqtt_flags = 0x07u;
+u32         mc_cli_get_mqtt_flags(void) { return g_test_mqtt_flags; }
 extern u32  mc_mqtt_format_topic(const u8 *iata, const u8 *pub32, const u8 *leaf, u8 *out, u32 cap);
 extern u32  mc_mqtt_format_packet_json(const u8 *node, const u8 *raw, u32 raw_len, u32 rx_meta, u8 *out, u32 cap);
 extern u32  mc_mqtt_format_status_json(const u8 *node, const u8 *model, i32 nf, u32 online, u8 *out, u32 cap);
@@ -1026,6 +1031,179 @@ static void test_wifi_apps(void) {
         mc_wifi_rt_poll(14800u);
         CHECK_EQ(g_hal_tx_qn, 1u, "MQTT reconnects with fresh TCP SYN after backoff");
         t_pass("Wi-Fi Runtime End-to-End MQTT Publisher + TCP ARQ Retransmit Loopback");
+
+        /* 10. Dual-Broker MQTT (meshcoretel.ru DNS + plain meshcore/meshcore auth + concurrent fan-out) */
+        g_rptr_mqtt_brokers = 0x00u; /* cleanly close prior ommesh socket */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(15000u);
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 0u, "Dual-MQTT: ommesh closed when disabled");
+
+        mc_net_init(ap_net, ap_mac, 1);
+        i32 brk_om  = mc_tcp_listen(ap_net, TCP_PORT_MQTT, TCP_ROLE_MQTT1);
+        i32 brk_mct = mc_tcp_listen(ap_net, TCP_PORT_MQTT, TCP_ROLE_MQTT0);
+        CHECK(brk_om >= 0 && brk_mct >= 0, "Dual-MQTT: two mock :1883 listeners ready");
+
+        /* Enable both meshcoretel (0x01) + ommesh (0x08) */
+        g_rptr_mqtt_brokers = 0x09u;
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(15100u);
+        CHECK_EQ(g_hal_tx_qn, 2u, "Dual-MQTT: sent ommesh SYN + meshcoretel.ru DNS query");
+        CHECK_EQ(mc_wifi_rt_timefetch_online(), 1u, "Dual-MQTT: nw.ommesh.ru IP preserved during meshcoretel DNS");
+
+        /* Frame 0: ommesh SYN; Frame 1: UDP DNS query for meshcoretel.ru */
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        tx_l = 0; app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15105u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        CHECK_EQ(tx_l, 54u, "Dual-MQTT: ommesh SYN|ACK built");
+        u32 om_srv_sk = app_sk;
+
+        static u8 mct_dns_q[128] ALIGN4;
+        i32 dns_el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[1], g_hal_tx_ql[1], mct_dns_q, sizeof(mct_dns_q));
+        CHECK(dns_el > 60 && mct_dns_q[23] == 17u, "Dual-MQTT: frame 1 is UDP DNS query");
+        CHECK(t_strfind((const char *)mct_dns_q + 54, (u32)dns_el - 54u, "meshcoretel") >= 0,
+              "Dual-MQTT: DNS QNAME contains meshcoretel");
+
+        /* Feed ommesh SYN|ACK -> ACK -> CONNECT -> CONNACK -> status */
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(15110u);
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15115u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(15120u); /* ommesh CONNECT */
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15125u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        CHECK(app_l > 400u && t_strfind((const char *)mq_rx_app, app_l, "mqtt_ommesh-") >= 0,
+              "Dual-MQTT: ommesh sent JWT CONNECT");
+        u32 om_ca = mc_tcp_send(ap_net, om_srv_sk, connack, 4, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, om_ca, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(15130u);
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 3u, "Dual-MQTT: ommesh state == UP (3)");
+        /* Drain ommesh initial status & ACK it */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(15140u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "Dual-MQTT: ommesh published online status");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        tx_l = 0; app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15145u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(15150u);
+
+        /* Reply to meshcoretel.ru DNS query with A record 192.168.4.1 */
+        u8 mct_dns_rsp[64];
+        memset(mct_dns_rsp, 0, sizeof(mct_dns_rsp));
+        mct_dns_rsp[0] = mct_dns_q[42]; mct_dns_rsp[1] = mct_dns_q[43];
+        mct_dns_rsp[2] = 0x81; mct_dns_rsp[3] = 0x80;
+        mct_dns_rsp[5] = 1; mct_dns_rsp[7] = 1;
+        u32 mqsec = (u32)dns_el - 54u;
+        memcpy(mct_dns_rsp + 12u, mct_dns_q + 54u, mqsec);
+        u32 maoff = 12u + mqsec;
+        mct_dns_rsp[maoff + 0] = 0xC0; mct_dns_rsp[maoff + 1] = 0x0C;
+        mct_dns_rsp[maoff + 3] = 1;    mct_dns_rsp[maoff + 5] = 1;
+        mct_dns_rsp[maoff + 11] = 4;
+        mct_dns_rsp[maoff + 12] = 192; mct_dns_rsp[maoff + 13] = 168;
+        mct_dns_rsp[maoff + 14] = 4;   mct_dns_rsp[maoff + 15] = 1;
+        u32 mct_dns_eth = mc_net_build_udp(ap_net, sta_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001u,
+                                           mct_dns_rsp, maoff + 16u, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, mct_dns_eth, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(15160u);
+
+        /* Next poll consumes DNS reply, restores nw.ommesh.ru IP, and dials meshcoretel TCP SYN */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(15170u);
+        CHECK_EQ(rd_le32(g_wifi_net + NET_OFF_DNS_RESULT), 0x0104A8C0u, "Dual-MQTT: DNS result restored after meshcoretel lookup");
+        CHECK_EQ(g_hal_tx_qn, 1u, "Dual-MQTT: meshcoretel dialed TCP SYN");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        tx_l = 0; app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15175u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        CHECK_EQ(tx_l, 54u, "Dual-MQTT: meshcoretel SYN|ACK built");
+        u32 mct_srv_sk = app_sk;
+        CHECK(mct_srv_sk != om_srv_sk, "Dual-MQTT: meshcoretel uses distinct TCP socket from ommesh");
+
+        /* Feed meshcoretel SYN|ACK -> ACK -> plain CONNECT (mqtt_meshcoretel- + meshcore/meshcore) */
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(15180u);
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15185u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(15190u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "Dual-MQTT: meshcoretel sent MQTT CONNECT");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15195u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        CHECK(app_l > 40u && app_l < 120u && mq_rx_app[0] == 0x10u, "Dual-MQTT: meshcoretel CONNECT is compact plain auth");
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "mqtt_meshcoretel-") >= 0, "Dual-MQTT: meshcoretel client_id");
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "meshcore") >= 0, "Dual-MQTT: meshcoretel user/pass");
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "v1_") < 0, "Dual-MQTT: meshcoretel does NOT use v1_ JWT");
+
+        /* Feed meshcoretel CONNACK -> both brokers UP! */
+        u32 mct_ca = mc_tcp_send(ap_net, mct_srv_sk, connack, 4, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, mct_ca, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(15200u);
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(0u), 3u, "Dual-MQTT: meshcoretel state == UP (3)");
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 3u, "Dual-MQTT: ommesh still UP (3)");
+        u32 minfo[5];
+        mc_wifi_rt_get_mqtt_info(minfo);
+        CHECK_EQ(minfo[0], 1u, "Dual-MQTT: info wifi==1");
+        CHECK_EQ(minfo[1], 1u, "Dual-MQTT: info ntp==1");
+        CHECK_EQ(minfo[2], 3u, "Dual-MQTT: info ommesh==3");
+        CHECK_EQ(minfo[4], 1u, "Dual-MQTT: info dns==1 (both resolved)");
+
+        /* Drain meshcoretel auto-status & ACK it */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(15210u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "Dual-MQTT: meshcoretel published online status");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        tx_l = 0; app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15215u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        CHECK(app_l > 300u && mq_rx_app[0] == 0x33u && t_strfind((const char *)mq_rx_app, app_l, "/status") >= 0,
+              "Dual-MQTT: meshcoretel status QoS1+Retain");
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(15220u);
+
+        /* Push 1 LoRa RX packet -> BOTH ommesh AND meshcoretel must publish it! */
+        const u8 raw_dual[4] = { 0x11, 0xAA, 0xBB, 0xCC };
+        u32 pub_before = g_wifi_mqtt_pub_cnt;
+        CHECK_EQ((u32)mc_wifi_rt_mqtt_push(raw_dual, 4, rx_meta), 1u, "Dual-MQTT: LoRa RX queued once");
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(15300u);
+        CHECK_EQ(g_hal_tx_qn, 2u, "Dual-MQTT: fan-out sent packet to BOTH brokers");
+        CHECK_EQ(g_wifi_mqtt_pub_cnt, pub_before + 2u, "Dual-MQTT: pub_cnt incremented by 2");
+        u32 seen_om_pkt = 0u, seen_mct_pkt = 0u;
+        for (u32 qi = 0u; qi < 2u; qi++) {
+            el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[qi], g_hal_tx_ql[qi], eth_tmp, sizeof(eth_tmp));
+            tx_l = 0; app_l = 0;
+            mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15305u + qi, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+            CHECK(mq_rx_app[0] == 0x32u && t_strfind((const char *)mq_rx_app, app_l, "\"raw\":\"11AABBCC\"") >= 0,
+                  "Dual-MQTT: broker received exact packet payload");
+            if (app_sk == om_srv_sk)  seen_om_pkt  = 1u;
+            if (app_sk == mct_srv_sk) seen_mct_pkt = 1u;
+        }
+        CHECK(seen_om_pkt && seen_mct_pkt, "Dual-MQTT: BOTH ommesh and meshcoretel sockets received packet");
+
+        /* Preference gating: mqtt_tx=0 blocks TX (bit 16) while allowing RX; mqtt_packets=0 blocks all */
+        g_test_mqtt_flags = 0x03u; /* status=1, packets=1, tx=0 */
+        CHECK_EQ((u32)mc_wifi_rt_mqtt_push(raw_dual, 4, (1u << 16)), 0u, "Dual-MQTT: mqtt.tx=off blocks TX push");
+        CHECK_EQ((u32)mc_wifi_rt_mqtt_push(raw_dual, 4, rx_meta), 1u, "Dual-MQTT: mqtt.tx=off allows RX push");
+        g_test_mqtt_flags = 0x01u; /* status=1, packets=0, tx=0 */
+        CHECK_EQ((u32)mc_wifi_rt_mqtt_push(raw_dual, 4, rx_meta), 0u, "Dual-MQTT: mqtt.packets=off blocks RX push");
+        g_test_mqtt_flags = 0x07u;
+
+        /* Disabling ommesh drops ONLY ommesh while meshcoretel stays UP */
+        g_rptr_mqtt_brokers = 0x01u;
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(15400u);
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 0u, "Dual-MQTT: disabling ommesh drops ommesh");
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(0u), 3u, "Dual-MQTT: meshcoretel stays UP independently");
+        g_rptr_mqtt_brokers = 0x08u;
+        t_pass("Dual-Broker MQTT (meshcoretel.ru DNS + plain auth + dual fan-out + prefs gating)");
     }
 
     /* 7. WPA2 DEAUTH recovery from stuck EAPOL_M3 (st=5) + Group Key Rekey (GM2=0x0302) */

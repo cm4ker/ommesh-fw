@@ -680,6 +680,7 @@ char *ui_fmt_msg_ts(char *p, const NodeState *node, u32 msg_ts) {
 }
 
 u32 ui_get_msg(u32 age_idx, const char **out_from, const char **out_text, u32 *out_ts) {
+#if !defined(ROLE_REPEATER)
     u32 *cnt_p = (u32 *)mc_weak_ptr((void *)&g_ui_msg_count);
     u8  *ring  = (u8 *)mc_weak_ptr((void *)g_ui_msg_ring);
     if (cnt_p && ring) {
@@ -705,12 +706,17 @@ u32 ui_get_msg(u32 age_idx, const char **out_from, const char **out_text, u32 *o
     *out_from = lfrm ? (const char *)lfrm : "";
     *out_ts = lts ? *lts : 0u;
     return 1;
+#else
+    (void)age_idx; (void)out_from; (void)out_text; (void)out_ts;
+    return 0;
+#endif
 }
 
 void ui_fmt_nbr_entry(const NodeState *node, u32 idx, char *buf_l, char *buf_r, u32 wide) {
     const u8 *nbr = (const u8 *)&node->neighbors[idx];
     const char *name = NULL;
 
+#if !defined(ROLE_REPEATER)
     u32 *ccnt_p = (u32 *)mc_weak_ptr((void *)&g_comp_contact_cnt);
     u8  *carr   = (u8 *)mc_weak_ptr((void *)g_comp_contacts);
     if (ccnt_p && carr) {
@@ -724,6 +730,7 @@ void ui_fmt_nbr_entry(const NodeState *node, u32 idx, char *buf_l, char *buf_r, 
             }
         }
     }
+#endif
     if (!name && nbr[40] != 0) name = (const char *)(nbr + 40);
 
     if (name) {
@@ -843,6 +850,7 @@ const char *ui_ota_info(u32 ota_state, u32 *done_out, u32 *total_out, const char
 }
 
 u32 ui_ota_chk_info(const char **out_top, const char **out_left, const char **out_right) {
+#if !defined(ROLE_REPEATER)
     const u8 *cp = (const u8 *)mc_weak_ptr((void *)&g_ui_ota_chk);
     u8 chk = cp ? *cp : 0u;
     const u8 *sp = (const u8 *)mc_weak_ptr((void *)g_ui_ota_src);
@@ -910,11 +918,19 @@ u32 ui_ota_chk_info(const char **out_top, const char **out_left, const char **ou
             *out_right = NULL;
             return 1;
     }
+#else
+    *out_top = "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9";
+    *out_left = NULL;
+    *out_right = NULL;
+    return 1;
+#endif
 }
 
 const char *ui_adv_comp_sub(void) {
+#if !defined(ROLE_REPEATER)
     const u8 *fp = (const u8 *)mc_weak_ptr((void *)&g_ui_adv_feedback);
     if (fp && *fp != 0) return "\xD0\x9E\xD1\x82\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xBE!"; /* Отправлено! */
+#endif
     return "0 \xD1\x85\xD0\xBE\xD0\xBF\xD0\xBE\xD0\xB2"; /* 0 хопов */
 }
 
@@ -942,12 +958,18 @@ const char *ui_resolve_title(const NodeState *node, u32 is_comp, u32 page_idx) {
     if (page_idx == UI_PAGE_BLE_PIN)    return "Bluetooth \xC2\xB7 PIN";
     if (page_idx == UI_PAGE_OTA_STATUS) return "\xD0\x9E\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\x9F\xD0\x9E";
     if (page_idx == 0 && node->node_name[0] != '\0') return (const char *)node->node_name;
+#if !defined(ROLE_REPEATER)
     if (is_comp) {
         return (page_idx < UI_COMP_PAGES) ? k_ui_comp_titles[page_idx]
                                           : "\xD0\x9E\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\x9F\xD0\x9E";
     }
+#endif
+#if !defined(ROLE_COMPANION)
     return (page_idx < UI_RPTR_PAGES) ? k_ui_rptr_titles[page_idx]
                                       : "\xD0\x9E\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\x9F\xD0\x9E";
+#else
+    return "\xD0\x9E\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\x9F\xD0\x9E";
+#endif
 }
 
 void ui_fmt_home_clock(char *dst, const NodeState *node) {
@@ -958,8 +980,12 @@ void ui_fmt_home_clock(char *dst, const NodeState *node) {
 
     u32 tod = 0;
     mc_udivmod32(rtc, 86400u, &tod);
+#if !defined(ROLE_REPEATER)
     const i32 *tzp = (const i32 *)mc_weak_ptr((void *)&g_comp_tz_sec);
     i32 t = (i32)tod + (tzp ? *tzp : 0);
+#else
+    i32 t = (i32)tod;
+#endif
     if (t < 0) t += 86400;
     if (t >= 86400) t -= 86400;
 

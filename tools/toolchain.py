@@ -365,7 +365,7 @@ def _cached_compile_or_asm(
         _materialize_obj(cached_obj, obj)
 
 
-def compile_c(arch: str, src: Path, obj: Path, defines=None, firmware: bool = False):
+def compile_c(arch: str, src: Path, obj: Path, defines=None, firmware: bool = False, lto: bool = False):
     """Compile a freestanding C source (shared firmware in src/ or QEMU test harness)."""
     inc_dirs = (
         [ROOT / "src" / "include", ROOT / "include"]
@@ -390,24 +390,37 @@ def compile_c(arch: str, src: Path, obj: Path, defines=None, firmware: bool = Fa
     if not firmware:
         # Keep existing test harnesses warning-quiet.
         common_flags = [f for f in common_flags if not f.startswith("-W")]
+    # Keep src/runtime/*.c (memcpy/memset/__aeabi_*) native (non-LTO) so LTO never
+    # internalizes/GCs runtime primitives before backend intrinsic lowering.
+    is_runtime = "runtime" in src.parts
+    use_lto = lto and not is_runtime
     if arch == "arm":
         tool = LLVM_CLANG
         arch_flags = ["--target=thumbv7em-none-eabihf", "-mcpu=cortex-m4", "-mthumb"]
+        if use_lto:
+            arch_flags += ["-flto", "-fmerge-all-constants"]
     elif arch == "rv32":
         tool = LLVM_CLANG
         arch_flags = ["--target=riscv32-unknown-none-elf", "-march=rv32imac", "-mabi=ilp32"]
+        if lto:
+            arch_flags += ["-msave-restore", "-fmerge-all-constants"]
+        if use_lto:
+            arch_flags += ["-flto"]
     elif arch == "xtensa":
         # Use LX6 (esp32) GCC so compiler never emits ESP32-S3-only opcodes
         # (e.g. salt/saltu) absent on qemu-xtensa dc232b.
         tool = XTENSA_ESP32_GCC
         arch_flags = []
+        if use_lto:
+            arch_flags += ["-flto", "-flto-partition=one", "-fconserve-stack", "-finline-limit=0"]
     else:
         raise ValueError(f"Unknown arch: {arch}")
 
     all_flags = [*arch_flags, *common_flags]
     def_args = [f"-D{d}" for d in def_list]
+    cache_kind = "cc_lto" if use_lto else ("cc_fw" if firmware else "cc")
     _cached_compile_or_asm(
-        "cc_fw" if firmware else "cc",
+        cache_kind,
         arch,
         tool,
         all_flags,
@@ -471,26 +484,77 @@ def assemble(arch: str, src: Path, obj: Path, defines=None):
     )
 
 
-def link_elf(arch: str, objs, elf: Path, ld_script: Path = None, entry: str = None):
+def link_elf(
+    arch: str,
+    objs,
+    elf: Path,
+    ld_script: Path = None,
+    entry: str = None,
+    firmware: bool = False,
+    lto: bool = False,
+    ltrans_dir: Path = None,
+):
     elf.parent.mkdir(parents=True, exist_ok=True)
     ld_common = ROOT / "boards" / "common"
     if arch in ("arm", "rv32"):
         cmd = [LD_LLD, "--gc-sections"]
+        if firmware or lto:
+            cmd += ["-O2", "--icf=safe"]
+        if arch == "rv32" and firmware:
+            # Firmware startup.S initializes gp to __global_pointer$; QEMU crt0_rv32.S does not.
+            cmd += ["--relax-gp"]
         if ld_script:
             cmd += [f"-L{ld_common}", "-T", ld_script]
         if entry:
             cmd += ["-e", entry]
         cmd += [*objs, "-o", elf]
+        run(cmd)
     elif arch == "xtensa":
-        cmd = [XTENSA_LD, "--gc-sections"]
-        if ld_script:
-            cmd += [f"-L{ld_common}", "-T", ld_script]
-        if entry:
-            cmd += ["-e", entry]
-        cmd += [*objs, "-o", elf]
+        if lto:
+            link_out = elf
+            if ltrans_dir is not None:
+                if ltrans_dir.exists():
+                    shutil.rmtree(ltrans_dir)
+                ltrans_dir.mkdir(parents=True, exist_ok=True)
+                # Keep -save-temps=obj LTO artifacts (.ltrans*.o) inside build/<board>-<role>/ltrans/
+                # so dist/ stays clean and verify_xtensa_disasm can inspect all LTO machine code.
+                link_out = ltrans_dir / elf.name
+            cmd = [
+                XTENSA_ESP32_GCC,
+                "-ffreestanding",
+                "-nostdlib",
+                "-nostartfiles",
+                "-fno-builtin",
+                "-fno-stack-protector",
+                "-Os",
+                "-flto",
+                "-flto-partition=one",
+                "-fconserve-stack",
+                "-finline-limit=0",
+            ]
+            if ltrans_dir is not None:
+                cmd += ["-save-temps=obj"]
+            cmd += ["-Wl,--gc-sections", "-Wl,--sort-section=alignment"]
+            if ld_script:
+                cmd += [f"-Wl,-L{ld_common}", f"-Wl,-T{ld_script}"]
+            if entry:
+                cmd += [f"-Wl,-e,{entry}"]
+            cmd += [*objs, "-o", link_out]
+            run(cmd, cwd=ltrans_dir)
+            if link_out != elf:
+                shutil.copy2(link_out, elf)
+        else:
+            cmd = [XTENSA_LD, "--gc-sections"]
+            if firmware:
+                cmd += ["--sort-section=alignment"]
+            if ld_script:
+                cmd += [f"-L{ld_common}", "-T", ld_script]
+            if entry:
+                cmd += ["-e", entry]
+            cmd += [*objs, "-o", elf]
+            run(cmd)
     else:
         raise ValueError(f"Unknown arch: {arch}")
-    run(cmd)
 
 
 def _qemu_bin(target: str) -> str:
@@ -650,7 +714,18 @@ def collect_board_sources(board: str, role: str):
         srcs.extend(sorted(rt_dir.glob("*.c")))
     subs = ("crypto", "core", "ota", "ble", "proto", "hal") if arch == "arm" else ("crypto", "core", "ota", "ble", "proto", "net", "hal")
     for sub in subs:
-        srcs.extend(list_arch_sources(arch, sub))
+        for p in list_arch_sources(arch, sub):
+            # Exclude companion-only core modules from repeater firmware so weak
+            # guards never bind to comp_state.o (~56 KB dead BSS).
+            if role == "repeater" and sub == "core" and (p.name == "companion.c" or p.name.startswith("comp_")):
+                continue
+            # nRF52840 firmware uses Nordic SoftDevice S140 for ATT/SMP; keep arch/arm/ble/p256.S only.
+            if arch == "arm" and sub == "ble" and p.suffix.lower() == ".c":
+                continue
+            # Headless XIAO ESP32-C6 has no display hardware; exclude UI engine/canvas/resources.
+            if board == "xiao-c6" and sub == "proto" and p.name.startswith("ui_"):
+                continue
+            srcs.append(p)
     radio_file = resolve_module_source(arch, "radio", cfg["radio"])
     if radio_file.exists():
         srcs.append(radio_file)
@@ -737,7 +812,7 @@ def build_board(board: str, role: str, quiet: bool = False,
         rel = s.relative_to(ROOT).with_suffix(".o")
         obj = obj_root / rel
         if s.suffix.lower() == ".c":
-            compile_c(arch, s, obj, defines=[role_macro, board_macro, *rel_macros], firmware=True)
+            compile_c(arch, s, obj, defines=[role_macro, board_macro, *rel_macros], firmware=True, lto=True)
         else:
             assemble(arch, s, obj, defines=[role_macro, board_macro, *asm_rel_macros])
         objs.append(obj)
@@ -746,7 +821,8 @@ def build_board(board: str, role: str, quiet: bool = False,
     if not ld_script.exists():
         ld_script = ROOT / "arch" / arch / "hal" / "linker.ld"
     elf = dist_dir / f"{board}-{role}.elf"
-    link_elf(arch, objs, elf, ld_script=ld_script)
+    ltrans_dir = (out_dir / "ltrans") if arch == "xtensa" else None
+    link_elf(arch, objs, elf, ld_script=ld_script, firmware=True, lto=True, ltrans_dir=ltrans_dir)
 
     if cfg["pkg"] == "uf2":
         zip_path = (dist_dir / f"{board}-{role}.zip") if (board == "promicro" and role == "companion") else None

@@ -1667,7 +1667,7 @@ __attribute__((weak)) u32  mc_timesync_get_mode(void) { return TIME_MODE_LISTEN;
 __attribute__((weak)) void mc_timesync_set_mode(u32 m) { (void)m; }
 __attribute__((weak)) u32  mc_timesync_get_clock_state(void) { return TIME_CLOCK_UNKNOWN; }
 __attribute__((weak)) void mc_timesync_set_key(const u8 *k) { (void)k; }
-__attribute__((weak)) void mc_timesync_learn_pub(const u8 *p, u8 t) { (void)p; (void)t; }
+__attribute__((weak)) void mc_timesync_learn_pub(const u8 *p) { (void)p; }
 __attribute__((weak)) u32  mc_mcep_push_peer_data(const u8 *f, u32 l) { (void)f; (void)l; return 0u; }
 __attribute__((weak)) u32  mc_flood_guard_peer_data(void *fg, const u8 *p, u32 ts, u32 a, const u8 *d, u32 l) { (void)fg; (void)p; (void)ts; (void)a; (void)d; (void)l; return 0u; }
 __attribute__((weak)) u32  mc_flood_guard_peer_is_seen(void *fg, const u8 *p, u32 ts, u32 a, const u8 *d, u32 l) { (void)fg; (void)p; (void)ts; (void)a; (void)d; (void)l; return 0u; }

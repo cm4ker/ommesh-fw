@@ -9,9 +9,11 @@
  * ============================================================================ */
 #include "mc_core.h"
 
+#if !defined(ROLE_REPEATER)
 extern i32 g_comp_tz_sec    __attribute__((weak));
 extern u8  g_comp_ts_dirty  __attribute__((weak));
 extern u8  g_comp_gps_dirty __attribute__((weak));
+#endif
 
 extern u32 mc_v119_gps_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap) __attribute__((weak));
 extern u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap) __attribute__((weak));
@@ -22,6 +24,7 @@ u8        g_rptr_ro_pass[16];
 u8        g_comp_ble_name[32];
 GpsCliCfg g_gps_cli_cfg;
 
+#if !defined(ROLE_COMPANION)
 static bool parse_u32_strict(const u8 *s, u32 len, u32 *out) {
     if (len == 0u) return false;
     u32 acc = 0u;
@@ -32,6 +35,7 @@ static bool parse_u32_strict(const u8 *s, u32 len, u32 *out) {
     *out = acc;
     return true;
 }
+#endif
 
 static bool parse_milli(const u8 *s, u32 len, u32 *out) {
     if (len == 0u) return false;
@@ -157,6 +161,7 @@ u32 mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
     u32 pos = 0u;
     u32 pfx;
 
+#if !defined(ROLE_COMPANION)
     /* 1. get ro.password */
     if (mc_str_eq(cmd, cmd_len, "get ro.password")) {
         mc_buf_puts(resp, resp_cap, &pos, "> ");
@@ -237,6 +242,7 @@ u32 mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
         mc_buf_puts(resp, resp_cap, &pos, "OK");
         return pos;
     }
+#endif
 
     /* 7. get/set advert.loc (#3815) */
     if (mc_str_eq(cmd, cmd_len, "get advert.loc")) {
@@ -343,9 +349,11 @@ u32 mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
             return pos;
         }
         node->tz_quarter_hrs = (i8)q;
+#if !defined(ROLE_REPEATER)
         if (&g_comp_tz_sec)    g_comp_tz_sec    = q * 900;
         if (&g_comp_ts_dirty)  g_comp_ts_dirty  = 1u;
         if (&g_comp_gps_dirty) g_comp_gps_dirty = 1u;
+#endif
         mc_buf_puts(resp, resp_cap, &pos, "OK");
         return pos;
     }

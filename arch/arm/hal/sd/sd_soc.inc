@@ -248,8 +248,10 @@ sd_present:
 1:  movs    r0, #0
     bx      lr
     .size sd_present, . - sd_present
+    .ltorg
 
-    .text
+    .section .text.sd_is_enabled, "ax", %progbits
+    .balign 4
     .global sd_is_enabled
     .type sd_is_enabled, %function
     .thumb_func
@@ -258,91 +260,130 @@ sd_is_enabled:
     ldr     r0, [r0]
     bx      lr
     .size sd_is_enabled, . - sd_is_enabled
+    .ltorg
 
+    .section .text.sd_softdevice_enable, "ax", %progbits
+    .balign 4
     .global sd_softdevice_enable
     .type sd_softdevice_enable, %function
     .thumb_func
 sd_softdevice_enable:
     svc     #SVC_SD_ENABLE
     bx      lr
+    .size sd_softdevice_enable, . - sd_softdevice_enable
 
+    .section .text.sd_softdevice_disable, "ax", %progbits
+    .balign 4
     .global sd_softdevice_disable
     .type sd_softdevice_disable, %function
     .thumb_func
 sd_softdevice_disable:
     svc     #SVC_SD_DISABLE
     bx      lr
+    .size sd_softdevice_disable, . - sd_softdevice_disable
 
+    .section .text.sd_softdevice_vector_table_base_set, "ax", %progbits
+    .balign 4
     .global sd_softdevice_vector_table_base_set
     .type sd_softdevice_vector_table_base_set, %function
     .thumb_func
 sd_softdevice_vector_table_base_set:
     svc     #SVC_SD_VTOR_SET
     bx      lr
+    .size sd_softdevice_vector_table_base_set, . - sd_softdevice_vector_table_base_set
 
+    .section .text.sd_flash_page_erase, "ax", %progbits
+    .balign 4
     .global sd_flash_page_erase
     .type sd_flash_page_erase, %function
     .thumb_func
 sd_flash_page_erase:
     svc     #SVC_SD_FLASH_ERASE
     bx      lr
+    .size sd_flash_page_erase, . - sd_flash_page_erase
 
+    .section .text.sd_flash_write, "ax", %progbits
+    .balign 4
     .global sd_flash_write
     .type sd_flash_write, %function
     .thumb_func
 sd_flash_write:
     svc     #SVC_SD_FLASH_WRITE
     bx      lr
+    .size sd_flash_write, . - sd_flash_write
 
+    .section .text.sd_rand_application_vector_get, "ax", %progbits
+    .balign 4
     .global sd_rand_application_vector_get
     .type sd_rand_application_vector_get, %function
     .thumb_func
 sd_rand_application_vector_get:
     svc     #SVC_SD_RAND_GET
     bx      lr
+    .size sd_rand_application_vector_get, . - sd_rand_application_vector_get
 
+    .section .text.sd_power_system_off, "ax", %progbits
+    .balign 4
     .global sd_power_system_off
     .type sd_power_system_off, %function
     .thumb_func
 sd_power_system_off:
     svc     #SVC_SD_SYS_OFF
     bx      lr
+    .size sd_power_system_off, . - sd_power_system_off
 
+    .section .text.sd_clock_hfclk_request, "ax", %progbits
+    .balign 4
     .global sd_clock_hfclk_request
     .type sd_clock_hfclk_request, %function
     .thumb_func
 sd_clock_hfclk_request:
     svc     #SVC_SD_HFCLK_REQ
     bx      lr
+    .size sd_clock_hfclk_request, . - sd_clock_hfclk_request
 
+    .section .text.sd_temp_get, "ax", %progbits
+    .balign 4
     .global sd_temp_get
     .type sd_temp_get, %function
     .thumb_func
 sd_temp_get:
     svc     #SVC_SD_TEMP_GET
     bx      lr
+    .size sd_temp_get, . - sd_temp_get
 
+    .section .text.sd_ble_enable, "ax", %progbits
+    .balign 4
     .global sd_ble_enable
     .type sd_ble_enable, %function
     .thumb_func
 sd_ble_enable:
     svc     #SVC_SD_BLE_ENABLE
     bx      lr
+    .size sd_ble_enable, . - sd_ble_enable
 
+    .section .text.sd_ble_gap_adv_start, "ax", %progbits
+    .balign 4
     .global sd_ble_gap_adv_start
     .type sd_ble_gap_adv_start, %function
     .thumb_func
 sd_ble_gap_adv_start:
     svc     #SVC_SD_GAP_ADV_START
     bx      lr
+    .size sd_ble_gap_adv_start, . - sd_ble_gap_adv_start
 
 /* Default fault handler for SoftDevice assertions -> safe reboot */
+    .section .text._sd_fault_handler, "ax", %progbits
+    .balign 4
     .type _sd_fault_handler, %function
     .thumb_func
 _sd_fault_handler:
     b       hal_reboot
+    .size _sd_fault_handler, . - _sd_fault_handler
 
 /* SWI2_EGU2_IRQHandler: latches SoftDevice BLE/SoC event wakeup */
+    .section .text.SWI2_EGU2_IRQHandler, "ax", %progbits
+    .balign 4
     .global SWI2_EGU2_IRQHandler
     .type SWI2_EGU2_IRQHandler, %function
     .thumb_func
@@ -352,8 +393,12 @@ SWI2_EGU2_IRQHandler:
     str     r1, [r0]
     sev
     bx      lr
+    .size SWI2_EGU2_IRQHandler, . - SWI2_EGU2_IRQHandler
+    .ltorg
 
 /* u32 sd_usbregstatus_get() -> POWER->USBREGSTATUS (via SVC if SD active) */
+    .section .text.sd_usbregstatus_get, "ax", %progbits
+    .balign 4
     .global sd_usbregstatus_get
     .type sd_usbregstatus_get, %function
     .thumb_func
@@ -376,8 +421,11 @@ sd_usbregstatus_get:
     add     sp, sp, #8
     pop     {pc}
     .size sd_usbregstatus_get, . - sd_usbregstatus_get
+    .ltorg
 
 /* void sd_ensure_usb_hfclk() — keeps 32 MHz crystal running for USBD while SD is on */
+    .section .text.sd_ensure_usb_hfclk, "ax", %progbits
+    .balign 4
     .global sd_ensure_usb_hfclk
     .type sd_ensure_usb_hfclk, %function
     .thumb_func
@@ -412,8 +460,11 @@ sd_ensure_usb_hfclk:
     add     sp, sp, #8
     pop     {r4, pc}
     .size sd_ensure_usb_hfclk, . - sd_ensure_usb_hfclk
+    .ltorg
 
 /* void sd_release_usb_hfclk() — releases 32 MHz crystal when USB VBUS is removed */
+    .section .text.sd_release_usb_hfclk, "ax", %progbits
+    .balign 4
     .global sd_release_usb_hfclk
     .type sd_release_usb_hfclk, %function
     .thumb_func
@@ -431,6 +482,7 @@ sd_release_usb_hfclk:
     svc     #SVC_SD_HFCLK_REL
 1:  bx      lr
     .size sd_release_usb_hfclk, . - sd_release_usb_hfclk
+    .ltorg
 
 /* void sd_disable_if_enabled() — clean teardown before UF2 reset or SRAM OTA */
     .section .text.sd_disable_if_enabled, "ax", %progbits
@@ -482,9 +534,11 @@ sd_disable_if_enabled:
     bne     1b
 2:  pop     {r4, pc}
     .size sd_disable_if_enabled, . - sd_disable_if_enabled
+    .ltorg
 
-    .text
 /* Internal: dispatch non-flash SoC events (USB VBUS detect/remove) */
+    .section .text._sd_handle_soc_evt, "ax", %progbits
+    .balign 4
     .type _sd_handle_soc_evt, %function
     .thumb_func
 _sd_handle_soc_evt:
@@ -503,8 +557,12 @@ _sd_handle_soc_evt:
     str     r0, [r1]
     svc     #SVC_SD_HFCLK_REL
 2:  pop     {pc}
+    .size _sd_handle_soc_evt, . - _sd_handle_soc_evt
+    .ltorg
 
 /* Internal: poll and dispatch pending SoC events */
+    .section .text._sd_poll_soc, "ax", %progbits
+    .balign 4
     .type _sd_poll_soc, %function
     .thumb_func
 _sd_poll_soc:
@@ -519,8 +577,11 @@ _sd_poll_soc:
     b       1b
 2:  add     sp, sp, #8
     pop     {pc}
+    .size _sd_poll_soc, . - _sd_poll_soc
 
 /* Internal: wait up to 2000 ms for NRF_EVT_FLASH_OP_SUCCESS(2) / ERROR(3) -> 1=ok, 0=err */
+    .section .text._sd_wait_flash_done, "ax", %progbits
+    .balign 4
     .type _sd_wait_flash_done, %function
     .thumb_func
 _sd_wait_flash_done:
@@ -553,8 +614,11 @@ _sd_wait_flash_done:
     movs    r0, #1
     add     sp, sp, #8
     pop     {r4, pc}
+    .size _sd_wait_flash_done, . - _sd_wait_flash_done
 
 /* u32 sd_flash_erase_sync(u32 page_addr) -> 1=ok, 0=err */
+    .section .text.sd_flash_erase_sync, "ax", %progbits
+    .balign 4
     .global sd_flash_erase_sync
     .type sd_flash_erase_sync, %function
     .thumb_func
@@ -582,6 +646,8 @@ sd_flash_erase_sync:
 
 /* u32 sd_flash_write_sync(u32 addr, const u8 *src, u32 word_cnt) -> 1=ok, 0=err
  * Handles both 4-byte-aligned and unaligned src (S140 SVC 0x29 requires word-aligned p_src!). */
+    .section .text.sd_flash_write_sync, "ax", %progbits
+    .balign 4
     .global sd_flash_write_sync
     .type sd_flash_write_sync, %function
     .thumb_func

@@ -6,7 +6,9 @@
 #include "mc_ota.h"
 #include "mc_ui.h"
 
+#if !defined(TARGET_BOARD_XIAO_C6)
 extern u32 mc_ui_btn_event(void *st, u32 down, u32 now_ms);
+#endif
 
 #if defined(ARCH_ARM)
 /* ============================================================================
@@ -551,15 +553,13 @@ i32 app_poll_button(const void *board_cfg, void *ui_btn, void *ui_st, u32 now_ms
 
 #elif defined(ARCH_RV32)
 /* ============================================================================
- * RISC-V RV32IMAC (ESP32-C6): NVM Arena, OTA Slot Vtable & GPIO9 Button
+ * RISC-V RV32IMAC (ESP32-C6): 4 KiB Flash Scratch & GPIO9 Button
  * ============================================================================ */
-#define NVM_ARENA_SIZE  16384u
-#define OTA_SLOT_SIZE   16384u
+#define OTA_SLOT_SIZE   4096u
 
 extern u32 g_esp_sim_flash_ptr;
 
-u8 g_app_nvm_flash[NVM_ARENA_SIZE] __attribute__((aligned(16)));
-u8 g_app_ota_slot[OTA_SLOT_SIZE]   __attribute__((aligned(16)));
+u8 g_app_ota_slot[OTA_SLOT_SIZE] __attribute__((aligned(16)));
 
 void app_strcpy(u8 *dst, const u8 *src, u32 cap) {
     if (cap == 0u) return;
@@ -572,90 +572,23 @@ void app_memcpy(u8 *dst, const u8 *src, u32 len) {
     memcpy(dst, src, len);
 }
 
-u32 app_fops_read(void *ctx, u32 off, u8 *dst, u32 len) {
-    if (off > NVM_ARENA_SIZE || len > NVM_ARENA_SIZE - off) return 1u;
-    memcpy(dst, (const u8 *)ctx + off, len);
-    return 0u;
-}
-
-u32 app_fops_write(void *ctx, u32 off, const u8 *src, u32 len) {
-    if (off > NVM_ARENA_SIZE || len > NVM_ARENA_SIZE - off) return 1u;
-    memcpy((u8 *)ctx + off, src, len);
-    return 0u;
-}
-
-u32 app_fops_erase(void *ctx, u32 off) {
-    if (off > NVM_ARENA_SIZE || 4096u > NVM_ARENA_SIZE - off) return 1u;
-    memset((u8 *)ctx + off, 0xFF, 4096u);
-    return 0u;
-}
-
-u32 app_vt_cap(void *ctx)      { (void)ctx; return OTA_SLOT_SIZE; }
-u32 app_vt_runcap(void *ctx)   { (void)ctx; return OTA_SLOT_SIZE; }
-u32 app_vt_activate(void *ctx, u32 len, u32 allow_no_rollback) {
-    (void)ctx; (void)len; (void)allow_no_rollback;
-    return 1u;
-}
-
-u32 app_vt_erase(void *ctx, u32 off, u32 len) {
-    if (off > OTA_SLOT_SIZE || len > OTA_SLOT_SIZE - off) return 0u;
-    memset((u8 *)ctx + off, 0xFF, len);
-    return 1u;
-}
-
-u32 app_vt_write(void *ctx, u32 off, const u8 *src, u32 len) {
-    if (off > OTA_SLOT_SIZE || len > OTA_SLOT_SIZE - off) return 0u;
-    memcpy((u8 *)ctx + off, src, len);
-    return 1u;
-}
-
-u32 app_vt_read(void *ctx, u32 off, u8 *dst, u32 len) {
-    if (off > OTA_SLOT_SIZE || len > OTA_SLOT_SIZE - off) return 0u;
-    memcpy(dst, (const u8 *)ctx + off, len);
-    return 1u;
-}
-
-u32 app_vt_readrun(void *ctx, u32 off, u8 *dst, u32 len) {
-    return app_vt_read(ctx, off, dst, len);
-}
-
-typedef struct {
-    u32 (*read)(void *, u32, u8 *, u32);
-    u32 (*write)(void *, u32, const u8 *, u32);
-    u32 (*erase)(void *, u32);
-    void *ctx;
-} RvFlashOps;
-
-const RvFlashOps g_app_flash_ops = {
-    app_fops_read, app_fops_write, app_fops_erase, g_app_nvm_flash
-};
-
-const OtaTargetVtable g_app_ota_vt = {
-    app_vt_cap,
-    app_vt_erase,
-    app_vt_write,
-    app_vt_read,
-    app_vt_activate,
-    app_vt_runcap,
-    app_vt_readrun,
-    0u,
-    OTA_ESP_CHIP_ESP32C6,
-    0x42000000u,
-    NULL
-};
-
 u32 app_poll_button(void *ui_state, u32 now_ms) {
+#if defined(TARGET_BOARD_XIAO_C6)
+    (void)ui_state; (void)now_ms;
+    return 0u;
+#else
     if (g_esp_sim_flash_ptr != 0u) return 0u;
     u32 gpio_in = *(const volatile u32 *)(uintptr_t)0x6009103Cu;
     u32 down = ((gpio_in >> 9) & 1u) ^ 1u;
     return mc_ui_btn_event(ui_state, down, now_ms);
+#endif
 }
 
 #else /* ARCH_XTENSA (ESP32-S3) */
 /* ============================================================================
- * Xtensa LX7 (ESP32-S3): NVM Stage, Display Blit/Off & PRG Button
+ * Xtensa LX7 (ESP32-S3): 4 KiB Flash Scratch, Display Blit/Off & PRG Button
  * ============================================================================ */
-#define NVM_STAGE_SIZE  8192u
+#define NVM_STAGE_SIZE  4096u
 #define BCFG_OFF_BTN    18u
 
 extern void hal_display_blit_1bit(const u8 *fb) __attribute__((weak));
@@ -665,47 +598,6 @@ extern u8   g_board_cfg[];
 
 u8 g_oled_fb[1024]               __attribute__((aligned(4)));
 u8 g_nvm_stage[NVM_STAGE_SIZE]   __attribute__((aligned(4)));
-
-u32 app_nvm_read(void *ctx, u32 off, u8 *dst, u32 len) {
-    if (off + len > NVM_STAGE_SIZE) return 0u;
-    memcpy(dst, (const u8 *)ctx + off, len);
-    return 1u;
-}
-
-u32 app_nvm_write(void *ctx, u32 off, const u8 *src, u32 len) {
-    if (off + len > NVM_STAGE_SIZE) return 0u;
-    u8 *dst = (u8 *)ctx + off;
-    for (u32 i = 0; i < len; i++) dst[i] &= src[i];
-    return 1u;
-}
-
-u32 app_nvm_erase(void *ctx, u32 off, u32 len) {
-    if (off + len > NVM_STAGE_SIZE) return 0u;
-    memset((u8 *)ctx + off, 0xFF, len);
-    return 1u;
-}
-
-u32 app_ota_cap(void *ctx) { (void)ctx; return NVM_STAGE_SIZE; }
-u32 app_ota_erase(void *ctx, u32 off, u32 len) { return app_nvm_erase(ctx, off, len); }
-u32 app_ota_write(void *ctx, u32 off, const u8 *src, u32 len) { return app_nvm_write(ctx, off, src, len); }
-u32 app_ota_read(void *ctx, u32 off, u8 *dst, u32 len) { return app_nvm_read(ctx, off, dst, len); }
-
-u32 app_ota_read_run(void *ctx, u32 off, u8 *dst, u32 len) {
-    (void)ctx;
-    memcpy(dst, (const u8 *)(uintptr_t)(0x3C000020u + off), len);
-    return 1u;
-}
-
-typedef struct {
-    u32 (*read)(void *, u32, u8 *, u32);
-    u32 (*write)(void *, u32, const u8 *, u32);
-    u32 (*erase)(void *, u32, u32);
-    void *ctx;
-} XtFlashOps;
-
-const XtFlashOps g_app_flash_ops = {
-    app_nvm_read, app_nvm_write, app_nvm_erase, g_nvm_stage
-};
 
 void app_blit_ui(void) {
     void (*fn)(const u8 *) = (void (*)(const u8 *))mc_weak_ptr(hal_display_blit_1bit);

@@ -12,23 +12,33 @@ extern void mc_companion_ui_mark_seen(void);
 #endif
 
 /* Compile only the non-OLED display layouts needed by the target board; OLED (mode 0)
- * stays enabled everywhere for fast remote screen capture (`screen_grab.py`).
- * QEMU / unit-test builds (no TARGET_BOARD_*) keep all 3 layouts compiled. */
+ * stays enabled everywhere for fast remote screen capture (`screen_grab.py`) and
+ * T096/T114 TFT dirty-frame hashing. QEMU / unit-test builds (no TARGET_BOARD_*)
+ * keep all 3 layouts compiled. */
+#define UI_HAS_OLED 1
 #if defined(TARGET_BOARD_PROMICRO) || defined(TARGET_BOARD_HELTEC_V3) || \
     defined(TARGET_BOARD_HELTEC_V4) || defined(TARGET_BOARD_T3S3) || \
     defined(TARGET_BOARD_XIAO_C6)
-#  define UI_HAS_TFT160 0
-#  define UI_HAS_LARGE  0
+#  define UI_HAS_TFT160    0
+#  define UI_HAS_LARGE     0
+#  define UI_HAS_COLOR_TFT 0
 #elif defined(TARGET_BOARD_T096)
-#  define UI_HAS_TFT160 1
-#  define UI_HAS_LARGE  0
-#elif defined(TARGET_BOARD_T114) || defined(TARGET_BOARD_T_ECHO) || \
-      defined(TARGET_BOARD_MESH_POCKET) || defined(TARGET_BOARD_HELTEC_PAPER)
-#  define UI_HAS_TFT160 0
-#  define UI_HAS_LARGE  1
+#  define UI_HAS_TFT160    1
+#  define UI_HAS_LARGE     0
+#  define UI_HAS_COLOR_TFT 1
+#elif defined(TARGET_BOARD_T114)
+#  define UI_HAS_TFT160    0
+#  define UI_HAS_LARGE     1
+#  define UI_HAS_COLOR_TFT 1
+#elif defined(TARGET_BOARD_T_ECHO) || defined(TARGET_BOARD_MESH_POCKET) || \
+      defined(TARGET_BOARD_HELTEC_PAPER)
+#  define UI_HAS_TFT160    0
+#  define UI_HAS_LARGE     1
+#  define UI_HAS_COLOR_TFT 0
 #else
-#  define UI_HAS_TFT160 1
-#  define UI_HAS_LARGE  1
+#  define UI_HAS_TFT160    1
+#  define UI_HAS_LARGE     1
+#  define UI_HAS_COLOR_TFT 1
 #endif
 
 /* ============================================================================
@@ -44,7 +54,9 @@ static u32 g_ui_msg_last_cnt;
 #if defined(ARCH_RV32)
 static u32 g_rv_last_press_ms;
 #endif
+#if !defined(ROLE_REPEATER)
 __attribute__((weak)) u32 g_ui_msg_seen;
+#endif
 i16 g_ui_noise_dbm;
 i16 g_ui_last_rssi;
 __attribute__((weak)) extern void app_ui_mark_dirty(void);
@@ -79,7 +91,9 @@ static inline void ui_set_page(void *u, u8 p) { ((UiStateArm *)u)->page_idx = p;
 static inline u8  ui_get_waking(const void *u) { return ((const UiStateArm *)u)->waking; }
 static inline void ui_set_waking(void *u, u8 v) { ((UiStateArm *)u)->waking = v; }
 static inline u8  ui_get_unread(const void *u) { return ((const UiStateArm *)u)->unread; }
+#if !defined(ROLE_REPEATER)
 static inline void ui_set_unread(void *u, u8 v) { ((UiStateArm *)u)->unread = v; }
+#endif
 static inline u32 ui_get_timeout(const void *u) { u32 t = ((const UiStateArm *)u)->timeout_ms; return t ? t : UI_DEFAULT_TIMEOUT_MS; }
 static inline u32 ui_get_lit(const void *u) { return ((const UiStateArm *)u)->lit_until; }
 static inline void ui_set_lit(void *u, u32 v) { ((UiStateArm *)u)->lit_until = v; }
@@ -153,7 +167,9 @@ static inline void ui_set_page(void *u, u8 p) { ((UiStateRv32 *)u)->page_idx = p
 static inline u8  ui_get_waking(const void *u) { return ((const UiStateRv32 *)u)->waking; }
 static inline void ui_set_waking(void *u, u8 v) { ((UiStateRv32 *)u)->waking = v; }
 static inline u8  ui_get_unread(const void *u) { return ((const UiStateRv32 *)u)->unread; }
+#if !defined(ROLE_REPEATER)
 static inline void ui_set_unread(void *u, u8 v) { ((UiStateRv32 *)u)->unread = v; }
+#endif
 static inline u32 ui_get_timeout(const void *u) { u32 t = ((const UiStateRv32 *)u)->timeout_ms; return t ? t : UI_DEFAULT_TIMEOUT_MS; }
 static inline u32 ui_get_lit(const void *u) { return ((const UiStateRv32 *)u)->lit_until; }
 static inline void ui_set_lit(void *u, u32 v) { ((UiStateRv32 *)u)->lit_until = v; }
@@ -281,7 +297,9 @@ static inline void ui_set_page(void *u, u8 p) { ((UiStateXt *)u)->page_idx = p; 
 static inline u8  ui_get_waking(const void *u) { return ((const UiStateXt *)u)->waking; }
 static inline void ui_set_waking(void *u, u8 v) { ((UiStateXt *)u)->waking = v; }
 static inline u8  ui_get_unread(const void *u) { return ((const UiStateXt *)u)->unread; }
+#if !defined(ROLE_REPEATER)
 static inline void ui_set_unread(void *u, u8 v) { ((UiStateXt *)u)->unread = v; }
+#endif
 static inline u32 ui_get_timeout(const void *u) { (void)u; return UI_DEFAULT_TIMEOUT_MS; }
 static inline u32 ui_get_lit(const void *u) { return ((const UiStateXt *)u)->lit_until; }
 static inline void ui_set_lit(void *u, u32 v) { ((UiStateXt *)u)->lit_until = v; }
@@ -467,6 +485,7 @@ u32 mc_ui_handle_intent(void *ui, u32 intent, u32 role, u32 now_ms)
  * 2. Screen Renderers (OLED 128x64, TFT 160x80, Large 240x135 / EPD)
  * ============================================================================ */
 
+#if UI_HAS_OLED
 static const char *ui_strip_fw_prefix(const char *s) {
     static const char k_pfx[] = "ommesh-fw ";
     if (!s) return "";
@@ -510,6 +529,7 @@ void mc_ui_msg_next(void) {
     }
 }
 
+#if !defined(ROLE_REPEATER)
 static u32 ui_cur_msg(const char **out_from, const char **out_text,
                       u32 *out_ts, u32 *out_idx) {
     ui_msg_sync_idx();
@@ -580,6 +600,7 @@ static void ui_draw_msg_meta(CvCtx *ctx, const NodeState *node,
     }
     ctx->xmax = ctx->w;
 }
+#endif /* !ROLE_REPEATER */
 
 static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
                            u32 page, u32 ota_state, u32 unread) {
@@ -640,7 +661,13 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
     }
 
     /* --- Shared Nodes/Neighbors page --- */
+#if defined(ROLE_COMPANION)
+    if (page == 2u) {
+#elif defined(ROLE_REPEATER)
+    if (page == 1u) {
+#else
     if ((is_comp && page == 2u) || (!is_comp && page == 1u)) {
+#endif
         u32 cnt = node->neighbor_count;
         if (cnt == 0) {
             ui_cv_center_col(ctx, 64, 31, "\xD0\x9F\xD1\x83\xD1\x81\xD1\x82\xD0\xBE", 1);
@@ -654,6 +681,7 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         return;
     }
 
+#if !defined(ROLE_REPEATER)
     if (is_comp) {
         if (page == 0u) { /* Home */
             const u8 *sc = (const u8 *)mc_weak_ptr((void *)&g_comp_ui_show_clock);
@@ -765,7 +793,9 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_hold_pill(ctx, 0, 49, 13, "\xD0\x9E\xD1\x82\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C");
         return;
     }
+#endif
 
+#if !defined(ROLE_COMPANION)
     /* --- Repeater pages --- */
     if (page == 0u) {
         char *p = ui_fmt_cstr(b2, "#"); ui_fmt_hex(p, node->pub_key, 2);
@@ -798,7 +828,9 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_kv_row(ctx, 1, 127, 30, "\xD0\x9B\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x8D\xD1\x84\xD0\xB8\xD1\x80\xD0\xB0", b2);
         ui_cv_hold_pill(ctx, 0, 49, 13, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
     }
+#endif
 }
+#endif /* UI_HAS_OLED */
 
 #if UI_HAS_TFT160
 static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
@@ -861,7 +893,13 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         return;
     }
 
+#if defined(ROLE_COMPANION)
+    if (page == 2u) {
+#elif defined(ROLE_REPEATER)
+    if (page == 1u) {
+#else
     if ((is_comp && page == 2u) || (!is_comp && page == 1u)) {
+#endif
         u32 cnt = node->neighbor_count;
         if (cnt == 0) {
             ui_cv_center_col(ctx, 80, 40, "\xD0\x9F\xD1\x83\xD1\x81\xD1\x82\xD0\xBE", ctx->dim);
@@ -875,6 +913,7 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         return;
     }
 
+#if !defined(ROLE_REPEATER)
     if (is_comp) {
         if (page == 0u) {
             ui_fmt_home_clock(b1, node);
@@ -973,7 +1012,9 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_hold_pill(ctx, 48, 51, 13, "\xD0\x9E\xD1\x82\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C");
         return;
     }
+#endif
 
+#if !defined(ROLE_COMPANION)
     /* Repeater TFT160 */
     if (page == 0u) {
         ui_cv_text_col(ctx, 10, 23, "ID \xD1\x83\xD0\xB7\xD0\xBB\xD0\xB0", ctx->dim);
@@ -1009,8 +1050,9 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_kv_row(ctx, 10, 150, 37, "\xD0\x9B\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x8D\xD1\x84\xD0\xB8\xD1\x80\xD0\xB0", b2);
         ui_cv_hold_pill(ctx, 10, 52, 13, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
     }
-}
 #endif
+}
+#endif /* UI_HAS_TFT160 */
 
 #if UI_HAS_LARGE
 static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
@@ -1094,7 +1136,13 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         return;
     }
 
+#if defined(ROLE_COMPANION)
+    if (page == 2u) {
+#elif defined(ROLE_REPEATER)
+    if (page == 1u) {
+#else
     if ((is_comp && page == 2u) || (!is_comp && page == 1u)) {
+#endif
         u32 cnt = node->neighbor_count;
         if (cnt == 0) {
             ctx->scale = 2;
@@ -1111,6 +1159,7 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         return;
     }
 
+#if !defined(ROLE_REPEATER)
     if (is_comp) {
         if (page == 0u) {
             ui_fmt_home_clock(b1, node);
@@ -1272,7 +1321,9 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_hold_pill(ctx, 66, H - 38, 17, "\xD0\x9E\xD1\x82\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C");
         return;
     }
+#endif
 
+#if !defined(ROLE_COMPANION)
     /* Repeater Large */
     if (page == 0u) {
         char *p = ui_fmt_cstr(b1, "ID #"); ui_fmt_hex(p, node->pub_key, 2);
@@ -1311,8 +1362,9 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_kv_row(ctx, 14, W - 14, sq ? 70 : 60, "\xD0\x9B\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x8D\xD1\x84\xD0\xB8\xD1\x80\xD0\xB0", b2);
         ui_cv_hold_pill(ctx, 14, H - 36, 16, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
     }
-}
 #endif
+}
+#endif /* UI_HAS_LARGE */
 
 /* ============================================================================
  * 3. Public Render Entrypoints
@@ -1407,7 +1459,13 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         }
     }
 
+#if defined(ROLE_COMPANION)
+    u32 is_comp = 1u;
+#elif defined(ROLE_REPEATER)
+    u32 is_comp = 0u;
+#else
     u32 is_comp = (node->role == MC_ADV_TYPE_CHAT) ? 1u : 0u;
+#endif
     u32 pcnt = is_comp ? UI_COMP_PAGES : UI_RPTR_PAGES;
 
     if (pwroff) {
@@ -1428,6 +1486,7 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
 
     /* On T096 the badge reflects pending transfers, not local history size. */
     u32 unread = ui_get_unread(ui);
+#if !defined(ROLE_REPEATER)
     if (is_comp) {
 #ifdef MC_COMP_T096_BADGE
         if (page == 1u) mc_companion_ui_mark_seen();
@@ -1447,8 +1506,10 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         }
 #endif
     }
+#endif
 
     /* Setup palette */
+#if UI_HAS_COLOR_TFT
     if (mode == 1u || mode == 2u) {
         ctx.fg = COL_TFT_FG;
         ctx.bg = COL_TFT_BG;
@@ -1462,7 +1523,9 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
             ctx.acc = COL_TFT_RED;
         }
         ui_cv_fill_rect(&ctx, 0, 0, ctx.w, ctx.h, COL_TFT_BG);
-    } else {
+    } else
+#endif
+    {
         ctx.fg = 1; ctx.bg = 0; ctx.acc = 1; ctx.dim = 1; ctx.cardbg = 0; ctx.cardbd = 1;
     }
 
@@ -1470,6 +1533,7 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
     u16 batt = node->batt_mv;
 
     if (mode == 0u) {
+#if UI_HAS_OLED
         /* OLED 128x64 header */
         if (is_comp && page < UI_PAGE_OTA_STATUS) {
             ui_cv_icon_ble(&ctx, batt ? 90 : 120, 0, 0);
@@ -1492,6 +1556,7 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
             ui_cv_hline(&ctx, x0, x1, 11, 1);
         }
         draw_oled_body(&ctx, node, is_comp, page, ota_state, unread);
+#endif
     } else if (mode == 1u) {
 #if UI_HAS_TFT160
         /* TFT 160x80 header */
@@ -1579,14 +1644,18 @@ void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out) {
     const u32 *er_p  = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_err);
     const u32 *dn_p  = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_done);
     const u32 *tt_p  = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_total);
+#if !defined(ROLE_REPEATER)
     const u8  *ck_p  = (const u8  *)mc_weak_ptr((void *)&g_ui_ota_chk);
+#endif
     const u32 *pa_p  = (const u32 *)mc_weak_ptr((void *)&g_ui_ble_pin_active);
     u32 ota_st = os_p ? (u32)(*os_p) : 0u;
     u32 pin_act = (pa_p && *pa_p != 0u) ? 1u : 0u;
 
     out->ota_state = (u8)ota_st;
     out->ota_err   = er_p ? (u8)(*er_p) : 0u;
+#if !defined(ROLE_REPEATER)
     out->ota_chk   = ck_p ? *ck_p : 0u;
+#endif
     out->ota_done  = dn_p ? *dn_p : 0u;
     out->ota_total = tt_p ? *tt_p : 0u;
     out->pin_act   = (u8)pin_act;

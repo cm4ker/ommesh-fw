@@ -14,6 +14,17 @@
 #undef BOARD_T3S3
 #include "meshcore_consts.inc"
 
+#if defined(TARGET_BOARD_HELTEC_PAPER)
+#  define XTS_DISP_HAS_OLED 0
+#  define XTS_DISP_HAS_EPD  1
+#elif defined(TARGET_BOARD_HELTEC_V3) || defined(TARGET_BOARD_HELTEC_V4) || defined(TARGET_BOARD_T3S3)
+#  define XTS_DISP_HAS_OLED 1
+#  define XTS_DISP_HAS_EPD  0
+#else
+#  define XTS_DISP_HAS_OLED 1
+#  define XTS_DISP_HAS_EPD  1
+#endif
+
     .weak mc_ui_render_last_band
     .weak hal_wdt_feed
     .weak hal_ble_poll
@@ -73,6 +84,7 @@
 
     .section .rodata
     .align 4
+#if XTS_DISP_HAS_OLED
 /* FIX #20: Keep Display OFF (0xAE) during init; clear GDDRAM BEFORE Display ON (0xAF)! */
 .Lssd1306_init_seq:
     .byte 0xAE                      /* Display OFF */
@@ -99,7 +111,9 @@
     .byte 0xAF                      /* Display ON (sent AFTER GDDRAM clear!) */
 .Lssd1306_zero16:
     .byte 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0
+#endif /* XTS_DISP_HAS_OLED */
 
+#if XTS_DISP_HAS_EPD
 /* E-Paper static command payload tables (Fitipower FC1 & Solomon SSD1682) */
 .Lepd_fc1_00:   .byte 0xDF
 .Lepd_fc1_50:   .byte 0xB7
@@ -135,9 +149,9 @@
     .space 42, 0
     .byte 0x01,0x06,0x03,0x42,0x41,0x01,0x01, 0x01,0x06,0x02,0x01,0x01,0x01,0x01
     .space 42, 0
+#endif /* XTS_DISP_HAS_EPD */
 
-    .text
-
+#if XTS_DISP_HAS_OLED
 /* ----------------------------------------------------------------------------
  * void hal_i2c0_hw_reset(void)
  *   ESP32-S3 silicon lacks reliable I2C_CTR.FSM_RST (esp-hal has_reliable_fsm_reset=false).
@@ -286,15 +300,15 @@ i2c0_send_block:
     movi    a2, 0
     retw.n
     .size i2c0_send_block, .-i2c0_send_block
+#endif /* XTS_DISP_HAS_OLED */
 
-    .text
-
-
+#if XTS_DISP_HAS_EPD
 /* ----------------------------------------------------------------------------
  * Internal helpers: E-Paper bit-banged SPI (mode 0) with proper CS framing
  * and BUSY polling for both Fitipower FC1 (panel=0, BUSY active LOW) and
  * Solomon SSD1682 (panel=1, BUSY active HIGH).
  * ---------------------------------------------------------------------------- */
+    .section .text.epd_spi_tx, "ax", @progbits
     .align 4
     .type epd_spi_tx, @function
 epd_spi_tx:
@@ -336,6 +350,7 @@ epd_spi_tx:
 
 /* Helper: epd_spi_rx(a2 = buf_ptr, a3 = len)
  * Reads `len` bytes MSB-first over 3-wire SPI (SDA already switched to input). */
+    .section .text.epd_spi_rx, "ax", @progbits
     .align 4
     .type epd_spi_rx, @function
 epd_spi_rx:
@@ -378,6 +393,7 @@ epd_spi_rx:
 /* Helper: epd_read(a2 = cmd, a3 = out_ptr, a4 = out_len)
  * 3-wire half-duplex SPI read: sends cmd (DC=0), switches SDA to input,
  * reads `out_len` bytes (DC=1), restores SDA to output. */
+    .section .text.epd_read, "ax", @progbits
     .align 4
     .type epd_read, @function
 epd_read:
@@ -416,6 +432,7 @@ epd_read:
  *   2. Reads 153B LUT via 3-wire 0x33 into g_epd_lut.
  *   3. Appends HOLD group (VSH1 for black, VSL for white, >=2 frames) to kill
  *      ghosting & white-grey drift, then writes 153B back via 0x32. */
+    .section .text.epd_s82_load_waveform, "ax", @progbits
     .align 4
     .type epd_s82_load_waveform, @function
 epd_s82_load_waveform:
@@ -507,6 +524,7 @@ epd_s82_load_waveform:
 
 /* Helper: epd_send(a2 = cmd_byte, a3 = data_ptr, a4 = data_len)
  * Holds CS LOW across command (DC=0) and entire data payload (DC=1). */
+    .section .text.epd_send, "ax", @progbits
     .align 4
     .type epd_send, @function
 epd_send:
@@ -540,6 +558,7 @@ epd_send:
  * Waits up to 5000ms for panel BUSY pin to become idle while feeding WDT.
  * FC1 (panel=0): busy while LOW (idle == 1).
  * SSD1682 (panel=1): busy while HIGH (idle == 0). */
+    .section .text.epd_wait_idle, "ax", @progbits
     .align 4
     .type epd_wait_idle, @function
 epd_wait_idle:
@@ -584,6 +603,7 @@ epd_wait_idle:
     .size epd_wait_idle, .-epd_wait_idle
 
 /* Helper: epd_set_s82_window(void) — SSD1682 16x250 RAM window & cursor (0,0) */
+    .section .text.epd_set_s82_window, "ax", @progbits
     .align 4
     .type epd_set_s82_window, @function
 epd_set_s82_window:
@@ -610,6 +630,7 @@ epd_set_s82_window:
     call8   epd_send
     retw.n
     .size epd_set_s82_window, .-epd_set_s82_window
+#endif /* XTS_DISP_HAS_EPD */
 
 
 /* ----------------------------------------------------------------------------
@@ -628,9 +649,11 @@ hal_display_init:
     movi    a4, g_board_cfg
     l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
     beqz    a5, .Ldisp_done
+#if XTS_DISP_HAS_EPD
     movi    a8, 2
     beq     a5, a8, .Ldisp_epd_init
-
+#endif
+#if XTS_DISP_HAS_OLED
     movi    a6, g_xt_disp_state
     movi    a7, 0
     s32i    a7, a6, 0
@@ -755,6 +778,10 @@ hal_display_init:
 .Loled_init_failed:
     call8   oled_record_fault
     retw.n
+#else
+    j       .Ldisp_done
+#endif /* XTS_DISP_HAS_OLED */
+#if XTS_DISP_HAS_EPD
     /* === 2.13" 250x122 E-Paper (Heltec Wireless Paper V1.1 FC1 / V1.1.1+ SSD1682) === */
 .Ldisp_epd_init:
     l8ui    a10, a4, BCFG_OFF_DISP_CS
@@ -855,6 +882,7 @@ hal_display_init:
     movi    a4, g_xt_disp_state
     movi    a5, 1
     s32i    a5, a4, 0
+#endif /* XTS_DISP_HAS_EPD */
 
 .Ldisp_done:
     retw.n
@@ -873,15 +901,20 @@ g_xt_disp_ui:    .space 48
 g_xt_disp_fb:    .space 1024
 g_xt_disp_state:   .space 4
 g_xt_disp_hash:    .space 4
+#if XTS_DISP_HAS_OLED
 g_oled_fault_pend: .space 4
 g_oled_failed_ms:  .space 4
+#endif
+#if XTS_DISP_HAS_EPD
     .global g_epd_panel
 g_epd_panel:     .space 4           /* 0 = Fitipower FC1, 1 = Solomon SSD1682 */
 g_epd_fast_cnt:  .space 4           /* 0 = next refresh full; 1..9 = fast partial */
 g_epd_lut:       .space 156         /* 153B SSD1682 OTP waveform + HOLD buffer */
 g_epd_fb:        .space 3904        /* 122 rows * 32 bytes (250x122 landscape) */
 g_epd_ctrl:      .space 4000        /* 250 rows * 16 bytes (rotated controller RAM) */
+#endif
 
+#if XTS_DISP_HAS_OLED
 /* A failed OLED I2C transfer invalidates software caches and arms a 250 ms
  * recovery cooldown so visible frames retry cleanly without bus thrashing. */
     .section .text.oled_record_fault, "ax", @progbits
@@ -902,6 +935,7 @@ oled_record_fault:
     s32i    a10, a2, 0
     retw.n
     .size oled_record_fault, .-oled_record_fault
+#endif /* XTS_DISP_HAS_OLED */
 
     .section .text.hal_display_blit_1bit, "ax", @progbits
     .align 4
@@ -920,6 +954,7 @@ hal_display_blit_1bit:
     movi    a6, g_xt_disp_state
     l32i    a7, a6, 0
     bnez    a7, 2f
+#if XTS_DISP_HAS_OLED
     movi    a6, g_oled_fault_pend
     l32i    a7, a6, 0
     beqz    a7, .Loled_retry
@@ -931,6 +966,7 @@ hal_display_blit_1bit:
     bgeu    a7, a6, .Loled_retry
     retw.n
 .Loled_retry:
+#endif
     call8   hal_display_init
     movi    a6, g_xt_disp_state
     l32i    a7, a6, 0
@@ -940,8 +976,11 @@ hal_display_blit_1bit:
     movi    a4, g_board_cfg
     l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
 2:
+#if XTS_DISP_HAS_EPD
     movi    a8, 2
     beq     a5, a8, .Ldb_epd
+#endif
+#if XTS_DISP_HAS_OLED
 
     /* === SSD1306 128x64 OLED: DJB2 hash dedup over 1024B fb === */
     movi    a8, 5381
@@ -1008,8 +1047,12 @@ hal_display_blit_1bit:
 .Loled_blit_failed:
     call8   oled_record_fault
     retw.n
+#else
+    j       .Ldb_done
+#endif /* XTS_DISP_HAS_OLED */
 
 
+#if XTS_DISP_HAS_EPD
 .Ldb_epd:
     /* === 250x122 E-Paper: render native wide UI (mode=4) -> hash -> rotate -> refresh === */
     movi    a8, mc_ui_render_last_band
@@ -1269,6 +1312,7 @@ hal_display_blit_1bit:
     movi    a6, g_xt_disp_state
     movi    a8, 2
     s32i    a8, a6, 0
+#endif /* XTS_DISP_HAS_EPD */
 .Ldb_done:
     retw.n
     .size hal_display_blit_1bit, .-hal_display_blit_1bit
@@ -1284,9 +1328,11 @@ hal_display_blit_1bit:
     .type hal_display_off, @function
 hal_display_off:
     entry   sp, 32
+#if XTS_DISP_HAS_OLED
     movi    a4, g_oled_fault_pend
     movi    a5, 0
     s32i    a5, a4, 0
+#endif
     movi    a4, g_xt_disp_state
     l32i    a5, a4, 0
     beqz    a5, .Ldoff_done
@@ -1298,9 +1344,11 @@ hal_display_off:
     movi    a4, g_board_cfg
     l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
     beqz    a5, .Ldoff_done
+#if XTS_DISP_HAS_EPD
     movi    a8, 2
     beq     a5, a8, .Ldoff_epd
-
+#endif
+#if XTS_DISP_HAS_OLED
     /* SSD1306 Display OFF (0xAE = first byte of .Lssd1306_init_seq) */
     movi    a10, SSD1306_I2C_ADDR_W
     movi    a11, 0x00
@@ -1308,7 +1356,11 @@ hal_display_off:
     movi    a13, 1
     call8   i2c0_send_block
     retw.n
+#else
+    j       .Ldoff_done
+#endif
 
+#if XTS_DISP_HAS_EPD
 .Ldoff_epd:
     movi    a4, g_epd_panel
     l32i    a5, a4, 0
@@ -1322,6 +1374,7 @@ hal_display_off:
     movi    a11, .Lepd_s82_slp
     movi    a12, 1
     call8   epd_send
+#endif
 .Ldoff_done:
     retw.n
     .size hal_display_off, .-hal_display_off

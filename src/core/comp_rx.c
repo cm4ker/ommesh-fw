@@ -814,7 +814,7 @@ void mc_companion_upsert_advert(NodeState *node, const Packet *pkt) {
     }
 
     u8 flags = pay[100];
-    if (mc_timesync_learn_pub) mc_timesync_learn_pub(pay, flags & 0x0Fu);
+    if (mc_timesync_learn_pub) mc_timesync_learn_pub(pay);
 
     slot->last_advert_ts = adv_ts;
     slot->lastmod        = node->rtc_sec;

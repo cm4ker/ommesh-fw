@@ -4,22 +4,45 @@
  * ============================================================================ */
 #include "mc_core.h"
 
+#if !(defined(ARCH_ARM) && (defined(ROLE_COMPANION) || defined(ROLE_REPEATER)))
+#define CLI_HAS_WIFI 1
+#else
+#define CLI_HAS_WIFI 0
+#endif
+
+#if CLI_HAS_WIFI
+#if !defined(ROLE_COMPANION)
 extern void mc_wifi_rt_mqtt_request_status(void) __attribute__((weak));
+extern void mc_wifi_rt_get_mqtt_info(u32 out5[5]) __attribute__((weak));
+extern u32  mc_wifi_rt_get_mqtt_broker_state(u32 idx) __attribute__((weak));
+extern i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
+                                    u32 ota_code, u32 now_ms) __attribute__((weak));
+#endif
 extern u32  mc_wifi_rt_get_ip(void)              __attribute__((weak));
 extern u32  mc_wifi_rt_get_state(void)           __attribute__((weak));
 extern i32  mc_wifi_rt_get_init_err(void)        __attribute__((weak));
 extern u32  mc_wifi_rt_is_active(void)           __attribute__((weak));
-extern void mc_wifi_rt_get_mqtt_info(u32 out5[5]) __attribute__((weak));
-extern i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
-                                    u32 ota_code, u32 now_ms) __attribute__((weak));
 extern u32  mc_wifi_rt_start_tcp_ota(u32 now_ms) __attribute__((weak));
+#endif
+#if !defined(ROLE_COMPANION)
 extern void app_start_ble_ota(u32 pin, u32 now_ms) __attribute__((weak));
+extern void mc_timesync_set_key(const u8 *pub32_or_null) __attribute__((weak));
+#endif
+#if !defined(TARGET_BOARD_XIAO_C6)
 extern u32  mc_ui_cli_screen(const NodeState *node, const u8 *arg, u32 arg_len, u8 *out, u32 cap) __attribute__((weak));
+#endif
+#if !defined(ARCH_ARM)
 extern void hal_esp_ota_select_slot(u32 slot, u32 st) __attribute__((weak));
 extern u32  g_esp_booted_slot __attribute__((weak));
+#endif
 extern void *g_ota_active_sess __attribute__((weak));
 extern void mc_ota_sync_active_policy(const void *pol) __attribute__((weak));
+#if !defined(ROLE_REPEATER)
 extern u8   g_comp_cli_non_serial __attribute__((weak));
+extern OtaPolicy g_comp_ota_policy __attribute__((weak));
+extern u8   g_comp_ota_roots[128] __attribute__((weak));
+extern u8   g_comp_ota_owners[128] __attribute__((weak));
+#endif
 extern u32  mc_fwpull_cli_start(void *node, void *ota_sess, u32 is_comp, u32 install_after,
                                 u8 *resp, u32 cap) __attribute__((weak));
 extern u32  mc_fwpull_install_now(void *node, void *ota_sess, u8 *resp, u32 cap) __attribute__((weak));
@@ -28,10 +51,6 @@ extern void mc_fwpull_abort_if_off(void *ota_sess) __attribute__((weak));
 extern u32  mc_fwpull_format_status(u8 *out, u32 cap) __attribute__((weak));
 extern u32  mc_fwpull_format_info(void *node, void *ota_sess, u32 serial, u32 is_comp,
                                   u8 *out, u32 cap) __attribute__((weak));
-extern OtaPolicy g_comp_ota_policy __attribute__((weak));
-extern u8   g_comp_ota_roots[128] __attribute__((weak));
-extern u8   g_comp_ota_owners[128] __attribute__((weak));
-extern void mc_timesync_set_key(const u8 *pub32_or_null) __attribute__((weak));
 
 static bool parse_hex_bytes(const u8 *s, u32 len, u8 *dst, u32 expected_bytes) {
     if (len != expected_bytes * 2u) return false;
@@ -182,6 +201,8 @@ u32 mc_cli_bridge_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
 /* ============================================================================
  * 2. Wi-Fi & MQTT Observer CLI (Repeater & Companion)
  * ============================================================================ */
+#if CLI_HAS_WIFI
+#if !defined(ROLE_COMPANION)
 static i32 parse_on_off_strict(const u8 *s, u32 len) {
     while (len > 0u && *s == ' ') { s++; len--; }
     while (len > 0u && s[len - 1u] == ' ') { len--; }
@@ -208,6 +229,7 @@ static void sanitize_mqtt_iata(const u8 *s, u32 len, u8 *dst16) {
     }
     dst16[n] = 0u;
 }
+#endif
 
 static void put_ipv4(u8 *out, u32 cap, u32 *pos, u32 ip) {
     mc_buf_put_u32(out, cap, pos, ip & 0xFFu);        mc_buf_putc(out, cap, pos, '.');
@@ -215,9 +237,14 @@ static void put_ipv4(u8 *out, u32 cap, u32 *pos, u32 ip) {
     mc_buf_put_u32(out, cap, pos, (ip >> 16) & 0xFFu);mc_buf_putc(out, cap, pos, '.');
     mc_buf_put_u32(out, cap, pos, (ip >> 24) & 0xFFu);
 }
+#endif
 
 u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
                          const u8 *cmd, u32 len, u8 *resp, u32 cap) {
+#if !CLI_HAS_WIFI
+    (void)node; (void)is_comp; (void)cmd; (void)len; (void)resp; (void)cap;
+    return 0u;
+#else
     (void)node;
     mc_cli_prefs_ensure_init();
     CliPrefs *cp = &g_cli_prefs;
@@ -250,6 +277,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         }
         return pos;
     }
+#if !defined(ROLE_REPEATER)
     if (is_comp && mc_str_eq(cmd, len, "get wifi.pwd")) {
         u8 *ns = (u8 *)mc_weak_ptr((void *)&g_comp_cli_non_serial);
         if (ns && *ns != 0u) {
@@ -260,6 +288,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_wifi_pwd);
         return pos;
     }
+#endif
     if ((pfx = mc_str_starts(cmd, len, "set wifi.pwd ")) != 0u) {
         u32 n = len - pfx;
         if (n > 64u) n = 64u;
@@ -341,6 +370,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
 
     if (is_comp) return 0u;
 
+#if !defined(ROLE_COMPANION)
     /* Repeater MQTT Observer CLI */
     if (mc_str_eq(cmd, len, "send mqtt.status")) {
         void (*req)(void) = (void (*)(void))mc_weak_ptr((void *)mc_wifi_rt_mqtt_request_status);
@@ -351,13 +381,21 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
     if (mc_str_eq(cmd, len, "get mqtt.status")) {
         u32 info[5] = { 0u, 0u, 0u, 0u, 0u };
         void (*get_info)(u32 *) = (void (*)(u32 *))mc_weak_ptr((void *)mc_wifi_rt_get_mqtt_info);
+        u32  (*get_bst)(u32)    = (u32  (*)(u32))mc_weak_ptr((void *)mc_wifi_rt_get_mqtt_broker_state);
         if (get_info) {
             get_info(info);
         } else {
             u32 (*get_st)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_state);
             info[0] = (get_st && get_st() == 6u /* WIFI_ST_CONNECTED */) ? 1u : 0u;
         }
+        u32 mct_st = get_bst ? get_bst(0u) : 0u;
+        u32 om_st  = get_bst ? get_bst(1u) : info[2];
+        bool mct_en    = ((g_rptr_mqtt_brokers & 0x01u) != 0u);
         bool ommesh_en = ((g_rptr_mqtt_brokers & 0x08u) != 0u);
+        bool iata_bad  = (g_rptr_mqtt_iata[0] == 0u ||
+                          (g_rptr_mqtt_iata[0] == 'U' && g_rptr_mqtt_iata[1] == 'N' &&
+                           g_rptr_mqtt_iata[2] == 'S' && g_rptr_mqtt_iata[3] == 'E' &&
+                           g_rptr_mqtt_iata[4] == 'T' && g_rptr_mqtt_iata[5] == 0u));
         mc_buf_puts(resp, cap, &pos, "> wifi:");
         mc_buf_puts(resp, cap, &pos, info[0] ? "up" : "down");
         mc_buf_puts(resp, cap, &pos, " ntp:");
@@ -367,11 +405,18 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         }
         mc_buf_puts(resp, cap, &pos, " iata:");
         mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_mqtt_iata);
+        mc_buf_puts(resp, cap, &pos, " meshcoretel:");
+        if (!mct_en)           mc_buf_puts(resp, cap, &pos, "off");
+        else if (iata_bad)     mc_buf_puts(resp, cap, &pos, "invalid iata");
+        else if (mct_st == 3u) mc_buf_puts(resp, cap, &pos, "up");
+        else if (mct_st != 0u) mc_buf_puts(resp, cap, &pos, "conn");
+        else                   mc_buf_puts(resp, cap, &pos, "wait");
         mc_buf_puts(resp, cap, &pos, " ommesh:");
-        if (!ommesh_en)          mc_buf_puts(resp, cap, &pos, "off");
-        else if (info[2] == 3u)  mc_buf_puts(resp, cap, &pos, "up");
-        else if (info[2] != 0u)  mc_buf_puts(resp, cap, &pos, "conn");
-        else                     mc_buf_puts(resp, cap, &pos, "wait");
+        if (!ommesh_en)        mc_buf_puts(resp, cap, &pos, "off");
+        else if (iata_bad)     mc_buf_puts(resp, cap, &pos, "invalid iata");
+        else if (om_st == 3u)  mc_buf_puts(resp, cap, &pos, "up");
+        else if (om_st != 0u)  mc_buf_puts(resp, cap, &pos, "conn");
+        else                   mc_buf_puts(resp, cap, &pos, "wait");
         mc_buf_puts(resp, cap, &pos, " status:");
         mc_buf_puts(resp, cap, &pos, cp->mqtt_status_cfg ? "on" : "off");
         mc_buf_puts(resp, cap, &pos, " tx:");
@@ -552,7 +597,9 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
         return pos;
     }
+#endif /* !ROLE_COMPANION */
     return 0u;
+#endif /* CLI_HAS_WIFI */
 }
 
 /* ============================================================================
@@ -568,6 +615,7 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
     /* screen / ui — inspect live display state or control page/OTA overlay remotely */
     if (mc_str_eq(cmd, len, "screen") || mc_str_eq(cmd, len, "ui")
         || mc_str_starts(cmd, len, "screen ") != 0u) {
+#if !defined(TARGET_BOARD_XIAO_C6)
         u32 (*scr_cli)(const NodeState *, const u8 *, u32, u8 *, u32) =
             (u32 (*)(const NodeState *, const u8 *, u32, u8 *, u32))mc_weak_ptr((void *)mc_ui_cli_screen);
         if (scr_cli) {
@@ -575,10 +623,12 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
             u32 n = scr_cli(node, cmd + off, len - off, resp, cap);
             if (n > 0u) return n;
         }
+#endif
         mc_buf_puts(resp, cap, &pos, "Error: no display UI");
         return pos;
     }
 
+#if !defined(ROLE_COMPANION)
     /* start ota ble / fw ble / fw ble open */
     if (mc_str_eq(cmd, len, "fw ble") || mc_str_eq(cmd, len, "fw ble open")
         || (!is_comp && mc_str_starts(cmd, len, "start ota ble") != 0u)) {
@@ -600,15 +650,20 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
             mc_buf_puts(resp, cap, &pos, "Error: companion accepts BLE/USB OTA directly (use 'fw check' or app)");
             return pos;
         }
+#if CLI_HAS_WIFI
         i32 (*start_ap)(const u8 *, u32, const u8 *, u32, u32, u32) =
             (i32 (*)(const u8 *, u32, const u8 *, u32, u32, u32))mc_weak_ptr((void *)mc_wifi_rt_start_ap_ota);
         if (start_ap && start_ap((const u8 *)"MeshCore-OTA", 12u, (const u8 *)"meshcore1", 9u, 123456u, node->uptime_ms) == 0) {
             mc_buf_puts(resp, cap, &pos, "OK - Wi-Fi AP 'MeshCore-OTA' (pwd: meshcore1) 15m: http://192.168.4.1/update code 123456");
-        } else {
+        } else
+#endif
+        {
             mc_buf_puts(resp, cap, &pos, "Error: no Wi-Fi on this board (use 'fw ble' or 'fw check')");
         }
         return pos;
     }
+#endif
+#if CLI_HAS_WIFI
     /* fw tcp (Repeater & Companion on ESP32 Wi-Fi) */
     if (mc_str_eq(cmd, len, "fw tcp")) {
         u32 (*start_tcp)(u32) = (u32 (*)(u32))mc_weak_ptr((void *)mc_wifi_rt_start_tcp_ota);
@@ -628,6 +683,7 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, ":5000");
         return pos;
     }
+#endif
 
     /* fw help / fw ? */
     if (mc_str_eq(cmd, len, "fw help") || mc_str_eq(cmd, len, "fw ?")) {
@@ -739,32 +795,42 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
     if (mc_str_eq(cmd, len, "fw rollback")) {
+#if !defined(ARCH_ARM)
         const u32 *booted = (const u32 *)mc_weak_ptr((void *)&g_esp_booted_slot);
         void (*sel)(u32, u32) = (void (*)(u32, u32))mc_weak_ptr((void *)hal_esp_ota_select_slot);
-        extern u32 app_techo_rollback(void) __attribute__((weak));
-        u32 (*trb)(void) = (u32 (*)(void))mc_weak_ptr((void *)app_techo_rollback);
         if (booted && sel) {
             sel((*booted) ^ 1u, 2u);
             node->flags |= NODE_FLAG_REBOOT;
             mc_buf_puts(resp, cap, &pos, "OK - switching to previous fw, rebooting in 2s (~15s offline)");
-        } else if (trb && trb() != 0u) {
+        } else {
+            mc_buf_puts(resp, cap, &pos, "Error: no previous firmware stored on this node");
+        }
+#else
+        extern u32 app_techo_rollback(void) __attribute__((weak));
+        u32 (*trb)(void) = (u32 (*)(void))mc_weak_ptr((void *)app_techo_rollback);
+        if (trb && trb() != 0u) {
             mc_buf_puts(resp, cap, &pos, "OK - switching to previous fw, rebooting in 2s (~15s offline)");
         } else {
-#if defined(ARCH_ARM)
             if (node && node->board_id != BOARD_TECHO) {
                 mc_buf_puts(resp, cap, &pos, "Error: rollback not supported on this board (single slot)");
                 return pos;
             }
-#endif
             mc_buf_puts(resp, cap, &pos, "Error: no previous firmware stored on this node");
         }
+#endif
         return pos;
     }
 
     /* get/set fw.root */
     if (mc_str_eq(cmd, len, "get fw.root")) {
+#if defined(ROLE_COMPANION)
+        const OtaPolicy *cpol = (const OtaPolicy *)mc_weak_ptr((void *)&g_comp_ota_policy);
+        const u8 *roots_ptr   = (const u8 *)mc_weak_ptr((void *)g_comp_ota_roots);
+        u32 roots_cnt = (cpol && roots_ptr) ? cpol->root_cnt : 0u;
+#else
         const u8 *roots_ptr = g_rptr_ota_roots;
         u32 roots_cnt = cp->fw_root_cnt;
+#if !defined(ROLE_REPEATER)
         if (is_comp) {
             const OtaPolicy *cpol = (const OtaPolicy *)mc_weak_ptr((void *)&g_comp_ota_policy);
             const u8 *crts = (const u8 *)mc_weak_ptr((void *)g_comp_ota_roots);
@@ -773,6 +839,8 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
                 roots_cnt = cpol->root_cnt;
             }
         }
+#endif
+#endif
         mc_buf_puts(resp, cap, &pos, "> ");
         if (roots_cnt == 0u) {
             mc_buf_puts(resp, cap, &pos, "none, unsigned updates accepted over BLE, Wi-Fi and USB, none over LoRa");
@@ -792,20 +860,29 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
             mc_buf_puts(resp, cap, &pos, "Error: a pinned root can only be changed on the serial console");
             return pos;
         }
+        cp->fw_root_cnt = cnt;
+#if !defined(ROLE_COMPANION)
         if (cnt > 0u) memcpy(g_rptr_ota_roots, tmp, (u32)cnt * 32u);
-        cp->fw_root_cnt             = cnt;
         g_rptr_ota_policy.roots     = g_rptr_ota_roots;
         g_rptr_ota_policy.root_cnt  = cnt;
+#endif
         {
+            const void *active_pol = NULL;
+#if !defined(ROLE_COMPANION)
+            active_pol = (const void *)&g_rptr_ota_policy;
+#endif
+#if !defined(ROLE_REPEATER)
             OtaPolicy *cpol = (OtaPolicy *)mc_weak_ptr((void *)&g_comp_ota_policy);
             u8 *crts = (u8 *)mc_weak_ptr((void *)g_comp_ota_roots);
             if (cpol && crts) {
                 if (cnt > 0u) memcpy(crts, tmp, (u32)cnt * 32u);
                 cpol->roots    = crts;
                 cpol->root_cnt = cnt;
+                if (is_comp) active_pol = (const void *)cpol;
             }
+#endif
             void (*sync_pol)(const void *) = (void (*)(const void *))mc_weak_ptr((void *)mc_ota_sync_active_policy);
-            if (sync_pol) sync_pol((is_comp && cpol) ? (const void *)cpol : (const void *)&g_rptr_ota_policy);
+            if (sync_pol && active_pol) sync_pol(active_pol);
         }
         if (cnt == 0u) {
             mc_buf_puts(resp, cap, &pos, "OK - unsigned updates accepted over BLE, Wi-Fi and USB, none over LoRa");
@@ -817,8 +894,14 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
 
     /* get/set fw.owner */
     if (mc_str_eq(cmd, len, "get fw.owner")) {
+#if defined(ROLE_COMPANION)
+        const OtaPolicy *cpol = (const OtaPolicy *)mc_weak_ptr((void *)&g_comp_ota_policy);
+        const u8 *own_ptr     = (const u8 *)mc_weak_ptr((void *)g_comp_ota_owners);
+        u32 own_cnt = (cpol && own_ptr) ? cpol->owner_cnt : 0u;
+#else
         const u8 *own_ptr = g_rptr_ota_owners;
         u32 own_cnt = cp->fw_owner_cnt;
+#if !defined(ROLE_REPEATER)
         if (is_comp) {
             const OtaPolicy *cpol = (const OtaPolicy *)mc_weak_ptr((void *)&g_comp_ota_policy);
             const u8 *cown = (const u8 *)mc_weak_ptr((void *)g_comp_ota_owners);
@@ -827,6 +910,8 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
                 own_cnt = cpol->owner_cnt;
             }
         }
+#endif
+#endif
         mc_buf_puts(resp, cap, &pos, "> ");
         if (own_cnt == 0u) {
             mc_buf_puts(resp, cap, &pos, "none, the root's signature is enough");
@@ -850,20 +935,29 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
             mc_buf_puts(resp, cap, &pos, "Error: a pinned owner key can only be changed on the serial console");
             return pos;
         }
+        cp->fw_owner_cnt = cnt;
+#if !defined(ROLE_COMPANION)
         if (cnt > 0u) memcpy(g_rptr_ota_owners, tmp, (u32)cnt * 32u);
-        cp->fw_owner_cnt            = cnt;
         g_rptr_ota_policy.owners    = g_rptr_ota_owners;
         g_rptr_ota_policy.owner_cnt = cnt;
+#endif
         {
+            const void *active_pol = NULL;
+#if !defined(ROLE_COMPANION)
+            active_pol = (const void *)&g_rptr_ota_policy;
+#endif
+#if !defined(ROLE_REPEATER)
             OtaPolicy *cpol = (OtaPolicy *)mc_weak_ptr((void *)&g_comp_ota_policy);
             u8 *cown = (u8 *)mc_weak_ptr((void *)g_comp_ota_owners);
             if (cpol && cown) {
                 if (cnt > 0u) memcpy(cown, tmp, (u32)cnt * 32u);
                 cpol->owners    = cown;
                 cpol->owner_cnt = cnt;
+                if (is_comp) active_pol = (const void *)cpol;
             }
+#endif
             void (*sync_pol)(const void *) = (void (*)(const void *))mc_weak_ptr((void *)mc_ota_sync_active_policy);
-            if (sync_pol) sync_pol((is_comp && cpol) ? (const void *)cpol : (const void *)&g_rptr_ota_policy);
+            if (sync_pol && active_pol) sync_pol(active_pol);
         }
         mc_buf_puts(resp, cap, &pos, cnt ? "OK - owner key pinned" : "OK - the root's signature is enough");
         return pos;
@@ -948,6 +1042,7 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
 
+#if !defined(ROLE_COMPANION)
     /* get/set fw.serve (Repeater) */
     if (!is_comp && mc_str_eq(cmd, len, "get fw.serve")) {
         mc_buf_puts(resp, cap, &pos, cp->fw_serve ? "> on" : "> off");
@@ -966,7 +1061,9 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
                                                   : "OK - fw.serve=off");
         return pos;
     }
+#endif
 
+#if CLI_HAS_WIFI
     /* get/set fw.server */
     if (mc_str_eq(cmd, len, "get fw.server")) {
         mc_buf_puts(resp, cap, &pos, "> ");
@@ -992,7 +1089,9 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, cp->fw_server);
         return pos;
     }
+#endif
 
+#if !defined(ROLE_COMPANION)
     /* get/set time.key (Repeater; serial-only for set) */
     if (!is_comp && mc_str_eq(cmd, len, "get time.key")) {
         mc_buf_puts(resp, cap, &pos, "> ");
@@ -1030,6 +1129,7 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, "Error: default, or public key (64 hex digits)");
         return pos;
     }
+#endif
 
     return 0u;
 }
@@ -1039,6 +1139,14 @@ const char *mc_cli_fw_server_str(void) {
     return g_cli_prefs.fw_server;
 }
 
+u32 mc_cli_get_mqtt_flags(void) {
+    mc_cli_prefs_ensure_init();
+    return ((u32)(g_cli_prefs.mqtt_status_cfg != 0u))
+         | ((u32)(g_cli_prefs.mqtt_packets    != 0u) << 1)
+         | ((u32)(g_cli_prefs.mqtt_tx         != 0u) << 2)
+         | ((u32)(g_cli_prefs.mqtt_raw        != 0u) << 3);
+}
+
 #define MC_WIFI_AUTOSTART_RETRY_MS 10000u
 
 /* Deferred Wi-Fi STA auto-start for Repeater & Companion (Issues #25 & #35).
@@ -1046,6 +1154,10 @@ const char *mc_cli_fw_server_str(void) {
 u32 mc_wifi_autostart_tick(u32 now_ms, u32 *state,
                            i32 (*start_sta_fn)(const u8 *ssid, u32 ssid_len,
                                                const u8 *pwd, u32 pwd_len)) {
+#if !CLI_HAS_WIFI
+    (void)now_ms; (void)state; (void)start_sta_fn;
+    return 0u;
+#else
     if (!state || *state == 1u) return 0u;
     if (*state == 0u) {
         if (now_ms < 2000u) return 0u;
@@ -1072,4 +1184,5 @@ u32 mc_wifi_autostart_tick(u32 now_ms, u32 *state,
     if (next_ms <= 1u) next_ms = 2u;
     *state = next_ms;
     return 0u;
+#endif
 }

@@ -20,15 +20,19 @@ __attribute__((weak)) extern const u8 board_config[];
 #elif defined(ARCH_XTENSA)
 __attribute__((weak)) extern const u8 g_board_cfg[];
 #endif
+#if !defined(ROLE_REPEATER)
 __attribute__((weak)) extern u32    g_comp_contact_cnt;
 __attribute__((weak)) extern u8     g_comp_contacts[];
 __attribute__((weak)) extern Packet g_comp_tx_pkt;
 __attribute__((weak)) extern McCompTxQueue g_comp_txq;
-__attribute__((weak)) void mc_stats_note_err_event(void);
 __attribute__((weak)) void mc_companion_apply_flood_scope(Packet *pkt);
+#endif
+__attribute__((weak)) void mc_stats_note_err_event(void);
 __attribute__((weak)) void mc_packet_hash(const Packet *pkt, u8 *out8);
 __attribute__((weak)) u32  mc_seen_check_add(SeenTable *tbl, const u8 *hash8);
+#if !defined(TARGET_BOARD_XIAO_C6)
 __attribute__((weak)) u32  mc_ui_handle_screen_bin(const NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+#endif
 
 /* ============================================================================
  * 1. 32-Slot Expected ACK Table (8 primary + 24 overflow)
@@ -565,6 +569,7 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         u32 found = 0;
         const u8 *peer_pub = NULL;
 
+#if !defined(ROLE_REPEATER)
         /* 1. Search companion contacts first */
         u32 *ccnt_p = (u32 *)mc_weak_ptr((void *)&g_comp_contact_cnt);
         u8  *carr_p = (u8 *)mc_weak_ptr((void *)g_comp_contacts);
@@ -582,6 +587,7 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
                 }
             }
         }
+#endif
         /* 2. Fallback to node->neighbors */
         if (!found) {
             u32 ncnt = node->neighbor_count;
@@ -599,6 +605,7 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
             out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_NOT_FOUND;
             return 2;
         }
+#if !defined(ROLE_REPEATER)
         McCompTxQueue *txq = (McCompTxQueue *)mc_weak_ptr((void *)&g_comp_txq);
         if (txq && txq->count >= MC_COMP_TXQ_CAP) {
             void (*err_fn)(void) = (void (*)(void))mc_weak_ptr((void *)mc_stats_note_err_event);
@@ -606,6 +613,7 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
             out[0] = RESP_CODE_ERR; out[1] = ERR_CODE_TABLE_FULL;
             return 2;
         }
+#endif
 
         u8 temp[200];
         u8 digest[32];
@@ -637,6 +645,7 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
 #endif
 
         u8 sent_flag = 1u; /* default FLOOD */
+#if !defined(ROLE_REPEATER)
         Packet *txp = (Packet *)mc_weak_ptr((void *)&g_comp_tx_pkt);
         if (txp) {
             memset(txp, 0, 12);
@@ -679,6 +688,10 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
             }
             node->flags |= NODE_FLAG_TX_PENDING;
         }
+#else
+        (void)contact_slot;
+        (void)out_path_len;
+#endif
 
         out[0] = MCEP_OPCODE;
         out[1] = MCEP_SUB_SEND_PEER_DATA;
@@ -770,12 +783,14 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
 
     /* --- 0x70 0x05 SUB_SCREEN (remote UI state & live framebuffer dump) --- */
     if (sub == MCEP_SUB_SCREEN) {
+#if !defined(TARGET_BOARD_XIAO_C6)
         u32 (*scr_fn)(const NodeState *, const u8 *, u32, u8 *, u32) =
             (u32 (*)(const NodeState *, const u8 *, u32, u8 *, u32))mc_weak_ptr((void *)mc_ui_handle_screen_bin);
         if (scr_fn) {
             u32 n = scr_fn(node, in, in_len, out, out_cap);
             if (n > 0u) return n;
         }
+#endif
         out[0] = RESP_CODE_ERR;
         out[1] = MCEP_ERR_UNSUPPORTED;
         return 2u;
