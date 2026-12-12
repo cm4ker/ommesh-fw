@@ -2359,7 +2359,28 @@ static void wrt_rs_station_lost(u32 now_ms) {
     g_sta_retry_wait = 1u;
 }
 
-i32 mc_wifi_rt_poll(u32 now_ms) {
+static void wrt_rs_expire(u32 sock) {
+#if defined(ARCH_XTENSA)
+    ++g_capp_diag[CAPP_IDLE_CLOSE];
+    /* A silent close can leave a reader asleep on the phone. Send a
+     * best-effort FIN on an established connection only. Never reserve
+     * the sole listener waiting for a disconnected client to reply. */
+    TcpSock *sk = &g_wifi_net.socks[sock];
+    if (sk->state == TCP_ST_ESTABLISHED && mc_net_arp_lookup(&g_wifi_net, sk->rip)) {
+        u32 n = mc_tcp_close(&g_wifi_net, sock, g_wifi_eth_tx);
+        if (n) wrt_wrap_and_tx(g_wifi_eth_tx, n);
+    }
+#endif
+    g_wifi_net.socks[sock].state = TCP_ST_CLOSED;
+    g_wifi_comp_rx_len = 0u;
+    g_wifi_comp_discard = 0u;
+    wrt_comp_tx_clear();
+    g_wifi_app.comp_listen_sock =
+        (u8)mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
+}
+
+static i32 wrt_poll_once(u32 now_ms, u32 *idle_check) {
+    (void)idle_check;
     g_wifi_app_clock = now_ms;
 #if defined(ARCH_XTENSA)
     /* After deinit, g_s3_wifi_up is zero and the scheduler grants BLE
@@ -2477,18 +2498,34 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
             /* A missed final ACK must not reserve the only listening
              * socket for the full established-connection idle timeout. */
             u32 idle = sk->state == TCP_ST_SYN_RCVD ? 8000u : 60000u;
+            u32 period = 15000u;
+#if defined(ARCH_XTENSA)
+            /* Keep healthy links at one probe per 15 s. While awaiting
+             * an ACK, retry every 5 s within the original 60 s limit. */
+            if (sk->app_probe_ms != sk->app_last_rx_ms) period = 5000u;
+#endif
             if ((u32)(now_ms - sk->app_last_rx_ms) >= idle) {
 #if defined(ARCH_XTENSA)
-                ++g_capp_diag[CAPP_IDLE_CLOSE];
+                if (sk->state == TCP_ST_ESTABLISHED) {
+                    /* A reply can already be in the DMA ring when the
+                     * scheduler returns to Wi-Fi at the deadline. */
+                    *idle_check = comp;
+                    goto rx_poll;
+                }
 #endif
-                sk->state = TCP_ST_CLOSED;
-                g_wifi_comp_rx_len = 0u;
-                g_wifi_comp_discard = 0u;
-                wrt_comp_tx_clear();
-                comp = (u32)mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
-                g_wifi_app.comp_listen_sock = (u8)comp;
-            } else if ((u32)(now_ms - sk->app_probe_ms) >= 15000u) {
+                wrt_rs_expire(comp);
+                comp = g_wifi_app.comp_listen_sock;
+            } else if ((u32)(now_ms - sk->app_probe_ms) >= period) {
                 sk->app_probe_ms = now_ms;
+#if defined(ARCH_XTENSA)
+                /* RS peers are on the local subnet. Resolve a missing
+                 * address instead of probing via the default gateway. */
+                if (!mc_net_arp_lookup(&g_wifi_net, sk->rip)) {
+                    u32 len = mc_net_build_arp_req(&g_wifi_net, sk->rip, g_wifi_eth_tx);
+                    if (wrt_wrap_and_tx(g_wifi_eth_tx, len) > 0) wrt_expect_reply(now_ms);
+                    goto rx_poll;
+                }
+#endif
                 u32 n = mc_tcp_companion_probe(&g_wifi_net, comp, g_wifi_eth_tx);
                 if (n) {
                     i32 result = wrt_wrap_and_tx(g_wifi_eth_tx, n);
@@ -3186,6 +3223,22 @@ rx_poll:;
     } else if (ev == 2) {
         g_wifi_app.espnow_rx++;
     }
+    return ev;
+}
+
+i32 mc_wifi_rt_poll(u32 now_ms) {
+    u32 check = TCPSOCK_MAX;
+    i32 ev = wrt_poll_once(now_ms, &check);
+#if defined(ARCH_XTENSA)
+    /* Exactly one bounded RX pass. Unrelated traffic, ARP and our own
+     * probes cannot keep a stale socket open. */
+    if (check < TCPSOCK_MAX && check == g_wifi_app.comp_listen_sock) {
+        const TcpSock *sk = &g_wifi_net.socks[check];
+        if (sk->state == TCP_ST_ESTABLISHED && (sk->user_state & WIFI_APP_RS_SOCKET) &&
+            wrt_app_rs_peer(sk->rip) && (u32)(now_ms - sk->app_last_rx_ms) >= 60000u)
+            wrt_rs_expire(check);
+    }
+#endif
     return ev;
 }
 

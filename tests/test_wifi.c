@@ -614,6 +614,65 @@ static void test_wifi_mac(void) {
     t_pass("802.11 AES-128-CCMP encrypted STA->AP data frame");
 }
 
+#if defined(ARCH_XTENSA)
+static void test_s3_companion_arp(u8 *sta, u8 *frame) {
+    extern u32 mc_tcp_companion_probe(void *net, u32 sock_idx, u8 *out);
+    const u32 gw = 0x0104A8C0u, phone = 0x0304A8C0u;
+    const u8 local[6] = {2, 0, 0, 0, 0, 2}, router[6] = {2, 0, 0, 0, 0, 1};
+    const u8 mobile[6] = {2, 0, 0, 0, 0, 3}, moved[6] = {2, 0, 0, 0, 1, 3};
+    const u8 neighbor[6] = {2, 0, 0, 0, 0, 4};
+    for (u32 order = 0u; order < 3u; ++order) {
+        mc_net_init(sta, local, 0u);
+        sta[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(sta + NET_OFF_IP, 0x0204A8C0u);
+        wr_le32(sta + NET_OFF_MASK, 0x00FFFFFFu);
+        wr_le32(sta + NET_OFF_GW, gw);
+        CHECK_EQ(mc_tcp_listen(sta, TCP_PORT_COMPANION, TCP_ROLE_COMPANION), 0u, "ARP companion listener");
+        u8 *sk = sta + NET_OFF_SOCKS;
+        if (order == 0u) {
+            mc_net_arp_update(sta, gw, router);
+            mc_net_arp_update(sta, 0x0404A8C0u, neighbor);
+            mc_net_arp_update(sta, 0x0504A8C0u, neighbor);
+        }
+        mc_net_arp_update(sta, phone, mobile); /* last slot or not-yet-pinned slot zero */
+        sk[TCP_OFF_STATE] = TCP_ST_SYN_RCVD;
+        wr_le32(sk + TCP_OFF_RIP, phone);
+        wr_le16(sk + TCP_OFF_RPORT, 45000u);
+        wr_le16(sk + TCP_OFF_USER_STATE, 4u); /* WIFI_APP_RS_SOCKET */
+        if (order == 2u) {
+            for (u32 i = 4u; i <= 8u; ++i)
+                mc_net_arp_update(sta, (i << 24) | 0x0004A8C0u, neighbor);
+        }
+        /* When the gateway arrives late, relocate the phone even if full. */
+        mc_net_arp_update(sta, gw, router);
+        CHECK_EQ(rd_le32(sta + NET_OFF_ARP_TBL + ARP_ENT_IP), gw, "gateway retains slot zero");
+        CHECK(mc_net_arp_lookup(sta, phone) != NULL, "gateway ARP preserves pending companion");
+        sk[TCP_OFF_STATE] = TCP_ST_ESTABLISHED;
+        for (u32 i = 9u; i <= 16u; ++i)
+            mc_net_arp_update(sta, (i << 24) | 0x0004A8C0u, neighbor);
+        CHECK(mc_net_arp_lookup(sta, 0x1004A8C0u) != NULL, "ARP still learns new neighbors");
+        CHECK_EQ(mc_tcp_companion_probe(sta, 0u, frame), 54u, "probe built after ARP churn");
+        CHECK_MEM(frame, mobile, 6u, "probe reaches phone MAC after ARP churn");
+        mc_net_arp_update(sta, phone, moved);
+        mc_net_arp_update(sta, gw, neighbor);
+        CHECK_EQ(mc_tcp_companion_probe(sta, 0u, frame), 54u, "probe after MAC update");
+        CHECK_MEM(frame, moved, 6u, "same phone IP can learn a different MAC");
+        CHECK_MEM(sta + NET_OFF_ARP_TBL + ARP_ENT_MAC, neighbor, 6u, "gateway MAC can change");
+        if (order == 0u) {
+            sk[TCP_OFF_STATE] = TCP_ST_CLOSED;
+            mc_net_arp_update(sta, 0x1104A8C0u, neighbor);
+            CHECK(mc_net_arp_lookup(sta, phone) == NULL, "closed socket releases last ARP slot");
+            sk[TCP_OFF_STATE] = TCP_ST_ESTABLISHED;
+            sta[NET_OFF_IS_AP] = 1u;
+            mc_net_arp_update(sta, phone, mobile);
+            mc_net_arp_update(sta, 0x1204A8C0u, neighbor);
+            CHECK(mc_net_arp_lookup(sta, phone) == NULL, "AP keeps original ARP policy");
+        }
+    }
+    t_pass("S3 active LAN Companion and gateway survive ARP replacement in either order");
+}
+#endif
+
 static void test_net_ip_tcp(void) {
     static u8 cli[NET_STATE_SIZE] ALIGN4;
     static u8 srv[NET_STATE_SIZE] ALIGN4;
@@ -624,6 +683,9 @@ static void test_net_ip_tcp(void) {
     const u8 cli_mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
     const u8 srv_mac[6] = { 0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE };
 
+#if defined(ARCH_XTENSA)
+    test_s3_companion_arp(cli, eth_a);
+#endif
     mc_net_init(cli, cli_mac, 0);
     mc_net_init(srv, srv_mac, 1);
     CHECK_EQ(rd_le32(srv + NET_OFF_IP), 0x0104A8C0u, "AP IP = 192.168.4.1");
@@ -1513,6 +1575,71 @@ static void test_wifi_apps(void) {
         CHECK_EQ(inbox_after[14], 2u, "reminder does not retrieve the inbox");
         g_s3_ble_running = g_test_inbox_depth = 0u;
         t_pass("S3 deferred inbox notification coalesces behind six queued pushes");
+
+        /* Lose the first eight probes. The ninth reaches the phone, and
+         * its empty ACK is waiting in the ring at the original deadline. */
+        for (u32 dt = 10000u; dt <= 55000u; dt += 5000u) {
+            g_hal_tx_qn = 0u;
+            memset(g_hal_rx_buf, 0, 40);
+            g_hal_rx_buf[0] = WLAN_SUB_BEACON;
+            g_hal_rx_len = 40u;
+            mc_wifi_rt_poll(last_ack + dt);
+            CHECK_EQ(g_hal_tx_qn, dt < 15000u ? 0u : 1u, "15 s then bounded 5 s probe spacing");
+        }
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        CHECK_EQ(el, 54u, "repeated probe carries no command");
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, last_ack + 55001u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(tx_l, 54u, "phone answers late probe");
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        g_hal_tx_qn = 0u;
+        last_ack += 60000u;
+        mc_wifi_rt_poll(last_ack);
+        mc_wifi_rt_rx_diag(rx_after);
+        CHECK_EQ(rx_after[2], 1u, "queued ACK at idle deadline saves RS");
+        CHECK_EQ(rx_after[3], 0u, "ACK resets idle age without new data");
+        CHECK_EQ(g_hal_tx_qn, 0u, "no FIN on fresh ACK");
+        mc_wifi_rt_poll(last_ack + 5000u);
+        CHECK_EQ(g_hal_tx_qn, 0u, "back to 15 s after fresh ACK");
+
+        extern u32 mc_tcp_companion_probe(void *net, u32 sock_idx, u8 *out);
+        CHECK_EQ(mc_tcp_companion_probe(ap_net, (u32)cli_sk, eth_rep), 54u, "phone sends probe");
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, 54u, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        last_ack += 8000u;
+        mc_wifi_rt_poll(last_ack);
+        mc_wifi_rt_rx_diag(rx_after);
+        CHECK_EQ(rx_after[3], 0u, "peer keepalive refreshes RS idle age");
+        CHECK_EQ(g_hal_tx_qn, 1u, "only one response to peer keepalive");
+        t_pass("S3 RS recovers from missed probes and accepts a queued ACK at expiry");
+
+        /* A missing route must cause an ARP request, not a TCP packet
+         * sent to the wrong station. ARP does not acknowledge the probe. */
+        g_wifi_net[NET_OFF_ARP_TBL + ARP_ENT_VALID] = 0u;
+        g_hal_tx_qn = 0u;
+        mc_wifi_rt_poll(last_ack + 15000u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "resolve an absent peer before probing");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        CHECK_EQ(el, 42u, "only an ARP request");
+        CHECK_EQ(rd_le32(eth_tmp + 38u), 0x0104A8C0u, "ARP target is the peer");
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, last_ack + 15001u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(tx_l, 42u, "peer ARP reply");
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        g_hal_tx_qn = 0u;
+        mc_wifi_rt_poll(last_ack + 15002u);
+        mc_wifi_rt_rx_diag(rx_after);
+        CHECK_EQ(rx_after[3], 15002u, "ARP reply is not TCP liveness");
+        g_hal_tx_qn = 0u;
+        mc_wifi_rt_poll(last_ack + 20000u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "probe after resolution");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        CHECK_EQ(el, 54u, "probe after ARP has no payload");
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, last_ack + 20001u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(tx_l, 54u, "peer ACKs after ARP");
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        last_ack += 20002u;
+        mc_wifi_rt_poll(last_ack);
+        mc_wifi_rt_rx_diag(rx_after);
+        CHECK_EQ(rx_after[3], 0u, "probe ACK restores liveness");
+        t_pass("S3 RS re-resolves missing MAC before probing and waits for TCP ACK");
 #endif
 
         /* No packets arrive from that client again: send a keepalive, then
@@ -1537,8 +1664,15 @@ static void test_wifi_apps(void) {
         /* The mock has no autonomous AP beacons; retain association to
          * isolate a dead TCP peer from the separate 802.11 recovery. */
         g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        g_hal_tx_qn = 0u;
         mc_wifi_rt_poll(last_ack + 60000u);
 #if defined(ARCH_XTENSA)
+        CHECK_EQ(g_hal_tx_qn, 1u, "one FIN before freeing silent peer");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        CHECK_EQ(el, 54u, "no payload on timeout FIN");
+        CHECK_EQ(eth_tmp[47u], TCP_FLG_FIN | TCP_FLG_ACK, "wake phone reader via FIN");
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, last_ack + 60001u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(tx_l, 54u, "peer receives FIN and replies");
         CHECK_EQ(mc_wifi_rt_rx_hold(last_ack + 60000u, 32u, 0u), 0u, "idle timeout restores normal BLE schedule");
 #endif
         lsk = g_wifi_app[WAPP_OFF_COMP_LISTEN_SOCK];

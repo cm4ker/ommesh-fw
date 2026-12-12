@@ -67,9 +67,46 @@ void mc_net_restart_dhcp(NetState *net, u32 entropy) {
     net->dns_result = 0u;
     memset(net->arp, 0, sizeof(net->arp));
 }
+
+#if defined(ARCH_XTENSA)
+/* A local Companion probe needs the phone's MAC. Falling back to the
+ * gateway after an unrelated ARP broadcast can silently lose the probe. */
+static u32 arp_live_companion(const NetState *net, u32 ip) {
+    if (net->is_ap || net->dhcp_state != DHCP_ST_BOUND || !net->ip || !net->mask ||
+        !ip || ip == net->ip || (ip & net->mask) != (net->ip & net->mask) ||
+        !(ip & ~net->mask) || (ip & ~net->mask) == ~net->mask) return 0u;
+    for (u32 i = 0u; i < TCPSOCK_MAX; ++i) {
+        const TcpSock *sk = &net->socks[i];
+        if (sk->role == TCP_ROLE_COMPANION && sk->lport == TCP_PORT_COMPANION &&
+            sk->rip == ip && (sk->user_state & WIFI_APP_BITS) &&
+            (sk->state == TCP_ST_SYN_RCVD || sk->state == TCP_ST_ESTABLISHED)) return 1u;
+    }
+    return 0u;
+}
+
+/* Find a spare away from slot zero. Prefer unused space before eviction. */
+static u32 arp_spare_slot(const NetState *net) {
+    u32 victim = ARP_TBL_MAX;
+    for (u32 i = 1u; i < ARP_TBL_MAX; ++i) {
+        const ArpEntry *e = &net->arp[i];
+        if (!e->valid) return i;
+        if (e->ip != net->gw && !arp_live_companion(net, e->ip)) victim = i;
+    }
+    return victim;
+}
+#endif
+
 void mc_net_arp_update(NetState *net, u32 ip_nbo, const u8 *mac6) {
     /* Pin default gateway in slot 0 */
     if (net->gw != 0u && ip_nbo == net->gw) {
+#if defined(ARCH_XTENSA)
+        /* A SYN can arrive before the first reply to our gateway ARP. */
+        if (net->arp[0].valid && net->arp[0].ip != ip_nbo &&
+            arp_live_companion(net, net->arp[0].ip)) {
+            u32 dst = arp_spare_slot(net);
+            if (dst < ARP_TBL_MAX) net->arp[dst] = net->arp[0];
+        }
+#endif
         net->arp[0].ip    = ip_nbo;
         net->arp[0].valid = 1u;
         memcpy(net->arp[0].mac, mac6, 6u);
@@ -85,6 +122,12 @@ void mc_net_arp_update(NetState *net, u32 ip_nbo, const u8 *mac6) {
         }
     }
     u32 idx = (free_slot >= 0) ? (u32)free_slot : ((net->gw != 0u && net->arp[0].ip == net->gw) ? 3u : 0u);
+#if defined(ARCH_XTENSA)
+    if (free_slot < 0 && arp_live_companion(net, net->arp[idx].ip)) {
+        idx = arp_spare_slot(net);
+        if (idx == ARP_TBL_MAX) return;
+    }
+#endif
     net->arp[idx].ip    = ip_nbo;
     net->arp[idx].valid = 1u;
     memcpy(net->arp[idx].mac, mac6, 6u);

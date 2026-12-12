@@ -230,6 +230,14 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
                 sk->app_last_rx_ms = now_ms;
                 sk->app_probe_ms = now_ms;
             } else if (rx_seq + 1u == sk->rcv_nxt && rflags == TCP_FLG_ACK && pay_len == 0u) {
+#if defined(ARCH_XTENSA)
+                /* The peer's keepalive is also proof of life. It does not
+                 * advance either sequence number or acknowledge our data. */
+                if (sk->user_state & WIFI_APP_RS_SOCKET) {
+                    sk->app_last_rx_ms = now_ms;
+                    sk->app_probe_ms = now_ms;
+                }
+#endif
                 *tx_len_out = tcp_build_seg(net, sk, (u8)TCP_FLG_ACK, 0, 0u, tx_out);
                 return 0;
             }
