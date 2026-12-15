@@ -441,6 +441,51 @@ static u32 addressed_text_reaction(const u8 *p, u32 len, u32 at, u32 name_len) {
     return 0u;
 }
 
+/* Skip UTF-8 variation selectors U+FE0E (VS15) and U+FE0F (VS16), which clients
+ * often add or strip around emoji or invisible glyphs when inserting mentions. */
+static u32 skip_vs(const u8 *p, u32 len, u32 pos) {
+    while (pos + 3u <= len && p[pos] == 0xefu && p[pos + 1u] == 0xb8u &&
+           (p[pos + 2u] == 0x8eu || p[pos + 2u] == 0x8fu)) {
+        pos += 3u;
+    }
+    return pos;
+}
+
+static u32 mention_name_eq(const u8 *cand, u32 clen, const u8 *name, u32 nlen) {
+    u32 ci = 0u, ni = 0u, matched_any = 0u;
+    for (;;) {
+        ci = skip_vs(cand, clen, ci);
+        ni = skip_vs(name, nlen, ni);
+        if (ci == clen && ni == nlen) {
+            return matched_any || (clen == nlen && !memcmp(cand, name, nlen));
+        }
+        if (ci == clen || ni == nlen || cand[ci] != name[ni]) return 0u;
+        ++ci;
+        ++ni;
+        matched_any = 1u;
+    }
+}
+
+static u32 mention_bare_match(const u8 *s, u32 slen, const u8 *name, u32 nlen) {
+    u32 si = 0u, ni = 0u, matched_any = 0u;
+    for (;;) {
+        si = skip_vs(s, slen, si);
+        ni = skip_vs(name, nlen, ni);
+        if (ni == nlen) {
+            if (!matched_any) {
+                if (slen < nlen || memcmp(s, name, nlen)) return 0u;
+                si = nlen;
+            }
+            return si == slen || mention_boundary(s[si]) ||
+                   (s[si] == '.' && (si + 1u == slen || mention_boundary(s[si + 1u])));
+        }
+        if (si == slen || s[si] != name[ni]) return 0u;
+        ++si;
+        ++ni;
+        matched_any = 1u;
+    }
+}
+
 /* Scan only admitted text, without the standard channel sender prefix.
  * Accept Ommesh's @[name] and a bounded plain @name used by bots. */
 u32 mc_alert_group(const NodeState *node, const u8 *body, u32 len, u32 channel) {
@@ -449,7 +494,8 @@ u32 mc_alert_group(const NodeState *node, const u8 *body, u32 len, u32 channel) 
     while (end > start && node->node_name[end-1u] == ' ') --end;
     while (start < end && node->node_name[start] == ' ') ++start;
     u32 n = end - start;
-    if (!n || len < n + 1u) return 0u;
+    if (!n || len < 2u) return 0u;
+    const u8 *name = node->node_name + start;
     u32 sender_prefix = 0u;
     if (channel) {
         for (u32 j = 0; j < len && j <= 40u && j + 1u < len; ++j) {
@@ -458,17 +504,24 @@ u32 mc_alert_group(const NodeState *node, const u8 *body, u32 len, u32 channel) 
             break;
         }
     }
-    for (u32 i = 0; i + n + 1u <= len; ++i) {
+    for (u32 i = 0; i + 1u < len; ++i) {
         if (body[i] != '@') continue;
-        u32 next = i + n + 1u;
-        u32 bracketed = next + 1u < len && body[i + 1u] == '[' && body[next + 1u] == ']' &&
-                        !memcmp(body + i + 2u, node->node_name + start, n);
-        u32 bare = (!i || mention_boundary(body[i - 1u])) &&
-                   (next == len || mention_boundary(body[next]) ||
-                    (body[next] == '.' && (next + 1u == len || mention_boundary(body[next + 1u])))) &&
-                   !memcmp(body + i + 1u, node->node_name + start, n);
-        if (bracketed || bare) {
-            if (bracketed && sender_prefix && addressed_text_reaction(body, len, i, n)) return 0u;
+        if (i + 2u < len && body[i + 1u] == '[') {
+            u32 close = i + 2u;
+            while (close < len && close - (i + 2u) <= 48u &&
+                   body[close] != ']' && body[close] != '\n' && body[close] != '\r') {
+                ++close;
+            }
+            if (close < len && body[close] == ']' &&
+                mention_name_eq(body + i + 2u, close - (i + 2u), name, n)) {
+                u32 mlen = close - (i + 2u);
+                if (sender_prefix && addressed_text_reaction(body, len, i, mlen)) return 0u;
+                alert_message(node, 1u);
+                return 1u;
+            }
+        }
+        if ((!i || mention_boundary(body[i - 1u])) &&
+            mention_bare_match(body + i + 1u, len - (i + 1u), name, n)) {
             alert_message(node, 1u);
             return 1u;
         }
