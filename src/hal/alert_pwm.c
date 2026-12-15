@@ -18,8 +18,17 @@
 extern volatile u32 mc_alert_test_regs[];
 #define PWM1_REG(off) mc_alert_test_regs[(off)/4u]
 #define hal_gpio_cfg_out mc_alert_test_gpio
+extern void mc_alert_test_piezo_hiz(u32 pin) __attribute__((weak));
+static inline void nrf_pin_hiz(u32 pin) {
+    if (mc_alert_test_piezo_hiz) mc_alert_test_piezo_hiz(pin);
+}
 #else
 #define PWM1_REG(off) (*(volatile u32 *)(uintptr_t)(0x40021000u + (off)))
+static inline void nrf_pin_hiz(u32 pin) {
+    *(volatile u32 *)(uintptr_t)(
+        ((pin >= 32u) ? 0x50000300u : 0x50000000u) + 0x700u +
+        (pin & 31u) * 4u) = 2u; /* DIR=input, INPUT=disconnect (High-Z) */
+}
 #endif
 #define DISCONNECTED 0x80000000u
 extern void hal_gpio_cfg_out(u32 pin, u32 initial_level);
@@ -48,6 +57,7 @@ void mc_alert_board_ext_led(u8 on) {
     if (ext_pin == BDESC_PIN_NONE) return;
     if (!on) {
         EXT_PIN_CNF(ext_pin) = 2u; /* High-Z immediately (DIR=input, INPUT=disconnect). */
+        PWM2_REG(0x200) = 0u; /* Clear SHORTS before STOP */
         if (!mc_alert_board_ext_stopped()) {
             PWM2_REG(0x004) = 1u; /* STOP completes after the <=1 ms current period. */
 #ifndef MC_ALERT_TEST_REGS
@@ -55,7 +65,11 @@ void mc_alert_board_ext_led(u8 on) {
 #endif
         }
         PWM2_REG(0x500) = 0u; /* ENABLE */
+        PWM2_REG(0x104) = 0u; /* Clear EVENTS_STOPPED */
         PWM2_REG(0x560) = DISCONNECTED;
+#ifndef MC_ALERT_TEST_REGS
+        __asm__ volatile ("dsb" ::: "memory");
+#endif
         return;
     }
     hal_gpio_cfg_out(ext_pin, 0u);
@@ -88,15 +102,30 @@ static u8 claimed;
 
 static void tone_stop(void) {
     if (!claimed) return;
+    PWM1_REG(0x200) = 0u; /* SHORTS: clear before STOP to avoid LOOPSDONE/SEQEND race */
+    PWM1_REG(0x514) = 0u; /* LOOP */
     if (!PWM1_REG(0x104)) {
-        PWM1_REG(0x004) = 1u;
+        PWM1_REG(0x004) = 1u; /* TASKS_STOP */
 #ifndef MC_ALERT_TEST_REGS
-        for (u32 budget = 8192u; budget && !PWM1_REG(0x104); --budget) {}
+        for (u32 budget = 65536u; budget && !PWM1_REG(0x104); --budget) {}
 #endif
     }
-    PWM1_REG(0x500) = 0u;
+    PWM1_REG(0x500) = 0u; /* ENABLE */
+    PWM1_REG(0x104) = 0u; /* Clear EVENTS_STOPPED */
     PWM1_REG(0x560) = DISCONNECTED;
     PWM1_REG(0x564) = DISCONNECTED;
+    PWM1_REG(0x568) = DISCONNECTED;
+    PWM1_REG(0x56c) = DISCONNECTED;
+#ifndef MC_ALERT_TEST_REGS
+    __asm__ volatile ("dsb" ::: "memory");
+#endif
+    /* Release claimed piezo pin(s) back to High-Z (exact reset state, zero DC idle leak). */
+    u32 pa = mc_alert_piezo_a_pin();
+    if (pa != BDESC_PIN_NONE) nrf_pin_hiz(pa);
+    if (claimed == 2u) {
+        u32 pb = mc_alert_piezo_b_pin();
+        if (pb != BDESC_PIN_NONE) nrf_pin_hiz(pb);
+    }
     claimed = 0u;
 }
 
@@ -131,7 +160,7 @@ void mc_alert_board_tone(u8 mode, u32 duration_ms) {
     PWM1_REG(0x52c) = 0u;
     __asm__ volatile ("dmb" ::: "memory");
     PWM1_REG(0x008) = 1u;
-    claimed = 1u;
+    claimed = mode;
 }
 
 /* 165*5333/16MHz = 54.997 ms (~3000 Hz); 165*4364/16MHz = 45.004 ms (gap);
@@ -159,7 +188,7 @@ void mc_alert_board_tiny_start(u8 mode) {
     PWM1_REG(0x54c) = 0u;
     __asm__ volatile ("dmb" ::: "memory");
     PWM1_REG(0x008) = 1u;
-    claimed = 1u;
+    claimed = mode;
 }
 
 void mc_alert_board_freq(u8 mode, u32 freq_hz) {
@@ -323,6 +352,13 @@ static void esp_tone_stop(void) {
 #endif
     LEDC_REG(ESP_LEDC_CONF_OFF) = 0u;
     esp_ledc_clk(0u);
+    /* Release claimed piezo pin(s) to High-Z after discharging piezo capacitance to 0V. */
+    esp_pin_enable(pa, 0u);
+    esp_pin_iomux(pa, ESP_IOMUX_HIZ_VAL);
+    if (esp_claimed_mode == 2u) {
+        esp_pin_enable(pb, 0u);
+        esp_pin_iomux(pb, ESP_IOMUX_HIZ_VAL);
+    }
 #endif
     esp_claimed_mode = 0u;
 }
