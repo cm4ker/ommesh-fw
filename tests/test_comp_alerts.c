@@ -61,8 +61,12 @@ const McBoardDesc g_board_desc = {
 
 volatile u32 mc_alert_test_regs[0x580u/4u];
 #define REG(o) mc_alert_test_regs[(o)/4u]
-static u64 pins;
+static u64 pins, hiz_pins;
 static u32 pin_cfgs, light;
+void mc_alert_test_piezo_hiz(u32 pin) {
+    CHECK(pin == PIN_A || pin == PIN_B, "only profile pins released to Hi-Z");
+    hiz_pins |= 1ULL << pin;
+}
 #ifdef MC_ALERT_EXT_LED
 volatile u32 mc_alert_test_ext_cnf=2u, mc_alert_test_ext_regs[0x580u/4u];
 #define EXT_REG(o) mc_alert_test_ext_regs[(o)/4u]
@@ -269,10 +273,14 @@ static void preview(void) {
     mc_alert_tick(n.uptime_ms+240u); CHECK_EQ(REG(0x528),119,"late edge cropped");
     mc_alert_set_tx_led(1); mc_alert_tick(n.uptime_ms+550u);
     CHECK_EQ(mc_alert_wait(5u),0,"no repeats/deadline after finite pattern");CHECK_EQ(light,1,"finishing alert leaves TX");
-    mc_alert_set_tx_led(0); pins=0;op(2,single);
+    mc_alert_set_tx_led(0); pins=0; hiz_pins=0; op(2,single);
     CHECK(pins==(1ULL<<PIN_A),"single drive does not claim B");
     CHECK_EQ(REG(0x564),0x80000000u,"single disconnects B");
     op(3,0);CHECK_EQ(REG(0x500)|mc_alert_wait(0),0,"silence stops");
+    CHECK_EQ(REG(0x200)|REG(0x514),0,"SHORTS and LOOP cleared on stop");
+    CHECK(hiz_pins==(1ULL<<PIN_A),"single stop releases only A to Hi-Z");
+    hiz_pins=0; op(2,draft); op(3,0);
+    CHECK(hiz_pins==((1ULL<<PIN_A)|(1ULL<<PIN_B)),"bridge stop releases A and B to Hi-Z");
     t_pass("real PWM register program (mock MMIO), bridge/single, idle, wrap, LED/TX and silence");
 }
 static void quiet(void) {
@@ -520,6 +528,22 @@ static void notice_routing(void) {
     CHECK_EQ(REG(0x500),0,"bare prefix and mail are not mentions");
     mc_alert_group(&n,exact,sizeof(exact)-1u,1);
     CHECK_EQ(REG(0x500),1,"bot's plain exact mention also triggers");op(3,0);
+    /* Variation-selector tolerance (#90: Wan11_️_ with U+FE0F vs stripped/added VS16) */
+    memcpy(n.node_name,"Wan11_\xef\xb8\x8f_",11u);
+    const u8 vs_strip[]="Peer: @[Wan11__] hi";
+    const u8 vs_bare[]="Peer: @Wan11__!";
+    const u8 vs_short[]="Peer: @Wan11__";
+    const u8 vs_react[]="Peer: @[Wan11__]\xf0\x9f\x91\x8d\n00000000";
+    const u8 vs_wrong[]="Peer: @[Wan11__2] hi";
+    CHECK_EQ(mc_alert_group(&n,vs_wrong,sizeof(vs_wrong)-1u,1),0,"VS16 matcher still rejects prefix");
+    CHECK_EQ(mc_alert_group(&n,vs_react,sizeof(vs_react)-1u,1),0,"VS16 stripped reaction stays silent");
+    CHECK_EQ(mc_alert_group(&n,vs_strip,sizeof(vs_strip)-1u,1),1,"VS16 stripped bracketed mention triggers");op(3,0);
+    CHECK_EQ(mc_alert_group(&n,vs_bare,sizeof(vs_bare)-1u,1),1,"VS16 stripped bare mention triggers");op(3,0);
+    CHECK_EQ(mc_alert_group(&n,vs_short,sizeof(vs_short)-1u,1),1,"VS16 stripped short tail mention triggers");op(3,0);
+    memcpy(n.node_name,"Wan11_\xf0\x9f\x94\xa5_",12u);
+    const u8 vs_added[]="Peer: @[Wan11_\xf0\x9f\x94\xa5\xef\xb8\x8f_] hi";
+    CHECK_EQ(mc_alert_group(&n,vs_added,sizeof(vs_added)-1u,1),1,"VS16 added by sender client triggers");op(3,0);
+    memcpy(n.node_name,"Test",5u);
     mc_companion_init_channels();
     const u8 fetch[]={CMD_SYNC_NEXT_MESSAGE};
     while(g_msgq_count) CHECK(frame(fetch,1)>4,"drain old fixture");

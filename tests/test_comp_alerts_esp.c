@@ -210,6 +210,10 @@ static void test_ledc_and_ext_led(void) {
     CHECK_EQ(LREG(EXP_CONF_OFF), 0u, "Tiny 45 ms gap stops LEDC");
     CHECK_EQ(mc_alert_test_gpio_out[TEST_PIEZO_A], EXP_SIG_GPIO, "Piezo A idle low");
     CHECK_EQ(mc_alert_test_gpio_out[TEST_PIEZO_B], EXP_SIG_GPIO, "Piezo B idle low");
+    CHECK_EQ(pin_en(TEST_PIEZO_A), 0u, "Piezo A released Hi-Z on gap");
+    CHECK_EQ(pin_en(TEST_PIEZO_B), 0u, "Piezo B released Hi-Z on gap");
+    CHECK_EQ(mc_alert_test_iomux[TEST_PIEZO_A], 0x00001000u, "Piezo A IOMUX Hi-Z");
+    CHECK_EQ(mc_alert_test_iomux[TEST_PIEZO_B], 0x00001000u, "Piezo B IOMUX Hi-Z");
     CHECK_EQ(mc_alert_wait(1055u), 45u, "next edge = 45 ms");
 
     n.uptime_ms = 1100u; mc_alert_tick(n.uptime_ms);
@@ -238,6 +242,8 @@ static void test_ledc_and_ext_led(void) {
     CHECK_EQ(pin_en(TEST_PIEZO_A), 1u, "single enables A");
     CHECK_EQ(pin_en(TEST_PIEZO_B), 0u, "single never touches B");
     mc_alert_silence();
+    CHECK_EQ(pin_en(TEST_PIEZO_A), 0u, "single silence releases A Hi-Z");
+    CHECK_EQ(mc_alert_test_iomux[TEST_PIEZO_A], 0x00001000u, "single silence A IOMUX Hi-Z");
     t_pass("ESP LEDC 2kHz/Tiny/bridge inversion + ext LED 500/500/500ms high-Z");
 #else
     /* Onboard LED only (Heltec Wireless Paper) */
