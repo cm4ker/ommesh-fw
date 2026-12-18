@@ -1220,6 +1220,8 @@ static void test_wifi_apps(void) {
         g_hal_tx_qn = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, cseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
         g_test_mqtt_flags = 0x06u; /* automatic status off, packet uplink still enabled */
+        CHECK_EQ((u32)mc_wifi_rt_mqtt_push(raw_rx, 5, rx_meta), 1u,
+                 "LoRa packet queued before first MQTT CONNACK");
         mc_wifi_rt_poll(3030u);
 
         /* A connection alone must not publish status when disabled. */
@@ -1276,10 +1278,71 @@ static void test_wifi_apps(void) {
         g_hal_tx_qn = 0; g_hal_rx_len = 0;
         mc_wifi_rt_poll(8800u);
         CHECK_EQ(g_hal_tx_qn, 0u, "MQTT honors 10s reconnect backoff");
-        /* After backoff (+11s): must dial fresh TCP SYN */
+        /* Queue nine reports during the outage. Only the newest eight may
+         * survive; the previous socket's in-flight publication must not replay. */
+        for (u32 i = 0u; i < 9u; ++i) {
+            const u8 pending[4] = { 0x11, 0xEE, 0xCC, (u8)(0xA0u + i) };
+            CHECK_EQ((u32)mc_wifi_rt_mqtt_push(pending, sizeof(pending), rx_meta), 1u,
+                     "Queued packet while MQTT is down");
+        }
+
+        /* Complete the actual TCP/MQTT handshake against a fresh mock broker. */
+        mc_net_init(ap_net, ap_mac, 1);
+        brk_sk = mc_tcp_listen(ap_net, TCP_PORT_MQTT, TCP_ROLE_MQTT1);
+        CHECK(brk_sk >= 0, "Mock broker listens again");
+        g_test_mqtt_flags = 0x06u; /* no retained status in this replay check */
         g_hal_tx_qn = 0; g_hal_rx_len = 0;
-        mc_wifi_rt_poll(14800u);
+        mc_wifi_rt_poll(13810u);
         CHECK_EQ(g_hal_tx_qn, 1u, "MQTT reconnects with fresh TCP SYN after backoff");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 13811u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        CHECK_EQ(tx_l, 58u, "Reconnecting broker built SYN|ACK");
+
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(13820u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "Reconnect sent TCP ACK");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 13821u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(13830u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "Reconnect sent MQTT CONNECT");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        app_l = 0u;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 13831u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        CHECK(app_l > 0u && mq_rx_app[0] == 0x10u, "Mock broker received reconnect CONNECT");
+        cseg = mc_tcp_send(ap_net, (u32)brk_sk, connack, sizeof(connack), eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, cseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(13840u);
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 3u, "MQTT reconnected");
+        /* If a queued publish is emitted in the CONNACK poll, consume it
+         * there; otherwise the next poll drains it. Pure TCP ACKs are ignored. */
+        u32 resumed = 0u;
+        for (u32 tick = 0u; tick < 20u; ++tick) {
+            u32 t = 13840u + 50u * tick;
+            if (tick != 0u) {
+                g_hal_tx_qn = 0;
+                mc_wifi_rt_poll(t);
+            }
+            for (u32 q = 0u; q < g_hal_tx_qn; ++q) {
+                el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[q], g_hal_tx_ql[q], eth_tmp, sizeof(eth_tmp));
+                app_l = 0u;
+                tx_l = 0u;
+                mc_net_rx_eth(ap_net, eth_tmp, (u32)el, t + 1u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+                if (app_l == 0u) continue;
+                CHECK(resumed < 8u, "MQTT does not replay the old in-flight report");
+                char expected[] = "\"raw\":\"11EECCA1\"";
+                expected[14] = (char)('1' + resumed);
+                CHECK(mq_rx_app[0] == 0x32u &&
+                      t_strfind((const char *)mq_rx_app, app_l, expected) >= 0,
+                      "MQTT reconnect drains the newest eight reports once and in order");
+                ++resumed;
+                g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            }
+        }
+        CHECK_EQ(resumed, 8u, "MQTT reconnect delivered eight queued reports");
+        g_test_mqtt_flags = 0x07u;
         t_pass("Wi-Fi Runtime End-to-End MQTT Publisher + TCP ARQ Retransmit Loopback");
 
         /* 10. Dual-Broker MQTT (meshcoretel.ru DNS + plain meshcore/meshcore auth + concurrent fan-out) */

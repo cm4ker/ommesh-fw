@@ -124,6 +124,7 @@ static u32           g_wifi_tcp_tick_ms;
 #define MQTT_BIT_MESHCORETEL  0x01u
 #define MQTT_BIT_OMMESH       0x08u
 
+#define MQTT_PACKET_MAX_AGE_MS 30000u
 typedef struct {
     u32 ms;
     u32 st;
@@ -145,7 +146,7 @@ typedef struct {
     u8  ping_inflight;
     u8  last_err;
     u8  connack_rc;
-    u8  _pad_brk;
+    u8  queue_started;
     u8  connack_buf[4];
     u8  connack_len;
     u8  _pad_ca[3];
@@ -167,6 +168,7 @@ typedef struct {
     u16 len;
     u16 _pad;
     u32 meta;
+    u32 queued_ms;
     u8  raw[256];
 } MqttQueueSlot;
 
@@ -738,6 +740,7 @@ i32 mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta) {
     u32 slot_idx = g_mqtt_q_tail & 7u;
     g_mqtt_q[slot_idx].len  = (u16)raw_len;
     g_mqtt_q[slot_idx].meta = rx_meta;
+    g_mqtt_q[slot_idx].queued_ms = g_wifi_last_now_ms;
     memcpy(g_mqtt_q[slot_idx].raw, raw, raw_len);
     g_mqtt_q_tail++;
     return 1;
@@ -770,6 +773,12 @@ static void wrt_mqtt_close_and_drop(u32 idx, u32 now_ms, u32 backoff_ms) {
         if (elen > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, elen);
     }
     wrt_mqtt_drop(idx, now_ms, backoff_ms);
+}
+
+static void wrt_mqtt_disable(u32 idx, u32 now_ms) {
+    MqttBrokerCtx *b = &g_mqtt_brk[idx];
+    if (b->st != 0u) wrt_mqtt_close_and_drop(idx, now_ms, 0u);
+    b->queue_started = 0u;
 }
 
 static u32 wrt_mqtt_next_backoff(MqttBrokerCtx *b) {
@@ -865,7 +874,7 @@ static u32 wrt_mqtt_cid_build(u8 *out, const char *pfx, const u8 *pub) {
 static void wrt_mqtt_poll_one(u32 idx, const NodeState *node, u32 dst_ip, u32 now_ms) {
     MqttBrokerCtx *b = &g_mqtt_brk[idx];
     if (!wrt_broker_enabled(idx)) {
-        if (b->st != 0u) wrt_mqtt_close_and_drop(idx, now_ms, 0u);
+        wrt_mqtt_disable(idx, now_ms);
         return;
     }
     if (dst_ip == 0u) return;
@@ -1051,13 +1060,18 @@ static void wrt_mqtt_poll_one(u32 idx, const NodeState *node, u32 dst_ip, u32 no
         return;
     }
 
-    /* Drain 1 queued LoRa packet per poll (paced >= 40ms) */
-    if (b->q_head != g_mqtt_q_tail) {
-        if ((u32)(g_mqtt_q_tail - b->q_head) > 8u) {
-            b->q_head = g_mqtt_q_tail - 8u;
+    /* Drain at most one fresh report per poll (paced >= 40ms). Packet
+     * timestamps are generated at publish, so don't backfill stale reports. */
+    if ((u32)(g_mqtt_q_tail - b->q_head) > 8u) {
+        b->q_head = g_mqtt_q_tail - 8u;
+    }
+    while (b->q_head != g_mqtt_q_tail) {
+        const MqttQueueSlot *slot = &g_mqtt_q[b->q_head & 7u];
+        if ((u32)(now_ms - slot->queued_ms) >= MQTT_PACKET_MAX_AGE_MS) {
+            b->q_head++;
+            continue;
         }
         if (b->tx_ms != 0u && (u32)(now_ms - b->tx_ms) < 40u) return;
-        const MqttQueueSlot *slot = &g_mqtt_q[b->q_head & 7u];
         b->q_head++;
         u32 jlen = mc_mqtt_format_packet_json(node, slot->raw, slot->len, slot->meta,
                                               g_wifi_mqtt_json, sizeof(g_wifi_mqtt_json));
@@ -1085,8 +1099,8 @@ static void wrt_mqtt_poll(const NodeState *node, u32 now_ms) {
     if (wrt_om_ip() != 0u) {
         wrt_mqtt_poll_one(MQTT_IDX_OMMESH, node, wrt_om_ip(), now_ms);
     } else {
-        if (!wrt_broker_enabled(MQTT_IDX_OMMESH) && g_mqtt_brk[MQTT_IDX_OMMESH].st != 0u) {
-            wrt_mqtt_close_and_drop(MQTT_IDX_OMMESH, now_ms, 0u);
+        if (!wrt_broker_enabled(MQTT_IDX_OMMESH)) {
+            wrt_mqtt_disable(MQTT_IDX_OMMESH, now_ms);
         }
 #if MC_HAS_WIFI
         if (!g_wifi_mct_dns_active && g_fwf_st != FWF_DNS) {
@@ -1121,9 +1135,7 @@ static void wrt_mqtt_poll(const NodeState *node, u32 now_ms) {
         }
     } else {
         if (g_wifi_mct_dns_active) wrt_mct_dns_abort();
-        if (g_mqtt_brk[MQTT_IDX_MESHCORETEL].st != 0u) {
-            wrt_mqtt_close_and_drop(MQTT_IDX_MESHCORETEL, now_ms, 0u);
-        }
+        wrt_mqtt_disable(MQTT_IDX_MESHCORETEL, now_ms);
     }
 }
 
@@ -3251,7 +3263,13 @@ rx_poll:;
                             b->backoff       = 0u;
                             b->syn_fails     = 0u;
                             b->pkt_id        = 1u;
-                            b->q_head        = g_mqtt_q_tail;
+                            /* No history on the first connection. On reconnect
+                             * keep only unsent reports; a PUBLISH submitted to
+                             * the old socket may already have reached the broker. */
+                            if (!b->queue_started) {
+                                b->q_head = g_mqtt_q_tail;
+                                b->queue_started = 1u;
+                            }
                         } else if (ca < 0) {
                             b->connack_rc = (b->connack_len >= 4u) ? b->connack_buf[3] : 0xFFu;
                             b->last_err   = 4u;
