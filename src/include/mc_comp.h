@@ -250,6 +250,9 @@ u32  mc_companion_find_pub_by_prefix6(const u8 *prefix6, u8 *out_pub32);
 u32  mc_companion_save_identity(const NodeState *node, const FlashOps *fl, u32 comp_base);
 u32  mc_companion_save_channels(const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
 u32  mc_companion_load_channels(const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
+u32  mc_companion_clock_due(const NodeState *node, u32 now_ms);
+void mc_companion_checkpoint_clock(const NodeState *node, const FlashOps *fl,
+                                   u32 base, u8 *scratch, u32 now_ms);
 u32  mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size);
 u32  mc_companion_load_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size, u8 *scratch_4k);
 #if defined(ARCH_ARM)

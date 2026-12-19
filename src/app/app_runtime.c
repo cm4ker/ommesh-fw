@@ -676,7 +676,8 @@ void app_main(void) {
         }
 
         if (g_low_batt_sleep_req != 0u) {
-            g_low_batt_sleep_req = 0u;
+            /* Companion defers clearing this guard until all shutdown saves finish. */
+            if (APP_IS_REPEATER) g_low_batt_sleep_req = 0u;
 #ifdef MC_ALERT_FEATURE
             if (!APP_IS_REPEATER) mc_alert_silence();
 #endif
@@ -685,6 +686,7 @@ void app_main(void) {
             if (!APP_IS_REPEATER) (void)role_force_save(1u);
             u32 sleep_s = (u32)g_cli_prefs.batt_sleep_min * 60u;
             app_plat_low_batt_sleep(sleep_s);
+            if (!APP_IS_REPEATER) g_low_batt_sleep_req = 0u;
         }
 
         if (g_node_state.flags & NODE_FLAG_POWEROFF) {

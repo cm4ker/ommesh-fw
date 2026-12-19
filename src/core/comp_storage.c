@@ -559,34 +559,37 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
                             : old_loc == ADVERT_LOC_SHARE ? ADVERT_LOC_SHARE : ADVERT_LOC_NONE;
 }
 
-static void load_clock_journal(NodeState *node, const FlashOps *fl, u32 addr0, u8 *scratch_4k) {
-    if (!mc_storage_load_pair_safe) return;
-    i32 n = mc_storage_load_pair_safe(fl, addr0, addr0 + 0x1000u, scratch_4k, 32u);
-    if (n < 4) return;
-    u32 epoch = mc_rd_le32(scratch_4k);
-    if (n == 8) {
-        u32 best_addr = addr0;
-        u32 seq0 = 0;
-        if (fl->read(fl->ctx, addr0, scratch_4k, 24u) == MC_FL_OK &&
-            mc_rd_le32(scratch_4k) == 0x5352434Du) {
-            seq0 = mc_rd_le32(scratch_4k + 4u);
-        }
-        if (fl->read(fl->ctx, addr0 + 0x1000u, scratch_4k, 24u) == MC_FL_OK &&
-            mc_rd_le32(scratch_4k) == 0x5352434Du) {
-            u32 seq1 = mc_rd_le32(scratch_4k + 4u);
-            if (seq0 == 0u || (i32)(seq1 - seq0) > 0) best_addr = addr0 + 0x1000u;
-        }
-        if (fl->read(fl->ctx, best_addr, scratch_4k, 4096u) == MC_FL_OK) {
-            for (u32 off = 24u; off < 4096u; off += 8u) {
-                u32 a = mc_rd_le32(scratch_4k + off);
-                u32 b = mc_rd_le32(scratch_4k + off + 4u);
-                if (a == 0xFFFFFFFFu && b == 0xFFFFFFFFu) break;
-                if (b == ~a) epoch = a;
-            }
-        }
+/* A checkpoint is a lower bound, never proof that time kept running
+ * without power. Only a fresh clock source can enable new checkpoints. */
+static u32 s_clock_saved;
+static u32 s_clock_retry_ms;
+
+static void restore_clock(NodeState *node, u32 epoch) {
+    s_clock_saved = epoch;
+    s_clock_retry_ms = 0u;
+    if (epoch && epoch + 1u > node->rtc_sec) node->rtc_sec = epoch + 1u;
+}
+
+u32 mc_companion_clock_due(const NodeState *node, u32 now_ms) {
+    if (s_clock_retry_ms) {
+        if ((i32)(now_ms - s_clock_retry_ms) < 0) return 0u;
+        s_clock_retry_ms = 0u;
     }
-    u32 cand = epoch + 1u;
-    if (cand > node->rtc_sec) node->rtc_sec = cand;
+    u32 utc = node->rtc_sec;
+    if (utc < 1715806200u || utc > 4102444800u) return 0u;
+    u32 diff = utc >= s_clock_saved ? utc - s_clock_saved : s_clock_saved - utc;
+    if (diff < 15u * 60u) return 0u;
+    u32 state = mc_timesync_get_clock_state();
+    return state == TIME_CLOCK_TRUSTED || (state == TIME_CLOCK_APPROX && utc > s_clock_saved);
+}
+
+void mc_companion_checkpoint_clock(const NodeState *node, const FlashOps *fl,
+                                   u32 base, u8 *scratch, u32 now_ms) {
+    u32 utc = node->rtc_sec;
+    if (mc_storage_save_clock(fl, base + 0x6000u, scratch, utc)) s_clock_saved = utc;
+    /* Bound repeated time corrections and failed writes using monotonic time. */
+    s_clock_retry_ms = now_ms + 60000u;
+    if (!s_clock_retry_ms) s_clock_retry_ms = 1u;
 }
 
 static u32 load_mclg_contacts(const FlashOps *fl, u32 base, u32 end, u8 *scratch_4k) {
@@ -980,8 +983,7 @@ static inline __attribute__((always_inline)) u32 comp_load_mcrs_flash(
                         } else if (key == 2u) {
                             apply_channels(scratch_4k, dlen);
                         } else if (key == 3u && dlen >= 4u) {
-                            u32 cand = mc_rd_le32(scratch_4k) + 1u;
-                            if (cand > node->rtc_sec) node->rtc_sec = cand;
+                            restore_clock(node, mc_rd_le32(scratch_4k));
                         } else if (key == 4u) {
                             u32 blen = (dlen > 200u) ? 200u : dlen;
                             g_comp_bonds_len = blen;
@@ -1042,7 +1044,7 @@ static inline __attribute__((always_inline)) u32 comp_load_mcrs_flash(
     apply_id(node, scratch_4k);
     got_id = 1u;
 
-    load_clock_journal(node, fl, comp_base + 0x6000u, scratch_4k);
+    restore_clock(node, mc_storage_load_clock(fl, comp_base + 0x6000u, scratch_4k));
 #ifdef MC_ALERT_FEATURE
     if (comp_base == primary_base && alert_slots_ok(fl, comp_base, scratch_4k))
         mc_alert_store_native(1u);
@@ -1392,7 +1394,7 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     if (n != 96) return 0u;
     apply_id(node, scratch_4k);
 
-    load_clock_journal(node, fl, comp_base + 0x6000u, scratch_4k);
+    restore_clock(node, mc_storage_load_clock(fl, comp_base + 0x6000u, scratch_4k));
 #ifdef MC_ALERT_FEATURE
     if (alert_slots_ok(fl, comp_base, scratch_4k))
         mc_alert_store_native(1u);

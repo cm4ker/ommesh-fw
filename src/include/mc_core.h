@@ -768,6 +768,9 @@ extern McCrashRecord g_crash_record;
 u32  mc_log_append_safe(const FlashOps *fl, McLogState *st, const u8 *data, u32 len);
 i32  mc_log_read_latest(const FlashOps *fl, u32 start_addr, u32 end_addr, u8 *out, u32 out_cap);
 i32  mc_log_find_latest_addr(const FlashOps *fl, u32 start_addr, u32 end_addr, u32 *out_data_addr);
+/* addr is the first of two 4 KiB Clock sectors, scratch is one sector. */
+u32  mc_storage_load_clock(const FlashOps *fl, u32 addr, u8 *scratch);
+u32  mc_storage_save_clock(const FlashOps *fl, u32 addr, u8 *scratch, u32 epoch);
 u32  mc_storage_save_pair_safe(const FlashOps *fl, u32 sec_a, u32 sec_b, const u8 *data, u32 len);
 i32  mc_storage_load_pair_safe(const FlashOps *fl, u32 sec_a, u32 sec_b, u8 *out, u32 out_cap);
 u32  mc_storage_log_append_stream(const FlashOps *fl, u32 start_addr, u32 end_addr, u32 len,

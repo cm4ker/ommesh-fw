@@ -965,7 +965,24 @@ void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
     }
 }
 
+/* Share the existing tick. Do not wake the device, stop BLE or hold up
+ * shutdown just to persist an approximate clock. */
+static void comp_clock_poll(u32 now_ms, u32 shutting_down) {
+    u32 base;
+    if (!mc_companion_clock_due(&g_node_state, now_ms) || g_cli_prefs.erase_req ||
+        g_batt_low_streak || g_low_batt_sleep_req || app_plat_ota_pending() ||
+        g_ota_sess.state != 0u || !app_plat_can_bg_flash() ||
+        !comp_store_writable(0x8000u, &base, NULL)) return;
+    if (!shutting_down && (g_comp_txq.count || (g_node_state.flags & NODE_FLAG_TX_PENDING) ||
+        app_rt_radio_is_rx(now_ms))) return;
+    hal_wdt_feed();
+    mc_companion_checkpoint_clock(&g_node_state, app_plat_flash_ops(), base,
+                                  app_plat_scratch_4k(), now_ms);
+    hal_wdt_feed();
+}
+
 void role_tick_1hz(u32 now_ms) {
+    comp_clock_poll(now_ms, 0u);
     app_rt_gps_1hz_tick(now_ms);
     app_rt_noise_floor_1hz_tick(now_ms, 0u);
     if (app_plat_comp_needs_1hz_ui_poll() == 0u) {
@@ -1041,6 +1058,7 @@ u32 role_force_save(u32 for_reboot) {
     u32 ble_stopped = 0u;
     if (!app_plat_ble_quiesce_for_save(for_reboot, any_dirty, &ble_stopped)) return 0u;
 
+    if (for_reboot) comp_clock_poll(hal_millis(), 1u);
     u32 bonds_ok = 1u;
     if (!any_dirty) {
 #if MC_HAS_WIFI

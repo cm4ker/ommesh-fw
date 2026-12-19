@@ -203,7 +203,7 @@ def _run_one_qemu_suite(name: str, arch: str, srcs):
     t0 = time.monotonic()
     out_elf = ROOT / "build" / "verify_all" / name / f"{name}.elf"
     try:
-        defines = ["MC_HAS_WIFI=0", "MC_HAS_SW_BLE=0"] if name == "arm-flashops-error" else None
+        defines = ["MC_HAS_WIFI=0", "MC_HAS_SW_BLE=0"] if name in ("arm-flashops-error", "arm-comp-clock") else None
         toolchain.build_qemu_elf(arch, srcs, out_elf, defines=defines)
     except SystemExit as exc:
         dt = time.monotonic() - t0
@@ -252,6 +252,10 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             ("proto-parity", f"{arch}-proto-parity", arch, [
                 *crypto, *core, *proto_no_ui, *ota, radio,
                 *crt, "tests/mock_hal.c", "tests/test_proto_parity.c", "tests/test_rs291_prefs.c",
+            ]),
+            ("comp-clock", f"{arch}-comp-clock", arch, [
+                *crypto, *core, *proto_no_ui, *ota, *net,
+                *crt, "tests/mock_hal.c", "src/app/app_companion.c", "tests/test_comp_clock.c",
             ]),
             ("console-api", f"{arch}-console-api", arch, [
                 *crypto, *core, *proto_no_ui, *ota, *net, radio,

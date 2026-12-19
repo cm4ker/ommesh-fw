@@ -489,6 +489,78 @@ i32 mc_storage_load_pair_safe(const FlashOps *fl, u32 addr0, u32 addr1,
     return (i32)chosen_len;
 }
 
+#if !defined(ROLE_REPEATER)
+/* Clock slots have a CRC-protected checkpoint, then 509 independent
+ * (epoch, ~epoch) entries. Keep using the selected, CRC-valid sector for
+ * the tail too. A higher sequence in an incomplete peer is not sufficient. */
+typedef struct {
+    u32 epoch;
+    u32 sequence;
+    u32 append;
+} ClockJournal;
+
+static u32 clock_scan(const FlashOps *fl, u32 a, u8 *scratch, ClockJournal *j) {
+    u32 seq0 = 0u, seq1 = 0u, len0 = 0u, len1 = 0u;
+    u32 s0 = pair_read_slot(fl, a, &seq0, &len0);
+    u32 s1 = pair_read_slot(fl, a + SFS_SECTOR, &seq1, &len1);
+    /* A readable peer can still supply boot time on I/O failure. Never
+     * append or rotate until both slots can be inspected. */
+    u32 writable = s0 != 0u && s1 != 0u;
+    if (s0 != 2u && s1 != 2u) return writable;
+    u32 second = s1 == 2u && (s0 != 2u || (i32)(seq1 - seq0) > 0);
+    u32 addr = second ? a + SFS_SECTOR : a;
+    u32 len = second ? len1 : len0;
+    j->sequence = second ? seq1 : seq0;
+    if (len != 4u && len != 8u) return 0u;
+    if (!fl_read(fl, addr + SFS_HEADER, scratch, len)) return 0u;
+    j->epoch = mc_rd_le32(scratch);
+    if (len == 4u) return writable; /* migrate via the other slot on next save */
+    /* Stop at the first free pair instead of reading 4 KiB on every save. */
+    for (u32 off = 24u; off < SFS_SECTOR; ) {
+        u32 n = SFS_SECTOR - off;
+        if (n > 256u) n = 256u;
+        if (!fl_read(fl, addr + off, scratch, n)) return 0u;
+        for (u32 i = 0u; i < n; i += 8u) {
+            u32 t = mc_rd_le32(scratch + i);
+            u32 inv = mc_rd_le32(scratch + i + 4u);
+            if (t == 0xFFFFFFFFu && inv == 0xFFFFFFFFu) {
+                j->append = addr + off + i;
+                return writable;
+            }
+            if (inv == ~t) j->epoch = t; /* skip torn entries, never overwrite them */
+        }
+        off += n;
+    }
+    return writable;
+}
+
+u32 mc_storage_load_clock(const FlashOps *fl, u32 addr, u8 *scratch) {
+    ClockJournal j = {0};
+    if (!fl || !fl->read || !scratch) return 0u;
+    (void)clock_scan(fl, addr, scratch, &j);
+    return j.epoch;
+}
+
+u32 mc_storage_save_clock(const FlashOps *fl, u32 addr, u8 *scratch, u32 epoch) {
+    ClockJournal j = {0};
+    if (!fl || !fl->read || !fl->write || !fl->erase || !scratch || !epoch) return 0u;
+    if (!clock_scan(fl, addr, scratch, &j)) return 0u;
+    if (j.epoch == epoch) return 1u;
+    u32 record[2] = { epoch, ~epoch };
+    if (j.append) {
+        if (!fl_write(fl, j.append, (const u8 *)record, sizeof(record))) return 0u;
+        return fl_read(fl, j.append, scratch, sizeof(record)) &&
+               memcmp(record, scratch, sizeof(record)) == 0;
+    }
+    /* Empty, legacy or full. Commit the new checkpoint magic last, leaving
+     * the previous generation intact until the next rotation. */
+    record[1] = ~(j.sequence + 1u);
+    if (!mc_storage_save_pair_safe(fl, addr, addr + SFS_SECTOR,
+                                   (const u8 *)record, sizeof(record))) return 0u;
+    return mc_storage_load_clock(fl, addr, scratch) == epoch;
+}
+#endif
+
 static u32 rescue_retire_core(const SfsFlashOps *fl, u32 rescue_addr) {
     static const u8 zero8[8] = { 0,0,0,0,0,0,0,0 };
     u8 rb[8];
