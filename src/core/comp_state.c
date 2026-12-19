@@ -152,16 +152,11 @@ void cmp_put_dec_u32(CompWriter *w, u32 v) {
     mc_buf_put_u32(w->buf, w->cap, &w->pos, v);
 }
 
-/* ---- Path length decoder: (hash_sz_bits << 6) | hop_cnt ---- */
+/* The upper two bits encode bytes per hop minus one, as in packet.c. */
 u32 cmp_path_bytes(u8 path_len, u32 *valid_out) {
-    u32 hbits = (u32)(path_len >> 6);
-    u32 hops  = (u32)(path_len & 0x3Fu);
-    if (hbits >= 3u) {
-        if (valid_out) *valid_out = 0u;
-        return 0u;
-    }
-    u32 bytes = hops << hbits;
-    if (bytes > MC_MAX_PATH_SIZE) {
+    u32 width = (u32)(path_len >> 6) + 1u;
+    u32 bytes = width * (u32)(path_len & MC_PATH_HASH_COUNT_MASK);
+    if (width > 3u || bytes > MC_MAX_PATH_SIZE) {
         if (valid_out) *valid_out = 0u;
         return 0u;
     }

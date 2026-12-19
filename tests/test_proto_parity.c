@@ -27,6 +27,8 @@ extern u32  mc_ed25519_key_exchange(const u8 *prv64, const u8 *pub32, u8 *shared
 extern u32  mc_encrypt_then_mac(const u8 *secret32, u8 *dst, const u8 *src, u32 src_len);
 extern i32  mc_mac_then_decrypt(const u8 *secret32, u8 *dst, const u8 *src, u32 src_len);
 extern u32  mc_ed25519_verify(const u8 *pub32, const u8 *msg, u32 msg_len, const u8 *sig64);
+extern i32  mc_packet_encode(const void *pkt, u8 *raw255);
+extern u32  cmp_path_bytes(u8 path_len, u32 *valid_out);
 extern void mc_packet_hash(const void *pkt, u8 *out8);
 extern u32  mc_seen_check_add(void *seen_tbl, const u8 *hash8);
 extern u32  mc_advert_build_packet(void *node, void *out_pkt);
@@ -337,6 +339,20 @@ static void test_1_channel_reactions(void) {
     CHECK_EQ(t_out[3], RESP_CODE_CHANNEL_DATA_RECV, "t1_dir_sync");
     CHECK_EQ(t_out[8], OUT_PATH_UNKNOWN, "t1_dir_sync_plen");
     t_pass("channel_reactions_flood_and_direct_tx_rx");
+
+    /* The channel data type starts immediately after a three-byte hop. */
+    const u8 direct[] = { CMD_SEND_CHANNEL_DATA, 1, 0x81, 0xAA, 0xBB, 0xCC,
+                          0x0E, 0xFF, 0x41, 0x42, 0x43 };
+    send_cmd(t_node_a, direct, sizeof(direct));
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "three-byte channel send");
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, g_comp_tx_pkt, t_push, t_pkt2), 4u, "channel RX");
+    cmd[0] = CMD_SYNC_NEXT_MESSAGE;
+    send_cmd(t_node_b, cmd, 1u);
+    CHECK_EQ(t_out[3], RESP_CODE_CHANNEL_DATA_RECV, "channel data frame");
+    CHECK_EQ(rd_le16(t_out + 9), 0xFF0Eu, "channel type intact");
+    CHECK_EQ(t_out[11], 3u, "channel length intact");
+    CHECK_MEM(t_out + 12, "ABC", 3u, "channel payload intact");
+    t_pass("companion_three_byte_channel_path");
 }
 
 /* ============================================================================
@@ -3321,6 +3337,58 @@ static void test_17_security_regressions(void) {
     t_pass("security_regressions_h3_h4_h5_h6");
 }
 
+static void test_companion_path_widths(void) {
+    init_node(t_node_a, SEED_A, "Receiver", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Sender", MC_ADV_TYPE_CHAT);
+    CHECK(mc_advert_build_packet(t_node_b, t_pkt1), "path width advert");
+    u8 get[34] = { CMD_GET_ADVERT_PATH, 0u };
+    memcpy(get + 2, t_node_b + NODE_OFF_PUB_KEY, 32u);
+    for (u32 i = 0; i < MC_MAX_PATH_SIZE; ++i) t_pkt1[PKT_OFF_PATH + i] = (u8)(i + 1u);
+
+    /* A three-byte path can carry 21 relays. Also cover zero hops and
+     * the largest one- and two-byte paths. */
+    static const struct { u8 descriptor, bytes; } paths[] = {
+        { 0x81, 3 }, { 0x82, 6 }, { 0x90, 48 }, { 0x91, 51 }, { 0x95, 63 },
+        { 0x80, 0 }, { 0x3f, 63 }, { 0x60, 64 }
+    };
+    for (u32 i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        u8 desc = paths[i].descriptor;
+        u32 bytes = paths[i].bytes;
+        t_pkt1[PKT_OFF_PATH_LEN] = desc;
+        mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt2);
+        CHECK_EQ(send_cmd(t_node_a, get, sizeof(get)), 9u + bytes, "advert path frame size");
+        CHECK_EQ(t_out[3], RESP_CODE_ADVERT_PATH, "advert path response");
+        CHECK_EQ(t_out[8], desc, "advert path descriptor");
+        CHECK_MEM(t_out + 9, t_pkt1 + PKT_OFF_PATH, bytes, "exact advert path");
+
+        /* Feed the reported path back into a direct send. */
+        u8 raw[2u + MC_MAX_PATH_SIZE + 6u] = { CMD_SEND_RAW_DATA };
+        memcpy(raw + 1, t_out + 8, 1u + bytes);
+        memcpy(raw + 2u + bytes, "ABCDEF", 6u);
+        send_cmd(t_node_a, raw, 2u + bytes + 6u);
+        CHECK_EQ(t_out[3], RESP_CODE_OK, "send with reported path");
+        CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH_LEN], desc, "direct path descriptor");
+        CHECK_MEM(g_comp_tx_pkt + PKT_OFF_PATH, t_pkt1 + PKT_OFF_PATH, bytes, "direct path");
+        CHECK_EQ(rd_le16(g_comp_tx_pkt + PKT_OFF_PAYLOAD_LEN), 6u, "direct payload length");
+        CHECK_MEM(g_comp_tx_pkt + PKT_OFF_PAYLOAD, "ABCDEF", 6u, "direct payload intact");
+    }
+    t_pass("companion_advert_path_and_direct_payload");
+
+    /* Compare all packed lengths with the wire codec, including reserved
+     * mode 3 and paths exceeding the 64-byte buffer. */
+    memset(t_pkt3, 0, sizeof(t_pkt3));
+    t_pkt3[PKT_OFF_HEADER] = (MC_PT_RAW_CUSTOM << 2) | MC_ROUTE_DIRECT;
+    for (u32 d = 0; d < 256u; ++d) {
+        t_pkt3[PKT_OFF_PATH_LEN] = (u8)d;
+        i32 n = mc_packet_encode(t_pkt3, t_blob);
+        u32 valid = 0u;
+        u32 bytes = cmp_path_bytes((u8)d, &valid);
+        CHECK_EQ(valid, n >= 0, "path validity matches packet codec");
+        CHECK_EQ(bytes, n < 0 ? 0u : (u32)n - 2u, "path size matches packet codec");
+    }
+    t_pass("companion_path_size_matches_wire_codec");
+}
+
 /* ============================================================================
  * TEST 18: Companion Inbox Admission, Peer Dedup & TX Queue Backpressure
  *          (meshcore-rs PR #63, #64, #65, #66 parity)
@@ -4924,6 +4992,7 @@ int test_main(void) {
     test_15_repeater_path_hash_mode();
     test_16_mesh_lora_fwpull_end_to_end();
     test_17_security_regressions();
+    test_companion_path_widths();
     test_18_companion_admission_and_backpressure();
     test_19_upstream_dm_ack_parity();
     test_20_direct_resend_and_ack_reliability();
