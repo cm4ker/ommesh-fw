@@ -887,6 +887,18 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         slot->out_path_len = in[35];
         slot->out_path_ts  = 0u;
         if (plen >= 100u) memcpy(slot->out_path, in + 36u, 64u);
+        /* Optional wire fields follow the fixed name. Keep the coordinate
+         * pair together and the incremental-sync timestamp local. */
+        if (plen >= 136u) {
+            u32 adv_ts = mc_rd_le32(in + 132u);
+            if (adv_ts >= slot->last_advert_ts) {
+                slot->last_advert_ts = adv_ts;
+                if (plen >= 144u) {
+                    slot->out_lat = (i32)mc_rd_le32(in + 136u);
+                    slot->out_lon = (i32)mc_rd_le32(in + 140u);
+                }
+            }
+        }
         if (plen >= 132u) {
             memcpy(slot->name, in + 100u, 31u);
             slot->name[31] = 0u;

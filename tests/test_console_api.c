@@ -4936,6 +4936,81 @@ static u32 comp_bin_cmd(const u8 *body, u32 blen) {
     return mc_companion_handle_frame(t_node_c, t_in, 3u + blen, t_out, sizeof(t_out));
 }
 
+static void test_contact_record_fields(void) {
+    sec_begin("Companion contact record metadata");
+    init_nodes();
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    g_comp_contact_cnt = g_comp_mclg_off = 0u;
+    u8 add[148] = { CMD_ADD_UPDATE_CONTACT, 0x42u };
+    u8 get[33] = { CMD_GET_CONTACT_BY_KEY, 0x42u };
+    add[33] = MC_ADV_TYPE_CHAT;
+    add[35] = OUT_PATH_UNKNOWN;
+    memcpy(add + 100u, "Hill", 4u);
+    wr_le32(add + 132u, 1769000000u);
+    wr_le32(add + 136u, (u32)-33865000);
+    wr_le32(add + 140u, 151209000u);
+    wr_le32(add + 144u, 12345u); /* Client's edit time is not the local sync cursor. */
+    u32 n = comp_bin_cmd(add, sizeof(add));
+    expect_cond("contact fields: full add", n == 4u && t_out[3] == RESP_CODE_OK, "OK");
+    n = comp_bin_cmd(get, sizeof(get));
+    expect_cond("contact fields: advert and signed coordinates",
+                n == 151u && t_out[3] == RESP_CODE_CONTACT &&
+                memcmp(t_out + 135u, add + 132u, 12u) == 0, "round trip");
+    expect_cond("contact fields: local edit time",
+                rd_le32(t_out + 147u) >= rd_le32(t_node_c + NODE_OFF_RTC_SEC) &&
+                rd_le32(t_out + 147u) != rd_le32(add + 144u), "local sync cursor");
+
+    /* Legacy edits omit the tail. A frame with only latitude cannot replace a pair. */
+    add[34] = 1u;
+    wr_le32(add + 136u, 0u);
+    const u8 lengths[] = { 36u, 100u, 132u, 135u, 140u, 143u };
+    u32 ok = 1u;
+    for (u32 i = 0u; i < sizeof(lengths); ++i) {
+        n = comp_bin_cmd(add, lengths[i]);
+        if (n != 4u || t_out[3] != RESP_CODE_OK) ok = 0u;
+    }
+    comp_bin_cmd(get, sizeof(get));
+    expect_cond("contact fields: short edits preserve metadata",
+                ok && t_out[37] == 1u && rd_le32(t_out + 135u) == 1769000000u &&
+                rd_le32(t_out + 139u) == (u32)-33865000 && rd_le32(t_out + 143u) == 151209000u,
+                "same pair");
+
+    wr_le32(add + 132u, 1769000010u);
+    wr_le32(add + 136u, 50000000u);
+    wr_le32(add + 140u, (u32)-1234567);
+    n = comp_bin_cmd(add, 144u);
+    expect_cond("contact fields: save updated record",
+                n == 4u && t_out[3] == RESP_CODE_OK &&
+                mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u, "saved");
+    g_comp_contact_cnt = g_comp_mclg_off = 0u;
+    memset(g_comp_contacts, 0, COMP_MAX_CONTACTS * COMP_CONT_STRIDE);
+    expect_cond("contact fields: reload record",
+                mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u, "loaded");
+    n = comp_bin_cmd(get, sizeof(get));
+    expect_cond("contact fields: 144-byte update survives restart",
+                n == 151u && memcmp(t_out + 135u, add + 132u, 12u) == 0, "updated pair");
+
+    wr_le32(add + 132u, 1769000000u);
+    memset(add + 136u, 0, 8u);
+    comp_bin_cmd(add, 144u);
+    comp_bin_cmd(get, sizeof(get));
+    expect_cond("contact fields: old edit preserves newer metadata",
+                rd_le32(t_out + 135u) == 1769000010u && rd_le32(t_out + 139u) == 50000000u &&
+                rd_le32(t_out + 143u) == (u32)-1234567, "newer pair");
+    wr_le32(add + 132u, 1769000011u);
+    comp_bin_cmd(add, 136u);
+    comp_bin_cmd(get, sizeof(get));
+    expect_cond("contact fields: timestamp without position",
+                rd_le32(t_out + 135u) == 1769000011u && rd_le32(t_out + 139u) == 50000000u &&
+                rd_le32(t_out + 143u) == (u32)-1234567, "time only");
+    comp_bin_cmd(add, 144u);
+    comp_bin_cmd(get, sizeof(get));
+    expect_cond("contact fields: explicit zero coordinates",
+                rd_le32(t_out + 139u) == 0u && rd_le32(t_out + 143u) == 0u, "cleared");
+    g_comp_contact_cnt = g_comp_mclg_off = g_comp_contacts_dirty = 0u;
+    sec_end();
+}
+
 static void test_sec26_comp_full_persistence(void) {
     sec_begin("26. Companion Exhaustive Flash Persistence Roundtrip");
     u32 n, flen;
@@ -6033,6 +6108,7 @@ void test_main(void) {
     test_sec28_cli_prefs();
     test_sec29_rtc_millis();
     test_sec30_gps_guard();
+    test_contact_record_fields();
     test_sec26_comp_full_persistence();
     test_sec31_periodic_comp_adverts();
     test_sec32_ble_sync_and_iter_owner();
