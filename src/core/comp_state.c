@@ -66,6 +66,8 @@ u32          g_comp_adv_path_cnt;
 CompAdvPath  g_comp_adv_paths[COMP_MAX_ADV_PATHS];
 u32          g_comp_blob_cnt;
 CompBlob     g_comp_blobs[COMP_MAX_BLOBS];
+static u8    s_blob_order[COMP_MAX_BLOBS];
+static u8    s_adv_path_order[COMP_MAX_ADV_PATHS];
 u32          g_comp_sign_len;
 u8           g_comp_sign_buf[COMP_MAX_SIGN_LEN];
 u8           g_comp_fg_state[912] __attribute__((aligned(4)));
@@ -625,6 +627,22 @@ i32 cmp_lookup_peer_slot(const NodeState *node, const u8 *pfx, u32 pfx_len,
     return 0;
 }
 
+/* Oldest update first. Move only slot indices, never whole adverts.
+ * Each cache has its own order: importing a contact does not receive a path. */
+static void advert_cache_touch(u8 *order, u32 previous_count, u32 slot) {
+    if (slot == previous_count) { /* First write to the next free slot. */
+        order[slot] = (u8)slot;
+        return;
+    }
+    for (u32 i = 0; i + 1u < previous_count; ++i) {
+        if (order[i] == slot) {
+            memmove(order + i, order + i + 1u, previous_count - i - 1u);
+            order[previous_count - 1u] = (u8)slot;
+            return;
+        }
+    }
+}
+
 u32 cmp_route_to_contact(NodeState *node, Packet *pkt, const CompContact *slot) {
     u32 sent_flag = 1u;
     if (slot && slot->out_path_len != OUT_PATH_UNKNOWN) {
@@ -664,12 +682,13 @@ void cmp_blob_put(const u8 *pub32, const u8 *raw, u32 raw_len) {
             dst = &g_comp_blobs[cnt];
             g_comp_blob_cnt = cnt + 1u;
         } else {
-            dst = &g_comp_blobs[0];
+            dst = &g_comp_blobs[s_blob_order[0]];
         }
         memcpy(dst->pub_key, pub32, 32u);
     }
     dst->len = (u16)raw_len;
     memcpy(dst->raw, raw, raw_len);
+    advert_cache_touch(s_blob_order, cnt, (u32)(dst - g_comp_blobs));
 }
 
 u32 cmp_blob_get(const u8 *pub32, const u8 **out_raw) {
@@ -722,7 +741,7 @@ void cmp_adv_path_save(const u8 *pub7, u8 path_len, u32 ts, const u8 *path) {
             slot = &g_comp_adv_paths[cnt];
             g_comp_adv_path_cnt = cnt + 1u;
         } else {
-            slot = &g_comp_adv_paths[0];
+            slot = &g_comp_adv_paths[s_adv_path_order[0]];
         }
         memcpy(slot->pub7, pub7, 7u);
     }
@@ -730,6 +749,7 @@ void cmp_adv_path_save(const u8 *pub7, u8 path_len, u32 ts, const u8 *path) {
     slot->recv_ts  = ts;
     memset(slot->path, 0, 64u);
     if (pbytes > 0u) memcpy(slot->path, path, pbytes);
+    advert_cache_touch(s_adv_path_order, cnt, (u32)(slot - g_comp_adv_paths));
 }
 
 /* Deferred Wi-Fi STA auto-start for Companion boot path (Issues #25 & #35) */

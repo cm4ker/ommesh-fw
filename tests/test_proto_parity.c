@@ -257,6 +257,87 @@ static const OtaVt g_ota_vt = {
     0u, 0x0009u, 0u, 0
 };
 
+static void receive_cache_advert(u8 id, u8 hop, u32 timestamp, u8 *pub) {
+    u8 seed[32] = {0};
+    seed[0] = id;
+    init_node(t_node_b, seed, "Peer", MC_ADV_TYPE_CHAT);
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, timestamp);
+    memcpy(pub, t_node_b + NODE_OFF_PUB_KEY, 32u);
+    CHECK(mc_advert_build_packet(t_node_b, t_pkt1), "build cache advert");
+    t_pkt1[PKT_OFF_PATH_LEN] = 1u;
+    t_pkt1[PKT_OFF_PATH] = hop;
+    mc_companion_rx_packet(t_node_a, t_pkt1, t_push, 0);
+}
+
+static void check_cached_peer(const u8 *pub, u8 hop) {
+    u8 cmd[34] = { CMD_GET_ADVERT_PATH, 0u };
+    memcpy(cmd + 2, pub, 32u);
+    send_cmd(t_node_a, cmd, sizeof(cmd));
+    if (hop) {
+        CHECK_EQ(t_out[3], RESP_CODE_ADVERT_PATH, "recent path available");
+        CHECK_EQ(t_out[9], hop, "latest hop");
+    } else {
+        CHECK(t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_NOT_FOUND, "old path evicted");
+    }
+    cmd[1] = CMD_EXPORT_CONTACT;
+    u32 n = send_cmd(t_node_a, cmd + 1, 33u);
+    if (hop) {
+        CHECK(n > 4u && t_out[3] == RESP_CODE_EXPORT_CONTACT, "recent advert available");
+        CHECK(mc_packet_parse(t_out + 4, n - 4u, t_pkt2), "parse cached advert");
+        CHECK_MEM(t_pkt2 + PKT_OFF_PAYLOAD, pub, 32u, "correct peer");
+        CHECK_EQ(t_pkt2[PKT_OFF_PATH], hop, "updated advert path");
+    } else {
+        CHECK(t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_NOT_FOUND, "old advert evicted");
+    }
+}
+
+static void test_advert_cache_retention(void) {
+    extern u32 g_comp_blob_cnt, g_comp_adv_path_cnt;
+    init_node(t_node_a, SEED_A, "Receiver", MC_ADV_TYPE_CHAT);
+    g_comp_contact_cnt = g_comp_blob_cnt = g_comp_adv_path_cnt = 0u;
+    const u8 automatic[] = { CMD_SET_OTHER_PARAMS, 0u };
+    const u8 unlimited[] = { CMD_SET_AUTOADD_CONFIG, 0u, 0u };
+    send_cmd(t_node_a, automatic, sizeof(automatic));
+    send_cmd(t_node_a, unlimited, sizeof(unlimited));
+    /* Fill both 16-entry caches, then insert two more distinct peers. */
+    u8 keys[19][32];
+    for (u8 i = 0; i < 18u; ++i)
+        receive_cache_advert(i + 1u, i + 1u, 1735689600u, keys[i]);
+    CHECK_EQ(g_comp_contact_cnt, 18u, "eviction keeps contact records");
+    for (u8 i = 0; i < 18u; ++i)
+        check_cached_peer(keys[i], i < 2u ? 0u : i + 1u);
+    t_pass("companion_recent_adverts_and_routes_after_overflow");
+
+    /* Peer 3 was oldest. A fresh advert moves it behind peer 18. */
+    receive_cache_advert(3u, 99u, 1735689601u, keys[2]);
+    receive_cache_advert(19u, 19u, 1735689602u, keys[18]);
+    check_cached_peer(keys[2], 99u);
+    check_cached_peer(keys[3], 0u);
+    check_cached_peer(keys[18], 19u);
+    CHECK_EQ(g_comp_contact_cnt, 19u, "refresh reuses contact");
+    t_pass("companion_refreshed_peer_survives_eviction");
+
+    /* Importing another card consumes only a blob slot. Peer 5 is now oldest. */
+    init_node(t_node_b, SEED_B, "Imported", MC_ADV_TYPE_CHAT);
+    u8 cmd[34] = { CMD_EXPORT_CONTACT };
+    u32 n = send_cmd(t_node_b, cmd, 1u);
+    CHECK(n > 4u && t_out[3] == RESP_CODE_EXPORT_CONTACT, "export import fixture");
+    t_blob[0] = CMD_IMPORT_CONTACT;
+    memcpy(t_blob + 1, t_out + 4, n - 4u);
+    send_cmd(t_node_a, t_blob, n - 3u);
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "import into full cache");
+    memcpy(cmd + 2, keys[4], 32u);
+    cmd[1] = CMD_EXPORT_CONTACT;
+    send_cmd(t_node_a, cmd + 1, 33u);
+    CHECK(t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_NOT_FOUND, "oldest blob evicted");
+    cmd[0] = CMD_GET_ADVERT_PATH;
+    cmd[1] = 0u;
+    send_cmd(t_node_a, cmd, sizeof(cmd));
+    CHECK(t_out[3] == RESP_CODE_ADVERT_PATH && t_out[9] == 5u, "oldest path retained");
+    t_pass("companion_import_preserves_radio_path_cache");
+    g_comp_contact_cnt = g_comp_blob_cnt = g_comp_adv_path_cnt = 0u;
+}
+
 /* ============================================================================
  * TEST 1: Channel Reactions (Flood + Scope + HashMode, Direct Path, Self-Seen)
  * ============================================================================ */
@@ -4907,6 +4988,7 @@ static void test_25_multihop_cli_with_caps(void) {
 void test_rs291_prefs(void);
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
+    test_advert_cache_retention();
     test_1_channel_reactions();
     test_2_direct_reactions_and_ui_ring();
     test_3_mcrs_peer_data();
