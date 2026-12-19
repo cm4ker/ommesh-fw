@@ -908,6 +908,9 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
                     memmove(&g_comp_contacts[i], &g_comp_contacts[i + 1u],
                             (cnt - i) * sizeof(CompContact));
                 }
+                /* The cursor is one-based. Only deletion before the next
+                 * unsent record shifts that record to a lower index. */
+                if (g_comp_contact_iter > i + 1u) g_comp_contact_iter--;
                 g_comp_contacts_dirty = 1u;
                 return finish_ok(out_frame, &w);
             }

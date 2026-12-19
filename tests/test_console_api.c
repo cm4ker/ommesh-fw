@@ -5862,6 +5862,42 @@ static void test_sec32_ble_sync_and_iter_owner(void) {
                 sgot == 3u && send_n > 0u && s32_ser_last[3] == RESP_CODE_END_OF_CONTACTS &&
                 g_comp_contact_iter == 0u && g_comp_iter_owner == 0u, "ser_drained");
 
+    /* BLE sent A, then stalled on B. Serial removes A and shifts B into its slot. */
+    u8 remove[33] = { CMD_REMOVE_CONTACT, 0xC0u };
+    g_comp_active_link = 2u;
+    mc_companion_handle_frame(t_node_c, gc, sizeof(gc), fout, sizeof(fout));
+    rn = mc_companion_poll_iter_for_link(2u, fout, s32_mock_ble_send);
+    expect_cond("iter delete: BLE delivered A",
+                rn == 151u && fout[3] == RESP_CODE_CONTACT && fout[4] == 0xC0u, "A");
+    s32_ble_accept = 0u;
+    expect_cond("iter delete: B still pending",
+                mc_companion_poll_iter_for_link(2u, fout, s32_mock_ble_send) == 0u, "busy");
+    g_comp_active_link = 1u;
+    rn = comp_bin_cmd(remove, sizeof(remove));
+    expect_cond("iter delete: serial removes A during BLE walk",
+                rn == 4u && t_out[3] == RESP_CODE_OK && g_comp_iter_owner == 2u, "removed");
+    s32_ble_accept = 1u;
+    rn = mc_companion_poll_iter_for_link(2u, fout, s32_mock_ble_send);
+    expect_cond("iter delete: retry delivers shifted B",
+                rn == 151u && fout[3] == RESP_CODE_CONTACT && fout[4] == 0xC1u, "B");
+    rn = mc_companion_poll_iter_for_link(2u, fout, s32_mock_ble_send);
+    expect_cond("iter delete: C follows B",
+                rn == 151u && fout[3] == RESP_CODE_CONTACT && fout[4] == 0xC2u, "C");
+    rn = mc_companion_poll_iter_for_link(2u, fout, s32_mock_ble_send);
+    expect_cond("iter delete: BLE walk ends once",
+                rn == 8u && fout[3] == RESP_CODE_END_OF_CONTACTS && g_comp_iter_owner == 0u, "end");
+
+    /* Removing the next unsent record must not rewind to the previous one. */
+    mc_companion_handle_frame(t_node_c, gc, sizeof(gc), fout, sizeof(fout));
+    rn = mc_companion_poll_iter_for_link(1u, fout, s32_mock_ser_send);
+    expect_cond("iter delete: serial delivered B",
+                rn == 151u && fout[3] == RESP_CODE_CONTACT && fout[4] == 0xC1u, "B");
+    remove[1] = 0xC2u;
+    comp_bin_cmd(remove, sizeof(remove));
+    rn = mc_companion_poll_iter_for_link(1u, fout, s32_mock_ser_send);
+    expect_cond("iter delete: deleting pending C does not repeat B",
+                rn == 8u && fout[3] == RESP_CODE_END_OF_CONTACTS && g_comp_contact_iter == 0u, "end");
+
     /* #04: Serial CMD_SYNC_NEXT_MESSAGE peek->send->commit (busy USB must not drop head) */
     g_msgq_head = 0u;
     g_msgq_count = 0u;
