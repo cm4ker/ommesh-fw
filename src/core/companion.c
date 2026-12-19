@@ -527,6 +527,11 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
     return wrap_frame(out_frame, w->pos);
 }
 
+static u8 contact_request_link(void) {
+    /* Untagged callers use Serial. COMP_LINK_NONE would cancel every link. */
+    return g_comp_active_link ? g_comp_active_link : COMP_LINK_SERIAL;
+}
+
 u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
                               u8 *out_frame, u32 out_cap) {
     if (in_len < 4u || out_cap < 4u) return 0u;
@@ -562,7 +567,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     }
 
     case CMD_APP_START: {
-        g_comp_contact_iter = 0u;
+        mc_companion_cancel_iter(contact_request_link());
         cmp_put8(&w, RESP_CODE_SELF_INFO);
         cmp_put8(&w, node->role ? node->role : MC_ADV_TYPE_CHAT);
         cmp_put8(&w, (u8)node->radio.tx_power);
@@ -846,7 +851,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     }
 
     case CMD_GET_CONTACTS: {
-        u8 req_owner = g_comp_active_link ? g_comp_active_link : COMP_LINK_SERIAL;
+        u8 req_owner = contact_request_link();
         if (g_comp_contact_iter != 0u && g_comp_iter_owner != COMP_LINK_NONE &&
             g_comp_iter_owner != req_owner) {
             return finish_err(out_frame, &w, ERR_CODE_BAD_STATE);

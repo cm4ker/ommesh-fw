@@ -5727,6 +5727,48 @@ static u32 s32_mock_ser_send(const u8 *buf, u32 len) {
     return 1u;
 }
 
+static void s32_test_app_start(u8 owner, u8 other, const char *path) {
+    const u8 get[] = { CMD_GET_CONTACTS };
+    const u8 start[8] = { CMD_APP_START, 3u };
+    u32 (*send)(const u8 *, u32) = owner == 2u ? s32_mock_ble_send : s32_mock_ser_send;
+    s32_ser_accept = s32_ble_accept = 1u;
+    g_comp_active_link = owner;
+    u32 n = comp_bin_cmd(get, sizeof(get));
+    expect_cond("app start: owner begins contact walk",
+                n == 8u && t_out[3] == RESP_CODE_CONTACTS_START && rd_le32(t_out + 4u) == 3u, path);
+    n = mc_companion_poll_iter_for_link(owner, t_out, send);
+    expect_cond("app start: owner receives first contact",
+                n == 151u && t_out[3] == RESP_CODE_CONTACT && t_out[4] == 0xC0u, path);
+    /* The three fixture contacts were added together. Use their wire timestamp. */
+    u32 stamp = rd_le32(t_out + 147u);
+
+    g_comp_active_link = other;
+    n = comp_bin_cmd(start, sizeof(start));
+    expect_cond("app start: other link gets self info", n > 3u && t_out[3] == RESP_CODE_SELF_INFO, path);
+    n = mc_companion_poll_iter_for_link(owner, t_out, send);
+    expect_cond("app start: owner continues at second contact",
+                n == 151u && t_out[3] == RESP_CODE_CONTACT && t_out[4] == 0xC1u, path);
+    n = comp_bin_cmd(get, sizeof(get));
+    expect_cond("app start: other link cannot take over",
+                n >= 5u && t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_BAD_STATE, path);
+    n = mc_companion_poll_iter_for_link(owner, t_out, send);
+    expect_cond("app start: owner receives third contact",
+                n == 151u && t_out[3] == RESP_CODE_CONTACT && t_out[4] == 0xC2u, path);
+    n = mc_companion_poll_iter_for_link(owner, t_out, send);
+    expect_cond("app start: owner receives END with timestamp",
+                n == 8u && t_out[3] == RESP_CODE_END_OF_CONTACTS &&
+                stamp != 0u && rd_le32(t_out + 4u) == stamp && g_comp_iter_owner == 0u, path);
+
+    n = comp_bin_cmd(get, sizeof(get));
+    expect_cond("app start: other link can start after END",
+                n == 8u && t_out[3] == RESP_CODE_CONTACTS_START, path);
+    n = comp_bin_cmd(start, sizeof(start));
+    expect_cond("app start: same link releases its own walk",
+                n > 3u && t_out[3] == RESP_CODE_SELF_INFO &&
+                g_comp_contact_iter == 0u && g_comp_iter_owner == 0u, path);
+    mc_companion_cancel_iter(0u);
+}
+
 static void test_sec32_ble_sync_and_iter_owner(void) {
     sec_begin("32. BLE Peek-Commit Delivery & Dual-Interface Contact Walk");
     init_nodes();
@@ -5795,6 +5837,10 @@ static void test_sec32_ble_sync_and_iter_owner(void) {
         fin[4] = (u8)(0xC0u + i); fin[36] = 1u; fin[103] = (u8)('A' + i);
         mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
     }
+    s32_test_app_start(2u, 1u, "BLE then Serial");
+    s32_test_app_start(1u, 2u, "Serial then BLE");
+    s32_test_app_start(2u, 0u, "BLE then implicit Serial");
+
     u8 gc[4] = { '<', 1u, 0u, CMD_GET_CONTACTS };
     g_comp_active_link = 2u; /* COMP_LINK_BLE */
     u32 rn = mc_companion_handle_frame(t_node_c, gc, 4u, fout, sizeof(fout));
