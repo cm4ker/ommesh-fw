@@ -87,8 +87,14 @@ _Static_assert(sizeof(CompAdvPath) == COMP_ADV_PATH_STRIDE, "CompAdvPath size");
 typedef struct {
     u8  pub_key[32];
     u16 len;
-    u8  raw[COMP_BLOB_STRIDE - 34];
+    u8  raw[COMP_BLOB_STRIDE - MC_PUB_KEY_SIZE - sizeof(u16) - sizeof(u32)];
+    u32 advert_ts;
 } CompBlob;
+
+/* Canonical flood header and path, then the complete signed advert. */
+_Static_assert(sizeof(((CompBlob *)0)->raw) >=
+               2u + MC_MAX_PATH_SIZE + MC_PUB_KEY_SIZE + sizeof(u32) +
+               MC_SIGNATURE_SIZE + MC_MAX_ADVERT_DATA_SIZE, "CompBlob advert capacity");
 
 _Static_assert(sizeof(CompBlob) == COMP_BLOB_STRIDE, "CompBlob size");
 
@@ -287,7 +293,7 @@ u32  cmp_route_to_contact(NodeState *node, Packet *pkt, const CompContact *slot)
 void cmp_clear_pending_reqs(void);
 void cmp_conn_upsert(const u8 *pub32, u32 ts);
 void cmp_adv_path_save(const u8 *pub7, u8 path_len, u32 ts, const u8 *path);
-void cmp_blob_put(const u8 *pub32, const u8 *raw, u32 raw_len);
+void cmp_blob_put(const u8 payload[static MC_PUB_KEY_SIZE + 4u], const u8 *raw, u32 raw_len);
 u32  cmp_blob_get(const u8 *pub32, const u8 **out_raw);
 u32  mc_comp_wifi_autostart_tick(u32 now_ms, u32 *started_flag,
                                  i32 (*start_sta_fn)(const u8 *ssid, u32 ssid_len,

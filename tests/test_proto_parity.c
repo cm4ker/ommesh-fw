@@ -4408,6 +4408,77 @@ static void test_21_plain_retry_coalescing(void) {
     t_pass("normal_companion_plain_text_retry_coalescing");
 }
 
+static void test_companion_advert_cache_order(void) {
+    extern u32 g_comp_blob_cnt;
+    init_node(t_node_a, SEED_A, "Receiver", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Earlier", MC_ADV_TYPE_CHAT);
+    g_comp_contact_cnt = g_comp_blob_cnt = 0u;
+    u8 cmd[33] = { CMD_GET_CONTACT_BY_KEY };
+    memcpy(cmd + 1, t_node_b + NODE_OFF_PUB_KEY, 32u);
+
+    CHECK(mc_advert_build_packet(t_node_b, t_pkt1), "earlier advert");
+    u8 self = CMD_EXPORT_CONTACT;
+    u32 n = send_cmd(t_node_b, &self, 1u);
+    CHECK(n > 4u && t_out[3] == RESP_CODE_EXPORT_CONTACT, "export earlier advert");
+    t_blob[0] = CMD_IMPORT_CONTACT;
+    memcpy(t_blob + 1, t_out + 4, n - 4u);
+    u32 import_len = n - 3u;
+
+    strcpy((char *)(t_node_b + NODE_OFF_NAME), "Current");
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1735689700u);
+    CHECK(mc_advert_build_packet(t_node_b, t_pkt2), "current advert");
+    t_pkt2[PKT_OFF_PATH_LEN] = 0x42u;
+    memcpy(t_pkt2 + PKT_OFF_PATH, "path", 4u);
+    mc_companion_rx_packet(t_node_a, t_pkt2, t_push, 0);
+    mc_companion_rx_packet(t_node_a, t_pkt1, t_push, 0);
+    send_cmd(t_node_a, cmd, sizeof(cmd));
+    CHECK_EQ(t_out[3], RESP_CODE_CONTACT, "contact found");
+    CHECK_MEM(t_out + 103, "Current", 8u, "contact kept latest name");
+    CHECK_EQ(rd_le32(t_out + 135), 1735689700u, "contact kept latest timestamp");
+
+    cmd[0] = CMD_EXPORT_CONTACT;
+    n = send_cmd(t_node_a, cmd, sizeof(cmd));
+    CHECK(n > 4u && t_out[3] == RESP_CODE_EXPORT_CONTACT, "export known contact");
+    CHECK(mc_packet_parse(t_out + 4, n - 4u, t_pkt3), "decode cached advert");
+    u32 plen = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    CHECK_MEM(t_pkt3 + PKT_OFF_PAYLOAD, t_pkt2 + PKT_OFF_PAYLOAD, plen, "export kept latest advert");
+    CHECK_EQ(t_pkt3[PKT_OFF_PATH_LEN], 0x42u, "preserve cached route");
+    t_pass("companion_export_after_out_of_order_adverts");
+
+    send_cmd(t_node_a, t_blob, import_len);
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "older import remains a no-op");
+    cmd[0] = CMD_SHARE_CONTACT;
+    send_cmd(t_node_a, cmd, sizeof(cmd));
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "share cached contact");
+    CHECK_MEM(g_comp_tx_pkt + PKT_OFF_PAYLOAD, t_pkt2 + PKT_OFF_PAYLOAD, plen, "share kept latest advert");
+    t_pass("companion_share_after_older_import");
+
+    /* An evicted blob leaves the contact timestamp available. */
+    g_comp_blob_cnt = 0u;
+    mc_companion_rx_packet(t_node_a, t_pkt1, t_push, 0);
+    cmd[0] = CMD_EXPORT_CONTACT;
+    send_cmd(t_node_a, cmd, sizeof(cmd));
+    CHECK(t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_NOT_FOUND, "no stale cache refill");
+    mc_companion_rx_packet(t_node_a, t_pkt2, t_push, 0);
+    send_cmd(t_node_a, cmd, sizeof(cmd));
+    CHECK_EQ(t_out[3], RESP_CODE_EXPORT_CONTACT, "matching timestamp refills empty cache");
+
+    strcpy((char *)(t_node_b + NODE_OFF_NAME), "Revised");
+    CHECK(mc_advert_build_packet(t_node_b, t_pkt3), "same time, different name");
+    mc_companion_rx_packet(t_node_a, t_pkt3, t_push, 0);
+    n = send_cmd(t_node_a, cmd, sizeof(cmd));
+    CHECK(n > 4u && mc_packet_parse(t_out + 4, n - 4u, t_pkt1), "decode after equal timestamp");
+    CHECK_MEM(t_pkt1 + PKT_OFF_PAYLOAD, t_pkt2 + PKT_OFF_PAYLOAD, plen, "equal time keeps original");
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1735689701u);
+    CHECK(mc_advert_build_packet(t_node_b, t_pkt3), "newer advert");
+    mc_companion_rx_packet(t_node_a, t_pkt3, t_push, 0);
+    n = send_cmd(t_node_a, cmd, sizeof(cmd));
+    CHECK(n > 4u && mc_packet_parse(t_out + 4, n - 4u, t_pkt1), "decode updated advert");
+    CHECK_MEM(t_pkt1 + PKT_OFF_PAYLOAD, t_pkt3 + PKT_OFF_PAYLOAD, plen, "newer advert replaces cache");
+    t_pass("companion_advert_cache_refill_and_update");
+    g_comp_contact_cnt = g_comp_blob_cnt = 0u;
+}
+
 /* ============================================================================
  * TEST 22: GPS RMC single-consume dedup (B3: 4999/5000ms, GGA without RMC, catch-up)
  * ============================================================================ */
@@ -4928,6 +4999,7 @@ int test_main(void) {
     test_19_upstream_dm_ack_parity();
     test_20_direct_resend_and_ack_reliability();
     test_21_plain_retry_coalescing();
+    test_companion_advert_cache_order();
     test_22_gps_rmc_consume_once();
     test_23_radio_apply_and_telem_push();
     test_24_repeater_direct_out_path_routing();
