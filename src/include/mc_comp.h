@@ -239,7 +239,8 @@ u32  mc_companion_poll_iter_for_link(u8 link, u8 *out_frame, u32 (*send_fn)(cons
 void mc_companion_cancel_iter(u8 owner);
 u32  mc_companion_rx_packet(NodeState *node, const Packet *rx_pkt,
                             u8 *out_push_frame, Packet *out_ack_pkt);
-void mc_companion_upsert_advert(NodeState *node, const Packet *pkt);
+/* Zero for a stored or already known advert, otherwise a Companion error code. */
+u8 mc_companion_upsert_advert(NodeState *node, const Packet *pkt);
 
 void mc_companion_note_advert(const NodeState *node);
 u32  mc_companion_ota_check_poll(NodeState *node);

@@ -1348,10 +1348,11 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         pkt.path_len = 0u;
         pkt.tc0      = 0u;
         pkt.tc1      = 0u;
+        u8 err = mc_companion_upsert_advert(node, &pkt);
+        if (err) return finish_err(out_frame, &w, err);
         u8 canon[256];
         i32 clen = mc_packet_encode(&pkt, canon);
         if (clen > 0) cmp_blob_put(pkt.payload, canon, (u32)clen);
-        mc_companion_upsert_advert(node, &pkt);
         return finish_ok(out_frame, &w);
     }
 

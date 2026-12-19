@@ -83,6 +83,8 @@ extern u8  g_comp_tx_pkt[];
 extern u8  g_comp_txq[];
 extern u8  g_comp_contacts[];
 extern u32 g_comp_contact_cnt;
+extern u32 g_comp_contacts_dirty, g_comp_blob_cnt;
+extern u8  g_comp_manual_add, g_comp_autoadd_cfg;
 extern u8  g_comp_rx_consumed;
 extern u32 g_comp_ack_delay_ms;
 extern u32 g_msgq_head;
@@ -118,7 +120,7 @@ extern void mc_mcep_queue_reset(void);
 extern void mc_ack_table_init(void *tbl);
 extern void mc_ack_table_add(void *tbl, u32 ack, u32 now_ms, const u8 *peer);
 extern u32  mc_packet_parse(const u8 *raw, u32 raw_len, void *pkt);
-extern void mc_companion_upsert_advert(void *node, const void *pkt);
+extern u8 mc_companion_upsert_advert(void *node, const void *pkt);
 extern u32  mc_flood_guard_peer_is_seen(void *fg, const u8 *sender6, u32 ts, u32 app_id, const u8 *pay, u32 pay_len);
 extern u8  g_rptr_admin_acl[];
 extern u32 g_rptr_admin_cnt;
@@ -4905,6 +4907,93 @@ static void test_25_multihop_cli_with_caps(void) {
 }
 
 void test_rs291_prefs(void);
+static u32 make_contact_import(u8 *sender) {
+    u8 cmd = CMD_EXPORT_CONTACT;
+    u32 n = send_cmd(sender, &cmd, 1u);
+    CHECK(n > 4u && t_out[3] == RESP_CODE_EXPORT_CONTACT, "export self advert");
+    t_blob[0] = CMD_IMPORT_CONTACT;
+    memcpy(t_blob + 1, t_out + 4, n - 4u);
+    return n - 3u;
+}
+
+static void test_26_contact_capacity(void) {
+    init_node(t_node_a, SEED_A, "Receiver", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Sender", MC_ADV_TYPE_CHAT);
+    g_comp_contact_cnt = g_comp_blob_cnt = 0u;
+    g_comp_manual_add = g_comp_autoadd_cfg = 0u;
+
+    u8 add[36] = { CMD_ADD_UPDATE_CONTACT };
+    add[33] = MC_ADV_TYPE_CHAT;
+    add[35] = OUT_PATH_UNKNOWN;
+    for (u32 i = 0; i < COMP_MAX_CONTACTS; i++) {
+        wr_le32(add + 1, i + 1u);
+        send_cmd(t_node_a, add, sizeof(add));
+        CHECK_EQ(t_out[3], RESP_CODE_OK, "fill contacts");
+    }
+    CHECK_EQ(g_comp_contact_cnt, COMP_MAX_CONTACTS, "full contact table");
+    g_comp_contacts_dirty = 0u;
+    u32 n = make_contact_import(t_node_b);
+    u32 reply = send_cmd(t_node_a, t_blob, n);
+    u8 code = t_out[3], reason = t_out[4];
+    u8 get[33] = { CMD_GET_CONTACT_BY_KEY };
+    memcpy(get + 1, t_node_b + NODE_OFF_PUB_KEY, 32u);
+    send_cmd(t_node_a, get, sizeof(get));
+    CHECK(t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_NOT_FOUND, "no slot for sender");
+    CHECK_EQ(code, RESP_CODE_ERR, "full table must not acknowledge missing contact");
+    CHECK(reply == 5u && reason == ERR_CODE_TABLE_FULL, "import reports table full");
+    CHECK_EQ(g_comp_blob_cnt, 0u, "failed import leaves export cache unchanged");
+
+    CHECK(mc_packet_parse(t_blob + 1, n - 1u, t_pkt1), "parse exported advert");
+    u32 push = mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt2);
+    CHECK_EQ(t_push[3], PUSH_CODE_CONTACTS_FULL, "auto-add reports table full");
+    CHECK(push == 4u && rd_le16(t_push + 1) == 1u, "contacts full push length");
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt1, 0, t_pkt2), 0u, "no push buffer");
+    CHECK_EQ(g_comp_blob_cnt, 0u, "refused auto-add leaves export cache unchanged");
+    CHECK_EQ(g_comp_contacts_dirty, 0u, "refusal leaves contacts clean");
+    CHECK_EQ(g_comp_contact_cnt, COMP_MAX_CONTACTS, "no eviction");
+
+    /* Manual discovery still offers a preview. Free one slot and retry. */
+    g_comp_manual_add = 1u;
+    push = mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt2);
+    CHECK(push == 151u && t_push[3] == PUSH_CODE_NEW_ADVERT, "manual preview at capacity");
+    CHECK_EQ(g_comp_contacts_dirty, 0u, "preview does not add");
+    CHECK_EQ(g_comp_blob_cnt, 1u, "preview remains exportable");
+    add[0] = CMD_REMOVE_CONTACT;
+    send_cmd(t_node_a, add, 33u);
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "free last slot");
+    send_cmd(t_node_a, t_blob, n);
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "import succeeds after removal");
+    CHECK_EQ(g_comp_contact_cnt, COMP_MAX_CONTACTS, "last slot used");
+    send_cmd(t_node_a, get, sizeof(get));
+    CHECK_EQ(t_out[3], RESP_CODE_CONTACT, "imported sender is present");
+
+    /* A full table still has room for updates to existing contacts. */
+    strcpy((char *)(t_node_b + NODE_OFF_NAME), "Renamed");
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1735689601u);
+    n = make_contact_import(t_node_b);
+    send_cmd(t_node_a, t_blob, n);
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "update at capacity");
+    send_cmd(t_node_a, get, sizeof(get));
+    CHECK_EQ(t_out[3], RESP_CODE_CONTACT, "get updated contact");
+    CHECK_MEM(t_out + 103, "Renamed", 8u, "name updated");
+    CHECK_EQ(g_comp_contact_cnt, COMP_MAX_CONTACTS, "no duplicate");
+    g_comp_contacts_dirty = 0u;
+    send_cmd(t_node_a, t_blob, n);
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "repeat import remains idempotent");
+    CHECK_EQ(g_comp_contacts_dirty, 0u, "duplicate stays clean");
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1735689602u);
+    CHECK(mc_advert_build_packet(t_node_b, t_pkt1), "fresh advert");
+    push = mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt2);
+    CHECK(push == 36u && t_push[3] == PUSH_CODE_ADVERT, "known peer at capacity");
+    CHECK_EQ(g_comp_contacts_dirty, 1u, "known peer updated");
+
+    t_node_b[NODE_OFF_ROLE] = MC_ADV_TYPE_NONE;
+    n = make_contact_import(t_node_b);
+    send_cmd(t_node_a, t_blob, n);
+    CHECK(t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_ILLEGAL_ARG, "non-contact advert");
+    t_pass("companion_contact_capacity");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -4933,6 +5022,7 @@ int test_main(void) {
     test_24_repeater_direct_out_path_routing();
     test_25_multihop_cli_with_caps();
     test_rs291_prefs();
+    test_26_contact_capacity();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }
