@@ -4770,6 +4770,89 @@ static void test_24_repeater_direct_out_path_routing(void) {
     t_pass("repeater_direct_out_path_routing");
 }
 
+static void test_companion_autoadd_hops(void) {
+    init_node(t_node_a, SEED_A, "Receiver", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Sender", MC_ADV_TYPE_CHAT);
+    CHECK(mc_advert_build_packet(t_node_b, t_pkt1), "build auto-add advert");
+    memset(t_pkt1 + PKT_OFF_PATH, 0x37, MC_MAX_PATH_SIZE);
+
+    /* Each row discovers a new peer. Only the low six bits count relays. */
+    static const struct { u8 manual, types, limit, path_len, add; } cases[] = {
+        { 0, 0, 1, 0x01, 0 }, /* direct only, one relay */
+        { 0, 0, 1, 0x80, 1 }, /* direct, three-byte hash mode */
+        { 0, 0, 2, 0x41, 1 }, /* one two-byte hash */
+        { 0, 0, 2, 0x42, 0 }, /* two relays, at the limit */
+        { 0, 0, 2, 0x83, 0 }, /* three relays, beyond the limit */
+        { 1, 2, 2, 0x82, 0 }, /* allowed chat type, too far */
+        { 1, 2, 2, 0x81, 1 }, /* allowed chat type, in range */
+        { 1, 4, 2, 0x00, 0 }, /* excluded chat type, direct */
+        { 0, 0, 0, 0x3f, 1 }, /* zero disables the limit */
+        { 0, 0, 64, 0x3f, 1 } /* default */
+    };
+    for (u32 i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        g_comp_contact_cnt = 0u;
+        u8 mode[] = { CMD_SET_OTHER_PARAMS, cases[i].manual };
+        u8 cfg[] = { CMD_SET_AUTOADD_CONFIG, cases[i].types, cases[i].limit };
+        send_cmd(t_node_a, mode, sizeof(mode));
+        CHECK_EQ(t_out[3], RESP_CODE_OK, "set add mode");
+        send_cmd(t_node_a, cfg, sizeof(cfg));
+        CHECK_EQ(t_out[3], RESP_CODE_OK, "set auto-add limit");
+        cfg[0] = CMD_GET_AUTOADD_CONFIG;
+        send_cmd(t_node_a, cfg, 1u);
+        CHECK(t_out[3] == RESP_CODE_AUTOADD_CFG && t_out[4] == cases[i].types &&
+              t_out[5] == cases[i].limit, "read back auto-add config");
+
+        t_pkt1[PKT_OFF_PATH_LEN] = cases[i].path_len;
+        u32 n = mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt2);
+        CHECK_EQ(g_comp_contact_cnt, cases[i].add, "auto-add contact count");
+        CHECK_EQ(n, cases[i].add ? 36u : 151u, "auto-add push length");
+        CHECK_EQ(t_push[3], cases[i].add ? PUSH_CODE_ADVERT : PUSH_CODE_NEW_ADVERT,
+                 "contact update or discovery");
+    }
+    t_pass("companion_autoadd_hop_limit");
+}
+
+static void test_companion_distant_discovery(void) {
+    init_node(t_node_a, SEED_A, "Receiver", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Sender", MC_ADV_TYPE_CHAT);
+    g_comp_contact_cnt = 0u;
+    u8 cfg[] = { CMD_SET_AUTOADD_CONFIG, 0u, 1u };
+    send_cmd(t_node_a, cfg, sizeof(cfg));
+    CHECK(mc_advert_build_packet(t_node_b, t_pkt1), "build distant advert");
+    t_pkt1[PKT_OFF_PATH_LEN] = 1u;
+    t_pkt1[PKT_OFF_PATH] = 0x73u;
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt1, 0, t_pkt2), 0u, "no push buffer");
+    CHECK_EQ(g_comp_contact_cnt, 0u, "offline discovery does not insert");
+
+    u8 cmd[34] = { CMD_GET_ADVERT_PATH, 0u };
+    memcpy(cmd + 2, t_node_b + NODE_OFF_PUB_KEY, 32u);
+    send_cmd(t_node_a, cmd, sizeof(cmd));
+    CHECK(t_out[3] == RESP_CODE_ADVERT_PATH && t_out[8] == 1u && t_out[9] == 0x73u,
+          "discovery keeps path");
+    cmd[1] = CMD_EXPORT_CONTACT;
+    u32 n = send_cmd(t_node_a, cmd + 1, 33u);
+    CHECK(n > 4u && t_out[3] == RESP_CODE_EXPORT_CONTACT, "discovery keeps advert");
+    t_blob[0] = CMD_IMPORT_CONTACT;
+    memcpy(t_blob + 1, t_out + 4, n - 4u);
+    send_cmd(t_node_a, t_blob, n - 3u);
+    CHECK(t_out[3] == RESP_CODE_OK && g_comp_contact_cnt == 1u, "explicit import allowed");
+
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1735689601u);
+    strcpy((char *)(t_node_b + NODE_OFF_NAME), "Updated");
+    CHECK(mc_advert_build_packet(t_node_b, t_pkt1), "build known advert");
+    t_pkt1[PKT_OFF_PATH_LEN] = 1u;
+    t_pkt1[PKT_OFF_PATH] = 0x73u;
+    n = mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt2);
+    CHECK(n == 36u && t_push[3] == PUSH_CODE_ADVERT, "known peer beyond limit");
+    cmd[1] = CMD_GET_CONTACT_BY_KEY;
+    send_cmd(t_node_a, cmd + 1, 33u);
+    CHECK_EQ(t_out[3], RESP_CODE_CONTACT, "get known contact");
+    CHECK_MEM(t_out + 103, "Updated", 8u, "known contact refreshed");
+    cfg[2] = 64u;
+    send_cmd(t_node_a, cfg, sizeof(cfg));
+    t_pass("companion_discovery_import_and_distant_update");
+}
+
 /* ============================================================================
  * TEST 25: Multi-hop (2- and 3-hop) CLI Return Path & Flood Cap Boundaries
  * Exercises app-facing SEND_TXT_MSG, stored outbound route, asymmetric return
@@ -4931,6 +5014,8 @@ int test_main(void) {
     test_22_gps_rmc_consume_once();
     test_23_radio_apply_and_telem_push();
     test_24_repeater_direct_out_path_routing();
+    test_companion_autoadd_hops();
+    test_companion_distant_discovery();
     test_25_multihop_cli_with_caps();
     test_rs291_prefs();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");

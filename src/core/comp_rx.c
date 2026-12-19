@@ -655,7 +655,10 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
         if (rlen > 0) cmp_blob_put(pkt->payload, raw_adv, (u32)rlen);
 
         int manual_push = 0;
-        if (g_comp_manual_add & 1u) {
+        /* The path counts relays. Limit 1 means direct only, 0 is unlimited. */
+        u32 too_far = g_comp_autoadd_hops != 0u &&
+                      (pkt->path_len & MC_PATH_HASH_COUNT_MASK) >= g_comp_autoadd_hops;
+        if (too_far || (g_comp_manual_add & 1u)) {
             u8 tmp_pub[32];
             if (cmp_lookup_peer_slot(node, pkt->payload, 32u, tmp_pub, 0, 0) != 1) {
                 u8 adv_type = pkt->payload[100] & 0x0Fu;
@@ -664,7 +667,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
                 else if (adv_type == 2u) mask = 4u;
                 else if (adv_type == 3u) mask = 8u;
                 else if (adv_type == 4u) mask = 16u;
-                if (mask == 0u || (g_comp_autoadd_cfg & mask) == 0u) manual_push = 1;
+                if (too_far || mask == 0u || (g_comp_autoadd_cfg & mask) == 0u) manual_push = 1;
             }
         }
 
