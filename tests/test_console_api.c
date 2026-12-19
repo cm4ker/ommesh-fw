@@ -5999,6 +5999,122 @@ static void test_sec33_tempradio_gps_readonly(void) {
     sec_end();
 }
 
+extern u32  g_comp_contact_floor;
+extern void mc_companion_upsert_advert(void *node, const void *pkt);
+extern u32  mc_companion_poll_iter_frame(u8 *out_frame);
+
+static void contact_sync_start(u32 since, u8 *out) {
+    u8 cmd[5] = { CMD_GET_CONTACTS };
+    wr_le32(cmd + 1u, since);
+    expect_cond("contacts: start", t20_comp_cmd(cmd, sizeof(cmd), out, 260u) == 8u &&
+                out[3] == RESP_CODE_CONTACTS_START, "start");
+}
+
+static void test_sec34_contact_clock(void) {
+    sec_begin("34. Incremental contacts across a stale clock restore");
+    init_nodes();
+    const u32 base = 0x9C000u, size = 0x38000u; /* T096 */
+    const u32 now = 1780000000u, old = now - 5u * 86400u;
+    u8 id[96] = { 1u }, clock[4], out[260];
+    u8 add[36] = { CMD_ADD_UPDATE_CONTACT, 0xA1u };
+    add[33] = MC_ADV_TYPE_CHAT;
+    memset(g_con_flash, 0xff, sizeof(g_con_flash));
+    g_cfl_addr_bias = 0x92000u;
+    g_comp_contact_cnt = g_comp_mclg_off = g_comp_contact_floor = 0u;
+    wr_le32(clock, old);
+    expect_cond("contacts: seed identity and old clock",
+                mc_storage_save_pair_safe(&k_con_fl, base, base + 0x1000u, id, sizeof(id)) &&
+                mc_storage_save_pair_safe(&k_con_fl, base + 0x6000u, base + 0x7000u, clock, sizeof(clock)), "seed");
+
+    /* B determines the client's cursor. Looking only at A's old lastmod is insufficient. */
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, now - 120u);
+    t20_comp_cmd(add, sizeof(add), out, sizeof(out));
+    add[1] = 0xB2u;
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, now);
+    t20_comp_cmd(add, sizeof(add), out, sizeof(out));
+    expect_cond("contacts: save two contacts", g_comp_contact_cnt == 2u &&
+                mc_companion_save_contacts(&k_con_fl, base, size), "snapshot");
+    contact_sync_start(0u, out);
+    expect_cond("contacts: full sync before reboot",
+                mc_companion_poll_iter_frame(out) == 151u && out[4] == 0xA1u &&
+                mc_companion_poll_iter_frame(out) == 151u && out[4] == 0xB2u &&
+                mc_companion_poll_iter_frame(out) == 8u && out[3] == RESP_CODE_END_OF_CONTACTS &&
+                rd_le32(out + 4u) == now, "initial cursor");
+
+    memset(t_node_c, 0, sizeof(t_node_c));
+    t_node_c[NODE_OFF_BOARD_ID] = BOARD_T096;
+    memset(g_comp_contacts, 0, COMP_MAX_CONTACTS * COMP_CONT_STRIDE);
+    g_comp_contact_cnt = g_comp_mclg_off = g_comp_contacts_dirty = g_comp_contact_floor = 0u;
+#if defined(ARCH_ARM)
+    extern u32 mc_companion_load_mcrs_flash(void *, const void *, u8 *, u32 *);
+    u32 lna = 0u;
+    u32 loaded = mc_companion_load_mcrs_flash(t_node_c, &k_con_fl, g_con_scratch, &lna);
+#else
+    extern u32 mc_companion_load_mcrs_flash(void *, const void *, u32, u32, u8 *);
+    u32 loaded = mc_companion_load_mcrs_flash(t_node_c, &k_con_fl, base, size, g_con_scratch);
+#endif
+    g_cfl_addr_bias = 0u;
+    expect_cond("contacts: actual clock and contact journals restored", loaded && g_comp_contact_cnt == 2u &&
+                rd_le32(t_node_c + NODE_OFF_RTC_SEC) == old + 1u, "old RTC");
+
+    /* A newer advert is admitted before the phone can correct the RTC. */
+    memset(t_adv_pkt, 0, sizeof(t_adv_pkt));
+    u8 *pay = t_adv_pkt + PKT_OFF_PAYLOAD;
+    wr_le16(t_adv_pkt + PKT_OFF_PAYLOAD_LEN, 102u);
+    pay[0] = 0xA1u;
+    wr_le32(pay + 32u, now + 30u);
+    pay[100] = MC_ADV_TYPE_CHAT | MC_ADV_NAME_MASK;
+    pay[101] = 'Z';
+    mc_companion_upsert_advert(t_node_c, t_adv_pkt);
+    expect_cond("contacts: accepted advert without changing RTC", g_comp_contacts_dirty &&
+                g_comp_contacts[32] == 'Z' && rd_le32(t_node_c + NODE_OFF_RTC_SEC) == old + 1u, "accepted");
+    contact_sync_start(now, out);
+    u32 n = mc_companion_poll_iter_frame(out);
+    expect_cond("contacts: changed A survives reboot clock rollback", n == 151u && out[3] == RESP_CODE_CONTACT &&
+                out[4] == 0xA1u && out[103] == 'Z' && rd_le32(out + 135u) == now + 30u &&
+                rd_le32(out + 147u) > now, "new A");
+    u32 stamp = n == 151u ? rd_le32(out + 147u) : now;
+    expect_cond("contacts: no unchanged B, cursor follows A", mc_companion_poll_iter_frame(out) == 8u &&
+                out[3] == RESP_CODE_END_OF_CONTACTS && rd_le32(out + 4u) == stamp, "cursor");
+    mc_companion_upsert_advert(t_node_c, t_adv_pkt); /* Replay must stay filtered. */
+    contact_sync_start(stamp, out);
+    expect_cond("contacts: unchanged sync is empty", mc_companion_poll_iter_frame(out) == 8u &&
+                out[3] == RESP_CODE_END_OF_CONTACTS, "empty");
+
+    /* A client-supplied future 'since' is a filter, never a source of time. */
+    contact_sync_start(0xFFFFFFFFu, out);
+    expect_cond("contacts: future filter", mc_companion_poll_iter_frame(out) == 8u &&
+                out[3] == RESP_CODE_END_OF_CONTACTS, "empty");
+    u8 reset[33] = { CMD_RESET_PATH, 0xB2u };
+    t20_comp_cmd(reset, sizeof(reset), out, sizeof(out));
+    contact_sync_start(stamp, out);
+    expect_cond("contacts: path reset while clock still lags",
+                mc_companion_poll_iter_frame(out) == 151u && out[4] == 0xB2u &&
+                out[38] == OUT_PATH_UNKNOWN && rd_le32(out + 147u) == stamp + 1u &&
+                mc_companion_poll_iter_frame(out) == 8u && rd_le32(out + 4u) == stamp + 1u, "B only");
+
+    /* Once the clock catches up, prefer RTC seconds again. */
+    u8 time_cmd[5] = { CMD_SET_DEVICE_TIME };
+    wr_le32(time_cmd + 1u, now + 60u);
+    t20_comp_cmd(time_cmd, sizeof(time_cmd), out, sizeof(out));
+    add[34] = 1u;
+    t20_comp_cmd(add, sizeof(add), out, sizeof(out));
+    contact_sync_start(stamp + 1u, out);
+    expect_cond("contacts: real time resumes", mc_companion_poll_iter_frame(out) == 151u &&
+                out[4] == 0xB2u && rd_le32(out + 147u) == now + 60u &&
+                mc_companion_poll_iter_frame(out) == 8u && rd_le32(out + 4u) == now + 60u, "RTC");
+    add[34] = 2u;
+    t20_comp_cmd(add, sizeof(add), out, sizeof(out));
+    add[34] = 3u;
+    t20_comp_cmd(add, sizeof(add), out, sizeof(out));
+    contact_sync_start(now + 60u, out);
+    expect_cond("contacts: same-second edits advance once per sync",
+                mc_companion_poll_iter_frame(out) == 151u && out[4] == 0xB2u && out[37] == 3u &&
+                rd_le32(out + 147u) == now + 61u && mc_companion_poll_iter_frame(out) == 8u &&
+                rd_le32(out + 4u) == now + 61u && rd_le32(t_node_c + NODE_OFF_RTC_SEC) == now + 60u, "B changed");
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -6037,6 +6153,7 @@ void test_main(void) {
     test_sec31_periodic_comp_adverts();
     test_sec32_ble_sync_and_iter_owner();
     test_sec33_tempradio_gps_readonly();
+    test_sec34_contact_clock();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

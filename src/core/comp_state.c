@@ -19,6 +19,7 @@ u32          g_comp_contact_cnt;
 u32          g_comp_contact_iter;
 u32          g_comp_contact_since;
 u32          g_comp_contact_max_ts;
+u32          g_comp_contact_floor;
 u8           g_comp_active_link;
 u8           g_comp_iter_owner;
 u32          g_comp_iter_session;
@@ -588,6 +589,15 @@ u32 mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32)) {
     return mc_companion_send_next_msg(queue);
 }
 #endif
+
+/* GET_CONTACTS uses a strict, list-wide "since". The RTC may lag behind
+ * a restored snapshot or two syncs may occur in one second. Step past the
+ * last visible cursor, not once per packet in a burst. Never adjust UTC. */
+void cmp_touch_contact(CompContact *c, u32 rtc_sec) {
+    u32 floor = g_comp_contact_floor;
+    if (rtc_sec <= floor) rtc_sec = floor + (floor != 0xFFFFFFFFu);
+    if (rtc_sec > c->lastmod) c->lastmod = rtc_sec;
+}
 
 i32 cmp_lookup_peer_slot(const NodeState *node, const u8 *pfx, u32 pfx_len,
                          u8 *out_pub32, u8 *out_name32, CompContact **out_slot) {

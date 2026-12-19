@@ -483,7 +483,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             u8 pay_len = rc.plain[7];
             if (pay_len > MCEP_MAX_PEER_DATA_LEN || (i32)(pay_len + 8u) > dlen) return 0u;
             u8 ext_attempt = ((i32)(pay_len + 8u) < dlen) ? rc.plain[8u + pay_len] : 0u;
-            if (rc.slot) rc.slot->lastmod = node->rtc_sec;
+            if (rc.slot) cmp_touch_contact(rc.slot, node->rtc_sec);
 
             u32 is_dup = 0u;
             if (mc_flood_guard_peer_is_seen) {
@@ -620,7 +620,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
                 audible = mc_alert_for_peer(node, rc.peer_pub32);
             if (audible && mc_alert_config[1]) mc_alert_queue_mark_latest();
 #endif
-            if (rc.slot) rc.slot->lastmod = node->rtc_sec;
+            if (rc.slot) cmp_touch_contact(rc.slot, node->rtc_sec);
             u32 ts = node->rtc_sec ? node->rtc_sec : sender_ts;
             mc_companion_record_ui_msg(ts, rc.peer_name, rc.plain + text_start, tend - text_start);
 
@@ -831,7 +831,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             if (!path_locked) {
                 rc.slot->out_path_len = out_plen;
                 rc.slot->out_path_ts  = node->rtc_sec ? node->rtc_sec : 1u;
-                rc.slot->lastmod      = node->rtc_sec;
+                cmp_touch_contact(rc.slot, node->rtc_sec);
                 if (out_bytes > 0u) memcpy(rc.slot->out_path, rc.plain + 1u, out_bytes);
                 g_comp_contacts_dirty = 1u;
                 u8 route = pkt->header & MC_PH_ROUTE_MASK;
@@ -935,7 +935,7 @@ void mc_companion_upsert_advert(NodeState *node, const Packet *pkt) {
     if (mc_timesync_learn_pub) mc_timesync_learn_pub(pay);
 
     slot->last_advert_ts = adv_ts;
-    slot->lastmod        = node->rtc_sec;
+    cmp_touch_contact(slot, node->rtc_sec);
     slot->type           = flags & 0x0Fu;
     g_comp_contacts_dirty = 1u;
 

@@ -891,7 +891,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             memcpy(slot->name, in + 100u, 31u);
             slot->name[31] = 0u;
         }
-        slot->lastmod = node->rtc_sec;
+        cmp_touch_contact(slot, node->rtc_sec);
         g_comp_contacts_dirty = 1u;
         return finish_ok(out_frame, &w);
     }
@@ -1001,6 +1001,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (cnt > COMP_MAX_CONTACTS) cnt = COMP_MAX_CONTACTS;
         for (u32 i = 0; i < cnt; i++) {
             if (memcmp(g_comp_contacts[i].pub_key, in + 1u, 32u) == 0) {
+                if (g_comp_contacts[i].out_path_len != OUT_PATH_UNKNOWN)
+                    cmp_touch_contact(&g_comp_contacts[i], node->rtc_sec);
                 g_comp_contacts[i].out_path_len = OUT_PATH_UNKNOWN;
                 g_comp_contacts[i].out_path_ts  = 0u;
                 g_comp_contacts_dirty = 1u;
@@ -1549,6 +1551,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
         }
         g_comp_contact_cnt       = 0u;
+        g_comp_contact_floor     = 0u;
         g_comp_contacts_dirty    = 0u;
         g_comp_contacts_load_err = 0u;
         mc_companion_cancel_iter(COMP_LINK_NONE);
@@ -1645,6 +1648,7 @@ u32 mc_companion_poll_iter_for_link(u8 link, u8 *out_frame, u32 (*send_fn)(const
             if (!send_fn(out_frame, total)) return 0u;
             g_comp_contact_iter = idx + 2u;
             if (c->lastmod > g_comp_contact_max_ts) g_comp_contact_max_ts = c->lastmod;
+            if (c->lastmod > g_comp_contact_floor) g_comp_contact_floor = c->lastmod;
             return total;
         }
         idx++;

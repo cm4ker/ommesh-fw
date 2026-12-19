@@ -106,6 +106,16 @@ static void commit_one_contact(const u8 *rec151, u32 *cnt_io) {
     *cnt_io = idx + 1u;
 }
 
+/* Both MCLG and the lent partition can contain a newer sync cursor
+ * than the clock journal. Only publish it after loading the snapshot. */
+static void publish_loaded_contacts(u32 cnt) {
+    for (u32 i = 0u; i < cnt; i++) {
+        if (g_comp_contacts[i].lastmod > g_comp_contact_floor)
+            g_comp_contact_floor = g_comp_contacts[i].lastmod;
+    }
+    g_comp_contact_cnt = cnt;
+}
+
 static void apply_channels(const u8 *buf, u32 len) {
     u32 saved_dirty = g_comp_channels_dirty;
     for (u32 off = 0; off + 65u <= len; off += 65u) {
@@ -655,7 +665,7 @@ static u32 load_mclg_contacts(const FlashOps *fl, u32 base, u32 end, u8 *scratch
         best_data += COMP_CONT_DISK_LEN;
         best_len  -= COMP_CONT_DISK_LEN;
     }
-    g_comp_contact_cnt = cnt;
+    publish_loaded_contacts(cnt);
     g_comp_contacts_load_err = 0u;
     return 1u;
 }
@@ -869,7 +879,7 @@ static void lnt_stream_contacts(const LntView *v, u32 voff, u32 rem, u8 *scratch
             }
         }
     }
-    g_comp_contact_cnt = cnt;
+    publish_loaded_contacts(cnt);
 }
 
 #ifndef MCFW_COUNTER

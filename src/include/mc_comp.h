@@ -117,6 +117,7 @@ extern u32          g_comp_contact_cnt;
 extern u32          g_comp_contact_iter;
 extern u32          g_comp_contact_since;
 extern u32          g_comp_contact_max_ts;
+extern u32          g_comp_contact_floor;
 extern u8           g_comp_active_link;
 extern u8           g_comp_iter_owner;
 extern u32          g_comp_iter_session;
@@ -281,6 +282,7 @@ void cmp_put_dec_u32(CompWriter *w, u32 v);
 u32  cmp_path_bytes(u8 path_len, u32 *valid_out);
 u32  cmp_unique_ts(const NodeState *node);
 void cmp_mark_own_pkt(NodeState *node, const Packet *pkt);
+void cmp_touch_contact(CompContact *c, u32 rtc_sec);
 i32  cmp_lookup_peer_slot(const NodeState *node, const u8 *pfx, u32 pfx_len,
                           u8 *out_pub32, u8 *out_name32, CompContact **out_slot);
 u32  cmp_route_to_contact(NodeState *node, Packet *pkt, const CompContact *slot);
