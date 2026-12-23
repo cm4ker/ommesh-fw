@@ -96,7 +96,7 @@ extern void mc_ota_set_policy(void *sess, const void *pol, u8 board, u8 role, u3
 extern u32  mc_ota_get_state(const void *sess);
 extern u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 #define WIFI_OTA_PWD_LEN 10u
-extern i32  mc_wifi_rt_start_ap_ota_once(u32 now_ms, char *out_pwd, u32 *out_code);
+extern i32  mc_wifi_rt_start_ap_ota_once(u32 now_ms, char *out_ssid, char *out_pwd, u32 *out_code);
 extern i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
                                     u32 ota_code, u32 now_ms);
 extern void mc_wifi_rt_stop(void);
@@ -2436,16 +2436,20 @@ static void test_ap_http_ota_e2e(void) {
     /* "start ota": password and code are new on every start and never shown by the web form */
     {
         char pw1[WIFI_OTA_PWD_LEN + 1u], pw2[WIFI_OTA_PWD_LEN + 1u];
+        char id1[18], id2[18];
         u32 code1 = 0, code2 = 0;
-        CHECK_EQ((u32)mc_wifi_rt_start_ap_ota_once(now_ms, pw1, &code1), 0u, "AP-OTA one-time start 1");
+        CHECK_EQ((u32)mc_wifi_rt_start_ap_ota_once(now_ms, id1, pw1, &code1), 0u, "AP-OTA one-time start 1");
         CHECK((g_wifi_mac[WIFI_OFF_FLAGS] & WIFI_FLG_WPA2) != 0u, "AP-OTA one-time AP uses WPA2");
-        CHECK_EQ((u32)mc_wifi_rt_start_ap_ota_once(now_ms, pw2, &code2), 0u, "AP-OTA one-time start 2");
+        CHECK_EQ((u32)mc_wifi_rt_start_ap_ota_once(now_ms, id2, pw2, &code2), 0u, "AP-OTA one-time start 2");
         CHECK(strlen(pw1) == WIFI_OTA_PWD_LEN && strlen(pw2) == WIFI_OTA_PWD_LEN, "AP-OTA password length");
+        CHECK(memcmp(id1, "MeshCore-OTA-", 13) == 0 && strlen(id1) == 17u && memcmp(id1, id2, 17) != 0,
+              "AP-OTA network name differs per start");
         CHECK(memcmp(pw1, pw2, WIFI_OTA_PWD_LEN) != 0 && code1 != code2, "AP-OTA credentials differ per start");
         CHECK(code1 >= 100000u && code1 <= 999999u && code2 >= 100000u && code2 <= 999999u, "AP-OTA 6-digit code");
         u8 cli_out[96];
         u32 cn = mc_wifi_rt_cli((const u8 *)"start ota", 9u, now_ms, cli_out, sizeof(cli_out));
-        CHECK(t_strfind((const char *)cli_out, cn, "OK OTA AP MeshCore-OTA pwd=") == 0, "AP-OTA CLI prints password");
+        CHECK(t_strfind((const char *)cli_out, cn, "OK OTA AP MeshCore-OTA-") == 0 &&
+              t_strfind((const char *)cli_out, cn, " pwd=") == 27, "AP-OTA CLI prints name and password");
         CHECK(t_strfind((const char *)cli_out, cn, "123456") < 0, "AP-OTA CLI has no fixed code");
         mc_wifi_rt_stop();
         /* The access point closes by itself after 15 minutes, but keeps an earlier "wifi stop" */
@@ -2453,7 +2457,7 @@ static void test_ap_http_ota_e2e(void) {
             extern u32 mc_wifi_rt_is_active(void);
             extern u32 mc_wifi_rt_was_stopped(void);
             if (stopped) (void)mc_wifi_rt_cli((const u8 *)"wifi stop", 9u, now_ms, cli_out, sizeof(cli_out));
-            CHECK_EQ((u32)mc_wifi_rt_start_ap_ota_once(now_ms, pw1, &code1), 0u, "AP-OTA start for timeout");
+            CHECK_EQ((u32)mc_wifi_rt_start_ap_ota_once(now_ms, id1, pw1, &code1), 0u, "AP-OTA start for timeout");
             g_hal_rx_len = 0;
             mc_wifi_rt_poll(now_ms + 899000u);
             CHECK_EQ(mc_wifi_rt_is_active(), 1u, "AP-OTA still open before 15 min");

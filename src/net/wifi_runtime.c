@@ -686,17 +686,22 @@ i32 mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd
     return 0;
 }
 
-/* Update access point with a one-time password and code; both exist only in the CLI reply. */
-i32 mc_wifi_rt_start_ap_ota_once(u32 now_ms, char out_pwd[WIFI_OTA_PWD_LEN + 1u], u32 *out_code) {
+/* Update access point with a one-time password and code; both exist only in the CLI reply.
+ * The name changes as well: a phone would retry a known name with the password it saved. */
+i32 mc_wifi_rt_start_ap_ota_once(u32 now_ms, char out_ssid[WIFI_OTA_SSID_LEN + 1u],
+                                 char out_pwd[WIFI_OTA_PWD_LEN + 1u], u32 *out_code) {
     static const char k_abc[] = "abcdefghijkmnpqrstuvwxyz23456789"; /* 32 symbols, no l/o/0/1 */
     void (*rng)(u8 *, u32) = (void (*)(u8 *, u32))mc_weak_ptr(hal_rng_fill);
-    u8 rnd[WIFI_OTA_PWD_LEN + 4u];
+    u8 rnd[WIFI_OTA_PWD_LEN + 4u + 4u];
     if (!rng) return -1;
     rng(rnd, sizeof(rnd));
     for (u32 i = 0u; i < WIFI_OTA_PWD_LEN; i++) out_pwd[i] = k_abc[rnd[i] & 31u];
     out_pwd[WIFI_OTA_PWD_LEN] = '\0';
     *out_code = 100000u + mc_umod32(mc_rd_le32(rnd + WIFI_OTA_PWD_LEN), 900000u);
-    return mc_wifi_rt_start_ap_ota((const u8 *)"MeshCore-OTA", 12u,
+    memcpy(out_ssid, "MeshCore-OTA-", 13u);
+    for (u32 i = 0u; i < 4u; i++) out_ssid[13u + i] = k_abc[rnd[WIFI_OTA_PWD_LEN + 4u + i] & 31u];
+    out_ssid[WIFI_OTA_SSID_LEN] = '\0';
+    return mc_wifi_rt_start_ap_ota((const u8 *)out_ssid, WIFI_OTA_SSID_LEN,
                                    (const u8 *)out_pwd, WIFI_OTA_PWD_LEN, *out_code, now_ms);
 }
 
@@ -3868,12 +3873,15 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
     /* 1. "start ota" or "start ota wifi" (exact match so "start ota ble" reaches BLE OTA!) */
     if ((cmd_len == 9u && wcli_pfx(cmd, cmd_len, "start ota", 9u)) ||
         (cmd_len == 14u && wcli_pfx(cmd, cmd_len, "start ota wifi", 14u))) {
+        char ap_ssid[WIFI_OTA_SSID_LEN + 1u];
         char ap_pwd[WIFI_OTA_PWD_LEN + 1u];
         u32 ap_code = 0u;
-        if (mc_wifi_rt_start_ap_ota_once(now_ms, ap_pwd, &ap_code) != 0) {
+        if (mc_wifi_rt_start_ap_ota_once(now_ms, ap_ssid, ap_pwd, &ap_code) != 0) {
             return (u32)(wcli_cp(p, "ERR wifi", 8u) - out);
         }
-        p = wcli_cp(p, "OK OTA AP MeshCore-OTA pwd=", 27u);
+        p = wcli_cp(p, "OK OTA AP ", 10u);
+        p = wcli_cp(p, ap_ssid, WIFI_OTA_SSID_LEN);
+        p = wcli_cp(p, " pwd=", 5u);
         p = wcli_cp(p, ap_pwd, WIFI_OTA_PWD_LEN);
         p = wcli_cp(p, " 192.168.4.1 code=", 18u);
         return (u32)(wcli_u32(p, ap_code) - out);
