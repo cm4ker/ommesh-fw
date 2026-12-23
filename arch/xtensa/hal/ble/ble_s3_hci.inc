@@ -2018,6 +2018,8 @@ hal_ble_set_pin:
     movi    a4, g_s3_ble_host
     s32i    a2, a4, BLE_OFF_PASSKEY
     movi    a5, 0
+    s32i    a5, a4, BLE_HOST_OFF_FAIL_COUNT     /* owner action: lift the pairing lockout */
+    s32i    a5, a4, BLE_HOST_OFF_LOCKOUT
     bnez    a2, 1f
     movi    a5, 1
 1:  movi    a4, g_s3_ble_open_mode

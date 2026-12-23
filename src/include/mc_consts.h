@@ -561,6 +561,7 @@
 #define BLE_PIN_RANDOM                   (0xFFFFFFFF)
 #define BLE_PIN_DEFAULT                  (123456)
 #define BLE_PIN_DEFAULT_WINDOW_MS        (900000)
+#define BLE_LOCKOUT_RANDOM_MS            (30000)
 #define BLE_LOCKOUT_BASE_MS              (60000)
 #define BLE_LOCKOUT_MAX_MS               (3600000)
 #define LPP_DIGITAL_IN                   (0x00)

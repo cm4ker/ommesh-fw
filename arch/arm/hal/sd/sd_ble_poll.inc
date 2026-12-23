@@ -466,9 +466,11 @@ sd_ble_poll:
     ldr     r1, [r0]
     cmp     r1, #0
     beq     1f
-    subs    r2, r1, r8
-    cmp     r2, #0
-    ble     1f
+    subs    r2, r1, r8              /* an expired deadline wraps to a huge value */
+    beq     1f
+    ldr     r3, =3600000
+    cmp     r2, r3
+    bhi     1f
 .Lsec_params_reject:
     mov     r0, r6
     movs    r1, #0x85               /* BLE_GAP_SEC_STATUS_PAIRING_NOT_SUPP */
@@ -492,6 +494,12 @@ sd_ble_poll:
     lsls    r1, r1, r3
     ldr     r2, =3600000
     cmp     r1, r2; it hi; movhi r1, r2
+    ldr     r2, =ble_fixed_pin      /* 0 = random PIN per pairing: short flat pause */
+    ldr     r2, [r2]
+    cmp     r2, #0
+    bne     4f
+    ldr     r1, =BLE_LOCKOUT_RANDOM_MS
+4:
     adds    r1, r8, r1
     cbnz    r1, 3f
     movs    r1, #1

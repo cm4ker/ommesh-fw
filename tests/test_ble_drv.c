@@ -529,6 +529,20 @@ static void arm_test_3_lockout_and_stop(void) {
     sd_ble_poll(10500);
     CHECK_EQ(g_sd.last_sec_status, 0x85u, "arm_4th_attempt_locked_out");
     CHECK_EQ(g_sd.disconnect_cnt, disc_before + 1, "arm_lockout_disconnects");
+    /* An expired lockout must not come back when the ms clock wraps around */
+    sd_push_evt(ev, 16);
+    sd_ble_poll(10500u + 0x80000000u);
+    CHECK_EQ(g_sd.last_sec_status, 0u, "arm_lockout_not_back_after_24_days");
+    /* PIN 0 = random PIN per pairing: the pause stays at 30 s however many failures there were */
+    hal_ble_set_pin(0u);
+    for (u32 i = 0; i < 6; i++) {
+        memset(ev, 0, sizeof(ev)); wr_le16(ev + 0, 0x0013); wr_le16(ev + 4, 1);
+        sd_push_evt(ev, 16);
+        memset(ev, 0, sizeof(ev)); wr_le16(ev + 0, 0x0019); wr_le16(ev + 4, 1); ev[8] = 0x85;
+        sd_push_evt(ev, 16);
+        sd_ble_poll(20000 + i * 30100);
+        CHECK_EQ(g_sd.last_sec_status, 0u, "arm_random_pin_short_pause");
+    }
 
     /* sd_ble_stop tears down cleanly */
     sd_ble_stop();

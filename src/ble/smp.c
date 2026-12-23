@@ -129,6 +129,12 @@ static void smp_new_random_pin(BleHost *h) {
     if (ui) *ui = v;
 }
 
+static u32 smp_locked_out(const BleHost *h, u32 now_ms) {
+    if (h->smp_fail_count < 3u) return 0u;
+    u32 left = h->lockout_until_ms - now_ms;    /* an expired deadline wraps to a huge value */
+    return (left != 0u && left <= (u32)BLE_LOCKOUT_MAX_MS) ? 1u : 0u;
+}
+
 static void smp_record_fail(BleHost *h, u32 now_ms) {
     if (h->smp_fail_count < 255u) h->smp_fail_count++;
     if (h->smp_fail_count >= 3u) {
@@ -136,6 +142,7 @@ static void smp_record_fail(BleHost *h, u32 now_ms) {
         if (shift > 6u) shift = 6u;
         u32 wait = (u32)BLE_LOCKOUT_BASE_MS << shift;
         if (wait > (u32)BLE_LOCKOUT_MAX_MS) wait = (u32)BLE_LOCKOUT_MAX_MS;
+        if (h->passkey == BLE_PIN_RANDOM) wait = (u32)BLE_LOCKOUT_RANDOM_MS;
         h->lockout_until_ms = now_ms + wait;
     }
 }
@@ -190,7 +197,7 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
         if (h->smp_stage != (u8)SMP_STAGE_IDLE) {
             return smp_fail_rsp(h, (u8)SMP_ERR_UNSPECIFIED, rsp, rsp_cap);
         }
-        if (h->smp_fail_count >= 3u && (i32)(now_ms - h->lockout_until_ms) < 0) {
+        if (smp_locked_out(h, now_ms)) {
             return smp_fail_rsp(h, (u8)SMP_ERR_REPEATED_ATTEMPTS, rsp, rsp_cap);
         }
         const u32 *closed = (const u32 *)mc_weak_ptr((void *)&g_ble_default_pin_closed);

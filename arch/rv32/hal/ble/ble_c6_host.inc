@@ -965,6 +965,8 @@ hal_ble_is_connected:
 hal_ble_set_pin:
     la      t0, g_c6_ble_host
     sw      a0, BLE_OFF_PASSKEY(t0)
+    sw      zero, BLE_HOST_OFF_FAIL_COUNT(t0)   /* owner action: lift the pairing lockout */
+    sw      zero, BLE_HOST_OFF_LOCKOUT(t0)
     seqz    t1, a0
     la      t2, g_c6_ble_open_mode
     sw      t1, 0(t2)

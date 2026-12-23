@@ -518,7 +518,24 @@ int test_main(void) {
     CHECK(ble_lockout(g_ble) >= 180000u, "smp_lockout_120s");
     rlen = mc_ble_handle_smp(g_ble, 182999u, smp_preq, 7, rsp, sizeof(rsp));
     CHECK(rlen == 2 && rsp[0] == 0x05 && rsp[1] == SMP_ERR_REPEATED_ATTEMPTS, "smp_lockout_120s_enforced");
+    /* Long after it expired the lockout must not come back when the ms clock wraps around */
+    rlen = mc_ble_handle_smp(g_ble, 183100u + 0x80000000u, smp_preq, 7, rsp, sizeof(rsp));
+    CHECK(rlen == 7 && rsp[0] == 0x02, "smp_lockout_not_back_after_24_days");
     t_pass("smp_lockout_backoff_60s_to_120s");
+
+    /* A random PIN per pairing: a stranger's failures cost the owner 30 s, never minutes */
+    mc_ble_init(g_ble, loc_addr, BLE_PIN_RANDOM);
+    u32 rt = 1000u;
+    for (u32 i = 0; i < 6u; i++) {
+        CHECK(pair_rounds(peer_addr, rt, 0u, 0u) < 20u, "smp_random_pin_fails");
+        if (i >= 2u) {
+            rlen = mc_ble_handle_smp(g_ble, rt + 29000u, smp_preq, 7, rsp, sizeof(rsp));
+            CHECK(rlen == 2 && rsp[1] == SMP_ERR_REPEATED_ATTEMPTS, "smp_random_pin_throttled");
+        }
+        rt += (i >= 2u) ? 30010u : 100u;
+    }
+    CHECK_EQ(pair_rounds(peer_addr, rt, 0u, 1u), 20u, "smp_random_pin_owner_pairs");
+    t_pass("smp_random_pin_not_locked_by_strangers");
 
     test_random_pin(loc_addr, peer_addr);
     test_default_pin_window(loc_addr, peer_addr);

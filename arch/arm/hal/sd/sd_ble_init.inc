@@ -415,6 +415,9 @@ sd_ble_set_pin:
     sub     sp, sp, #16
     ldr     r1, =ble_fixed_pin
     str     r0, [r1]
+    movs    r2, #0                  /* owner action: lift the pairing lockout */
+    ldr     r1, =ble_pair_failures;      str r2, [r1]
+    ldr     r1, =ble_pair_lock_until_ms; str r2, [r1]
     ldr     r1, =sd_ble_running
     ldr     r1, [r1]
     cmp     r1, #0

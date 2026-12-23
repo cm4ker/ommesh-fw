@@ -943,6 +943,7 @@ void role_apply_ble_req(u32 now_ms) {
     g_cli_prefs.ble_apply_req = 0u;
     if (req == 1u) {
         if (g_app_ble_active == 0u) comp_start_ble();
+        else hal_ble_set_pin(app_plat_ble_pin_default(g_comp_ble_pin)); /* lifts a pairing lockout */
         g_comp_screen_dirty = 1u;
         app_rt_refresh_ui(now_ms);
     } else if (req == 2u) {

@@ -695,6 +695,9 @@
  * after power-on or an explicit "ble on". Bonded devices reconnect at any time. */
 .equ BLE_PIN_DEFAULT,               123456
 .equ BLE_PIN_DEFAULT_WINDOW_MS,     900000
+/* Pause after 3 failed pairings: flat for a random PIN (a stranger must not lock the owner
+ * out, yet cannot try more than ~3000 PINs a day), growing for a fixed PIN. */
+.equ BLE_LOCKOUT_RANDOM_MS,         30000
 .equ BLE_LOCKOUT_BASE_MS,           60000
 .equ BLE_LOCKOUT_MAX_MS,            3600000
 
