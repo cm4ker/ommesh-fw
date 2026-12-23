@@ -500,7 +500,26 @@ static void test_region_no_cycle(void) {
     t_pass("sec_low_region_no_cycle");
 }
 
+/* Only the role bits count, everywhere: 4 and 5 are not "more than admin", 0 is revoked. */
+static void test_acl_roles(void) {
+    sec_init_node(&sec_node, 0x49u, MC_ADV_TYPE_REPEATER);
+    sec_init_node(&sec_admin, 0x4Au, MC_ADV_TYPE_CHAT);
+    static const u8 perms[4] = { 3u, 4u, 5u, 0u };
+    for (u32 i = 0u; i < 4u; i++) {
+        g_rptr_admin_cnt = 0u;
+        SEC_EQ(mc_repeater_acl_upsert(sec_admin.pub_key, perms[i], 1700001000u), 1u, "low_role_acl");
+        u32 ts = 1700001010u + i * 10u;
+        sec_build_cli(&sec_admin, &sec_node, ts, "ver", &sec_pkt);
+        SEC_EQ(mc_repeater_rx_admin_pkt(&sec_node, &sec_pkt, &sec_reply, &sec_ack), perms[i] == 3u ? 1u : 0u,
+               "low_role_cli_admin_only");
+        SEC_EQ(sec_req(&sec_admin, ts + 1u, REQ_TYPE_GET_STATUS), (perms[i] & 3u) ? 1u : 0u, "low_role_status");
+    }
+    g_rptr_admin_cnt = 0u;
+    t_pass("sec_low_acl_roles");
+}
+
 void test_security_fixes(void) {
+    test_acl_roles();
     test_region_no_cycle();
     test_owner_info_no_injection();
     test_rng_pool();

@@ -462,7 +462,7 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
 
     for (u32 i = 0u; i < cnt; i++) {
         AdminAclEntry *e = &g_rptr_admin_acl[i];
-        if (e->perm < PERM_ACL_ADMIN || e->pub32[0] != src_hash) continue;
+        if ((e->perm & PERM_ACL_ROLE_MASK) != PERM_ACL_ADMIN || e->pub32[0] != src_hash) continue;
         if (!mc_rptr_peer_secret(node, e->pub32, secret)) continue;
         dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
         if (dec_len >= 6) {
@@ -628,6 +628,7 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
     for (u32 i = 0u; i < admin_cnt; i++) {
         const u8 *cand = g_rptr_admin_acl[i].pub32;
         if (cand[0] != src_hash) continue;
+        if ((g_rptr_admin_acl[i].perm & PERM_ACL_ROLE_MASK) == 0u) continue;    /* revoked */
         if (!mc_rptr_peer_secret(node, cand, secret)) continue;
         dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
         if (dec_len >= 5) { acl_slot = &g_rptr_admin_acl[i]; break; }
