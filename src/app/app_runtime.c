@@ -619,9 +619,13 @@ static void app_rt_boot(void) {
         if (mc_radio_init(&g_node_state.radio) == 0u) { radio_ok = 1u; break; }
         if (t > 1u) hal_delay_ms(50u);
     }
-    if (!radio_ok && APP_IS_REPEATER) {
-        g_node_state.err_count++;
-        mc_stats_note_err_event();
+    if (!radio_ok) {
+        /* The main loop retries every 500 ms, as after a settings change */
+        g_node_state.flags |= NODE_FLAG_RADIO_DIRTY;
+        if (APP_IS_REPEATER) {
+            g_node_state.err_count++;
+            mc_stats_note_err_event();
+        }
     }
 
     app_plat_sw_ble_init(&g_node_state);
