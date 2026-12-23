@@ -1421,10 +1421,43 @@ static void test_m24_write_after_torn_record(void) {
     t_pass("M24_write_after_torn_record");
 }
 
+/* M25: a stranger cannot walk through all key bytes to list everybody's messages. */
+static void test_m25_public_clients_limited(void) {
+    static NodeState st;
+    CHECK_EQ(mount_fresh_spooler(0x2500u, 1u), 1u, "m25_mount");
+    memset(g_spool_server.acl, 0, sizeof(g_spool_server.acl));
+    g_spool_server.public_mode = 1u;
+    u32 served = 0u, first_ok = 0u;
+    Packet tx, rep, ack;
+    for (u32 i = 0u; i < 40u; i++) {
+        make_node(&st, (u8)(0x90u + i), MC_ADV_TYPE_CHAT);
+        reset_companion_state();
+        mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, (u16)(0x2500u + i));
+        g_spooler.uptime_ms = 9000000u + i * 1000u;
+        CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &st, g_spooler.uptime_ms, &tx), 1u, "m25_req");
+        u32 ok = mc_repeater_rx_admin_pkt(&g_spooler, &tx, &rep, &ack);
+        served += ok;
+        if (i == 0u) first_ok = ok;
+    }
+    CHECK_EQ(first_ok, 1u, "m25_first_client_served");
+    CHECK_EQ(served, 16u, "m25_sixteen_new_clients_per_window");
+    /* After the window the door opens again */
+    g_spooler.uptime_ms = 9000000u + 600000u;
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx, &rep, &ack), 1u, "m25_next_window");
+    /* A client in the ACL is never limited */
+    g_spool_server.public_new_cnt = 1000u;
+    g_spool_server.public_new_since_ms = g_spooler.uptime_ms;
+    mc_spool_acl_add(&g_spool_server, g_comp.pub_key);
+    reset_companion_state();
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x25FFu);
+    g_spooler.uptime_ms += 1000u;
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, g_spooler.uptime_ms, &tx), 1u, "m25_acl_req");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx, &rep, &ack), 1u, "m25_acl_client_served");
+    t_pass("M25_public_clients_limited");
+}
+
 int test_main(void) {
     t_puts("=== MCSP v2.2 Spooler Acceptance Suite (T01..T16) ===\n");
-    test_m24_write_after_torn_record();
-    test_m23_replay_does_not_fill_archive();
     make_node(&g_alice,   0x11u, MC_ADV_TYPE_CHAT);
     make_node(&g_bob,     0x44u, MC_ADV_TYPE_CHAT);
     make_node(&g_spooler, 0x77u, MC_ADV_TYPE_REPEATER);
@@ -1447,6 +1480,9 @@ int test_main(void) {
     test_t14_mcep_features_and_ui_getters();
     test_t15_fast_index_cold_scan_and_6item_page();
     test_t16_catchup_never_stalls();
+    test_m23_replay_does_not_fill_archive();
+    test_m24_write_after_torn_record();
+    test_m25_public_clients_limited();
 
     t_puts("=== ALL MCSP v2.2 SPOOLER TESTS PASSED ===\n");
     return 0;

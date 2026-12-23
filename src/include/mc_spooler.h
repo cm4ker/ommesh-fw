@@ -131,6 +131,8 @@ typedef struct {
     SpoolZone      zones[2]; /* 0=GRP, 1=DM */
     SpoolAclEntry  acl[MCSP_ACL_MAX];
     SpoolSession   sessions[SPOOL_SESS_MAX];
+    u32            public_new_since_ms;  /* window of new public clients */
+    u32            public_new_cnt;
     u32            idx_head;
     u32            idx_count;
     u32            idx_floor_seq;

@@ -92,4 +92,8 @@
 .equ MCSP_INGEST_CORRUPT,    6
 .equ MCSP_MODE_PUBLIC,       0           /* Open to any ommesh-fw companion via ANON_REQ */
 .equ MCSP_MODE_ACL,          1           /* Restricted to explicit spooler_acl entries */
+/* Public mode: at most this many clients without an ACL entry may start per window. DMs are
+ * selected by one key byte, so trying 256 keys would otherwise list everybody's ciphertexts. */
+.equ MCSP_PUBLIC_NEW_MAX,    16
+.equ MCSP_PUBLIC_NEW_WIN_MS, 600000
 .equ MCSP_RATE_MIN_MS,       400         /* Min interval per client / public anon session */

@@ -958,6 +958,8 @@
 #define MCSP_INGEST_CORRUPT              (6)
 #define MCSP_MODE_PUBLIC                 (0)
 #define MCSP_MODE_ACL                    (1)
+#define MCSP_PUBLIC_NEW_MAX              (16)
+#define MCSP_PUBLIC_NEW_WIN_MS           (600000)
 #define MCSP_RATE_MIN_MS                 (400)
 
 /* === From include/wifi_consts.inc === */

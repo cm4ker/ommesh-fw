@@ -1395,6 +1395,20 @@ static u32 spool_dispatch_decrypted(NodeState *node, const Packet *pkt,
     return 1u;
 }
 
+static u32 spool_public_client_ok(SpoolServer *srv, const u8 *pub32, u32 now_ms) {
+    for (u32 i = 0u; i < SPOOL_SESS_MAX; i++) {
+        if (srv->sessions[i].used && memcmp(srv->sessions[i].client_pub32, pub32, 32u) == 0) return 1u;
+    }
+    if (srv->public_new_cnt == 0u ||
+        (now_ms - srv->public_new_since_ms) >= (u32)MCSP_PUBLIC_NEW_WIN_MS) {
+        srv->public_new_since_ms = now_ms;
+        srv->public_new_cnt = 0u;
+    }
+    if (srv->public_new_cnt >= (u32)MCSP_PUBLIC_NEW_MAX) return 0u;
+    srv->public_new_cnt++;
+    return 1u;
+}
+
 u32 mc_spooler_rx_anon_req(NodeState *node, const Packet *pkt, const u8 secret32[32],
                            const u8 *plain, u32 dec_len, Packet *out_reply_pkt) {
     if (!node || !pkt || !secret32 || !plain || !out_reply_pkt) return 0u;
@@ -1413,6 +1427,10 @@ u32 mc_spooler_rx_anon_req(NodeState *node, const Packet *pkt, const u8 secret32
     u32 now_ms = node->uptime_ms;
     if (!in_acl && g_spool_server.last_anon_ms != 0u &&
         (u32)(now_ms - g_spool_server.last_anon_ms) < (u32)MCSP_RATE_MIN_MS) {
+        g_spool_server.stat_rejected++;
+        return 0u;
+    }
+    if (!in_acl && !spool_public_client_ok(&g_spool_server, client_pub32, now_ms)) {
         g_spool_server.stat_rejected++;
         return 0u;
     }
