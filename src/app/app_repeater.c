@@ -848,7 +848,18 @@ static void rep_process_rx(u32 raw_len, u32 now_ms, bool counted) {
     if (app_plat_comp_needs_1hz_ui_poll() != 0u) app_rt_refresh_ui(now_ms);
 }
 
+/* (Re)starts the bridge when the configured secret differs from the one in use */
+static void rep_bridge_apply_secret(void) {
+    const char *sec = g_cli_prefs.bridge_secret;
+    u32 n = 0u;
+    while (n < sizeof(g_cli_prefs.bridge_secret) && sec[n] != '\0') n++;
+    if (n == 0u) { sec = NULL; n = 9u; }    /* NULL = built-in default */
+    if (g_bridge.sec_len == n && (!sec || memcmp(g_bridge.secret, sec, n) == 0)) return;
+    mc_bridge_init(&g_bridge, (const u8 *)sec, n);
+}
+
 void role_tick_1hz(u32 now_ms) {
+    rep_bridge_apply_secret();
     static u16 s_up_s;
     if (g_rptr_default_pass_open != 0u && ++s_up_s >= RPTR_DEFAULT_PASS_WINDOW_S) {
         g_rptr_default_pass_open = 0u;
@@ -1067,7 +1078,7 @@ u32 role_load_storage(NodeState *n, const FlashOps *fl, u8 *scratch_4k) {
 void role_on_boot_ready(NodeState *n, u32 now_ms, u32 trial_boot, u32 radio_ok) {
     mc_room_init(&g_room_state, n->pub_key);
     mc_room_add_sub(&g_room_state, n->pub_key, 1u);
-    mc_bridge_init(&g_bridge, NULL, 0u);
+    rep_bridge_apply_secret();
     mc_mcep_queue_reset();
 
     g_ui_ota_prompt_en = 0u;
