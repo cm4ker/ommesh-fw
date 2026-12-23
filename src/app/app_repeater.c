@@ -759,6 +759,11 @@ static void rep_process_rx(u32 raw_len, u32 now_ms, bool counted) {
                 mc_txq_enqueue(&g_txq, &g_node_state, &g_reply_pkt, NULL,
                                now_ms, 60u, (u8)(MC_TXQ_FLAG_CHECK_DUTY | MC_TXQ_FLAG_CHECK_CAD),
                                app_rt_serial_log_cb);
+            } else if (rx_pt == MC_PT_CONTROL) {
+                /* Discovery answers wait in the queue: a stranger must not stall the main loop */
+                mc_txq_enqueue(&g_txq, &g_node_state, &g_reply_pkt, NULL,
+                               now_ms, 300u, (u8)(MC_TXQ_FLAG_CHECK_DUTY | MC_TXQ_FLAG_CHECK_CAD),
+                               app_rt_serial_log_cb);
             } else {
                 if (!app_plat_is_sim()) hal_delay_ms(300u);
                 rep_tx_packet_raw(&g_reply_pkt, 1u, 1u);

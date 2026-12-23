@@ -333,7 +333,29 @@ static void test_airtime_budget_clock_back(void) {
     t_pass("sec_m15_airtime_budget_clock_back");
 }
 
+static u32 sec_discover(u32 uptime_ms) {
+    memset(&sec_pkt, 0, sizeof(sec_pkt));
+    sec_pkt.header = (u8)((MC_PT_CONTROL << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+    sec_pkt.payload[0] = CTL_TYPE_NODE_DISCOVER_REQ;
+    sec_pkt.payload[1] = (u8)(1u << MC_ADV_TYPE_REPEATER);
+    sec_pkt.payload_len = 10u;
+    sec_node.uptime_ms = uptime_ms;
+    return mc_repeater_rx_admin_pkt(&sec_node, &sec_pkt, &sec_reply, &sec_ack);
+}
+
+/* M16: discovery requests need no key, so the answers are limited. */
+static void test_discover_limit(void) {
+    sec_init_node(&sec_node, 0x41u, MC_ADV_TYPE_REPEATER);
+    u32 answers = 0u;
+    for (u32 i = 0u; i < 50u; i++) answers += sec_discover(5000000u + i * 100u);
+    SEC_EQ(answers, 4u, "m16_four_per_window");
+    SEC_EQ(sec_discover(5000000u + 119999u), 0u, "m16_still_closed");
+    SEC_EQ(sec_discover(5000000u + 120000u), 1u, "m16_next_window");
+    t_pass("sec_m16_discover_limit");
+}
+
 void test_security_fixes(void) {
+    test_discover_limit();
     test_airtime_budget_clock_back();
     test_default_password_window();
     test_root_pinning();

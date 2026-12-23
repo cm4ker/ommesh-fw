@@ -500,6 +500,23 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
     return 1u;
 }
 
+/* Same limit as upstream simple_repeater: 4 discovery answers per 2 minutes. The request
+ * needs no key, so anyone could otherwise keep the node transmitting. */
+#define DISCOVER_RESP_MAX    4u
+#define DISCOVER_RESP_WIN_MS 120000u
+
+static bool discover_resp_allowed(u32 now_ms) {
+    static u32 s_win_start_ms;
+    static u8  s_count;
+    if (s_count == 0u || (now_ms - s_win_start_ms) >= DISCOVER_RESP_WIN_MS) {
+        s_win_start_ms = now_ms;
+        s_count = 0u;
+    }
+    if (s_count >= DISCOVER_RESP_MAX) return false;
+    s_count++;
+    return true;
+}
+
 static u32 handle_control(NodeState *node, const Packet *pkt, Packet *out_reply_pkt) {
     if (pkt->payload_len < 6u) return 0u;
     /* Node discovery request/response are strictly zero-hop */
@@ -510,6 +527,7 @@ static u32 handle_control(NodeState *node, const Packet *pkt, Packet *out_reply_
     if (ctype == CTL_TYPE_NODE_DISCOVER_REQ) {
         if (!out_reply_pkt) return 0u;
         if ((pkt->payload[1] & (1u << MC_ADV_TYPE_REPEATER)) == 0u) return 0u;
+        if (!discover_resp_allowed(node->uptime_ms)) return 0u;
 
         u32 klen = (p0 & 1u) ? 8u : 32u;
         memset(out_reply_pkt, 0, PKT_OFF_PATH);
