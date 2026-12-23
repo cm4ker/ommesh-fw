@@ -14,14 +14,18 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
+import elf2uf2  # noqa: E402
+import esp_factory  # noqa: E402
 import ota_sign  # noqa: E402
 import package_release  # noqa: E402
 import toolchain  # noqa: E402
@@ -338,6 +342,70 @@ def cmd_delta_report(args: argparse.Namespace) -> int:
 # =============================================================================
 # 5. promote: manual dev -> stable re-sign without rebuilding firmware
 # =============================================================================
+def _expected_uf2(img: bytes) -> bytes:
+    if len(img) < 64 or img[-64:-56] != elf2uf2.TRAILER_MAGIC:
+        raise RuntimeError("signed nRF52840 image has no MCRS-NRF trailer")
+    (start,) = struct.unpack_from("<I", img, len(img) - 64 + 12)
+    return elf2uf2.to_uf2([(start, img)], elf2uf2.NRF52840_FAMILY)
+
+
+def _zip_members(path: Path) -> dict[str, bytes]:
+    with zipfile.ZipFile(path) as z:
+        return {n: z.read(n) for n in z.namelist()}
+
+
+def _verify_factory_files(dev_dir: Path, images: dict[tuple[str, str], bytes],
+                          uf2_boards: set[str], build_installer=toolchain.build_installer) -> list[Path]:
+    """Check every flashable file of a dev release against the signed .mcfw images.
+
+    Only .mcfw files carry a signature, but users flash .uf2/.bin/.zip. Each of them is rebuilt
+    from the signed image (or from source, for the standalone installer) and compared byte for
+    byte, so a file replaced in the dev release cannot reach the stable one. Returns the
+    verified files; raises on a mismatch or on a flashable file that cannot be verified.
+    """
+    expected: dict[str, object] = {}
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        for (bname, rname), img in images.items():
+            stem = f"{bname}-{rname}"
+            app = tmp / f"{stem}.bin"
+            app.write_bytes(img)
+            expected[app.name] = img
+            if bname in uf2_boards:
+                expected[f"{stem}.uf2"] = _expected_uf2(img)
+                dfu = tmp / f"{stem}.zip"
+                elf2uf2.dfu_zip(dfu, img)
+                expected[dfu.name] = _zip_members(dfu)
+            else:
+                merged = esp_factory.merge_esp_factory(bname, app, tmp / f"{stem}-merged.bin")
+                expected[merged.name] = merged.read_bytes()
+
+    verified: list[Path] = []
+    for p in sorted(dev_dir.iterdir()):
+        if not p.is_file() or p.suffix not in (".uf2", ".zip", ".bin"):
+            continue
+        if p.name.endswith("-installer.bin"):
+            inst = p.name[: -len("-installer.bin")]
+            data = p.read_bytes()
+            # The T-Echo images embed their installer; any other one is rebuilt from source.
+            embedded = bool(data) and any(b == inst and data in img for (b, _), img in images.items())
+            if not embedded:
+                if inst not in package_release.INSTALLERS:
+                    raise RuntimeError(f"{p.name}: unknown installer in dev release")
+                built = build_installer(inst, quiet=True)
+                if built is None or built.read_bytes() != data:
+                    raise RuntimeError(f"{p.name}: differs from the installer built from this checkout")
+        else:
+            want = expected.get(p.name)
+            if want is None:
+                raise RuntimeError(f"{p.name}: no signed image to verify this file against")
+            got = _zip_members(p) if p.suffix == ".zip" else p.read_bytes()
+            if got != want:
+                raise RuntimeError(f"{p.name}: does not match the signed .mcfw image")
+        verified.append(p)
+    return verified
+
+
 def cmd_promote(args: argparse.Namespace) -> int:
     sign_cmd = [sys.executable, str(ROOT / "tools" / "ota_sign.py")]
     root_fp, root_txt = package_release._fingerprint(sign_cmd, args.root_key, "MCFW_ROOT_KEY")
@@ -452,13 +520,14 @@ def cmd_promote(args: argparse.Namespace) -> int:
         staged.append(root_txt_path)
 
         promoted_map: dict[tuple[str, str], Path] = {}
+        signed_images: dict[tuple[str, str], bytes] = {}
         for dev_mcfw in dev_mcfws:
             # M4: Verify incoming dev .mcfw signature against expected root BEFORE re-signing!
             subprocess.run(
                 [*sign_cmd, "verify", str(dev_mcfw), "--root", root_fp],
                 check=True, capture_output=True, text=True,
             )
-            env, _ = ota_sign._open_mcfw(dev_mcfw)
+            env, dev_img = ota_sign._open_mcfw(dev_mcfw)
             if env.manifest.channel != "dev":
                 raise RuntimeError(
                     f"{dev_mcfw.name}: channel is '{env.manifest.channel}', expected 'dev' - "
@@ -481,6 +550,7 @@ def cmd_promote(args: argparse.Namespace) -> int:
                 check=True, capture_output=True, text=True,
             )
             promoted_map[(bname, rname)] = out_mcfw
+            signed_images[(bname, rname)] = dev_img
             staged.append(out_mcfw)
 
         # Every release target (18 = all (board, role) pairs) must be present: a partial dev
@@ -493,14 +563,17 @@ def cmd_promote(args: argparse.Namespace) -> int:
                 f"(missing={missing}, unexpected={extra}); refusing to publish a partial stable release"
             )
 
-        # Carry over unchanged factory files (.uf2, .zip, *-merged.bin, app .bin, installers, content.txt, compat.json)
-        for p in sorted(dev_dir.iterdir()):
-            if not p.is_file():
-                continue
-            if p.suffix in (".uf2", ".zip", ".bin") or p.name in ("content.txt", "compat.json"):
-                dst = out_dir / p.name
-                shutil.copy2(p, dst)
-                staged.append(dst)
+        # Carry over factory files (.uf2, .zip, *-merged.bin, app .bin, installers) that match
+        # the signed images, plus content.txt and compat.json
+        uf2_boards = {
+            package_release.OTA_SIGN_BOARDS[b] for b, cfg in toolchain.BOARDS.items() if cfg["pkg"] == "uf2"
+        }
+        carry = _verify_factory_files(dev_dir, signed_images, uf2_boards)
+        carry += [p for p in (dev_dir / "content.txt", dev_dir / "compat.json") if p.is_file()]
+        for p in carry:
+            dst = out_dir / p.name
+            shutil.copy2(p, dst)
+            staged.append(dst)
 
         # Fetch previous releases (last 3 + last 2 stable) and build .mcfd deltas
         base_dirs: list[Path] = list(args.base_dir or [])

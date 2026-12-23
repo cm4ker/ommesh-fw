@@ -17,6 +17,8 @@ ROOT_DIR = TOOLS_DIR.parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+import elf2uf2
+import esp_factory
 import ommesh_flash
 import release_ops
 import verify_all
@@ -228,6 +230,62 @@ class TestReleaseOpsAndVerifyAll(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             verify_all._resolve_board_filter({"promicro", "nonexistent-board"})
         self.assertEqual(ctx.exception.code, 2)
+
+    def _dev_release(self, d: Path):
+        """A tiny dev release: one nRF52840 and one ESP32 image with their factory files."""
+        app = bytes(range(256)) * 8
+        trailer = (elf2uf2.TRAILER_MAGIC + struct.pack("<III", len(app), 0x26000, elf2uf2.NRF52840_CHIP)
+                   + bytes(12) + hashlib.sha256(app).digest())
+        nrf, esp = app + trailer, b"\xE9" + bytes(4095)
+        (d / "promicro-companion.bin").write_bytes(nrf)
+        (d / "promicro-companion.uf2").write_bytes(elf2uf2.to_uf2([(0x26000, nrf)], elf2uf2.NRF52840_FAMILY))
+        elf2uf2.dfu_zip(d / "promicro-companion.zip", nrf)
+        (d / "promicro-installer.bin").write_bytes(b"INST")
+        (d / "xiao-c6-repeater.bin").write_bytes(esp)
+        esp_factory.merge_esp_factory("xiao-c6", d / "xiao-c6-repeater.bin", d / "xiao-c6-repeater-merged.bin")
+        return {("promicro", "companion"): nrf, ("xiao-c6", "repeater"): esp}
+
+    def _verify(self, d: Path, images):
+        inst = d.parent / "built-installer.bin"
+        inst.write_bytes(b"INST")
+        return release_ops._verify_factory_files(d, images, {"promicro"}, lambda b, quiet: inst)
+
+    def test_promote_accepts_factory_files_that_match_signed_images(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "dev"
+            d.mkdir()
+            images = self._dev_release(d)
+            self.assertEqual(len(self._verify(d, images)), 6)
+
+    def test_promote_refuses_replaced_factory_files(self):
+        for name in ("promicro-companion.uf2", "promicro-companion.bin", "promicro-installer.bin",
+                     "xiao-c6-repeater.bin", "xiao-c6-repeater-merged.bin"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+                d = Path(td) / "dev"
+                d.mkdir()
+                images = self._dev_release(d)
+                data = bytearray((d / name).read_bytes())
+                data[len(data) // 2] ^= 1
+                (d / name).write_bytes(bytes(data))
+                with self.assertRaises(RuntimeError) as ctx:
+                    self._verify(d, images)
+                self.assertIn(name, str(ctx.exception))
+
+    def test_promote_refuses_replaced_dfu_zip_and_unknown_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "dev"
+            d.mkdir()
+            images = self._dev_release(d)
+            elf2uf2.dfu_zip(d / "promicro-companion.zip", b"evil" * 64)
+            with self.assertRaises(RuntimeError):
+                self._verify(d, images)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "dev"
+            d.mkdir()
+            images = self._dev_release(d)
+            (d / "t-echo-companion.uf2").write_bytes(b"no signed image for me")
+            with self.assertRaises(RuntimeError):
+                self._verify(d, images)
 
     def test_verify_all_count_qemu_pass_checks_excludes_summaries(self):
         sample = "\n".join([
