@@ -350,7 +350,7 @@ static u32 sae_derive_pwe_hnp(const u8 *sta_mac6, const u8 *ap_mac6,
     /* Always 40 rounds, whatever round succeeds: the time must not depend on the password */
     u32 found = 0u;
     for (u32 ctr = 1u; ctr <= 40u; ctr++) {
-        if ((ctr & 7u) == 0u) sae_yield();
+        if ((ctr & 1u) == 0u) sae_yield();
         msg[pwd_len] = (u8)ctr;
         mc_hmac_sha256(macs, 12u, msg, pwd_len + 1u, pwd_seed, 32u);
         mc_wpa2_kdf_sha256(pwd_seed, 32u, "SAE Hunting and Pecking", p_be, 32u, pwd_val, 32u);
