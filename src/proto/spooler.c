@@ -550,6 +550,8 @@ u32 mc_spool_esp_mount_safe(SpoolServer *srv, const SpoolFlashOps *fl,
     return mc_spool_server_mount(srv, fl, spool_base, spool_size, 30u, default_epoch, boot_gen);
 }
 
+static void spool_wdt_feed(void);
+
 u32 mc_spool_server_format(SpoolServer *srv) {
     if (!srv || srv->pending_size < 4u * SPOOL_SECTOR_SIZE ||
         !srv->fl.read || !srv->fl.write || !srv->fl.erase_sector) {
@@ -557,6 +559,7 @@ u32 mc_spool_server_format(SpoolServer *srv) {
     }
     u32 total_sec = srv->pending_size >> 12;
     for (u32 s = 0u; s < total_sec; s++) {
+        spool_wdt_feed();
         if (!srv->fl.erase_sector(srv->fl.ctx, srv->pending_base + s * SPOOL_SECTOR_SIZE)) {
             return 0u;
         }
@@ -623,10 +626,18 @@ u32 mc_spool_poll_flush(SpoolServer *srv) {
     return mc_spool_archive_pkt(srv, &p, rx_ts, cq);
 }
 
+/* Erasing a large archive takes longer than the 20 s watchdog allows */
+static void spool_wdt_feed(void) {
+    extern void hal_wdt_feed(void) __attribute__((weak));
+    void (*feed)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wdt_feed);
+    if (feed) feed();
+}
+
 void mc_spool_server_clear(SpoolServer *srv, u32 new_epoch) {
     if (!srv || !srv->partition_valid) return;
     for (u32 z = 0u; z < 2u; z++) {
         for (u32 s = 0u; s < srv->zones[z].sector_count; s++) {
+            spool_wdt_feed();
             srv->fl.erase_sector(srv->fl.ctx, srv->zones[z].base_addr + s * SPOOL_SECTOR_SIZE);
         }
         srv->zones[z].wr_sector = 0u;
