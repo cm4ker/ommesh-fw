@@ -396,6 +396,10 @@ static void zone_scan_mount(SpoolServer *srv, u32 z_idx) {
             z->live_count++;
             if (h.seq_id >= srv->next_seq) srv->next_seq = h.seq_id + 1u;
             if (h.boot_gen > srv->max_flash_boot_gen) srv->max_flash_boot_gen = h.boot_gen;
+            if (h.clock_qual == 0u && (srv->boot_gen == 0u || h.boot_gen != srv->boot_gen) &&
+                h.seq_id > z->max_evicted_seq) {
+                z->max_evicted_seq = h.seq_id; /* undatable from now on, see ttl_check_visible() */
+            }
             if (h.seq_id > best_seq) {
                 best_seq = h.seq_id;
                 best_sec = s;
@@ -819,6 +823,9 @@ static u32 ttl_check_visible(const SpoolServer *srv, const SpoolFlashHdr *h,
             }
         }
     }
+    /* Uptime-stamped records of an earlier boot can never be dated again: skip them for good
+     * (mount reported them as HISTORY_GAP), or they would hide every newer record. */
+    if (srv->strict_ttl && h->clock_qual == 0u && h->boot_gen != srv->boot_gen) return 0u;
     /* Age cannot be verified across reboot/clock-class change/backward skew */
     if (srv->strict_ttl) {
         if (out_uncertain) *out_uncertain = 1u;

@@ -1318,8 +1318,68 @@ static void test_t15_fast_index_cold_scan_and_6item_page(void) {
     t_pass("T15_fast_index_cold_scan_and_6item_page");
 }
 
+/* ============================================================================
+ * T16: undecryptable records and undatable pre-sync records never block catch-up
+ * ============================================================================ */
+static u32 t16_pull_all(u16 sess_id, u32 now_ts, u32 max_pages) {
+    u8 req_p[64], resp_p[MCSP_PLAIN_MAX];
+    u32 pages = 0u;
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, sess_id);
+    while (g_mcsp_client.active && g_mcsp_client.tx_state == MCSP_TX_SEND_REQ && pages < max_pages) {
+        u32 rql = mc_mcsp_client_build_next_req(&g_mcsp_client, 0x16000u + sess_id * 64u + pages, 100u, 0u,
+                                                req_p, sizeof(req_p));
+        u32 rsl = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rql, now_ts, 2u,
+                                            1000u + pages, resp_p, sizeof(resp_p));
+        mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rsl, 1000u + pages);
+        pages++;
+    }
+    return pages;
+}
+
+static void test_t16_catchup_never_stalls(void) {
+    CHECK_EQ(mount_fresh_spooler(0x1600u, 1u), 1u, "t16_mount");
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+    Packet p;
+    /* Ten records of a stranger with our tag, then one we can read */
+    for (u32 i = 0u; i < 10u; i++) {
+        build_dm_pkt(&g_bob, &g_comp, 1765600000u + i, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"noise", 5u, &p);
+        CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765600000u + i, 2u), i + 1u, "t16_arch_noise");
+    }
+    build_dm_pkt(&g_alice, &g_comp, 1765600100u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"readable", 8u, &p);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765600100u, 2u), 11u, "t16_arch_readable");
+
+    CHECK(t16_pull_all(0x161u, 1765600200u, 12u) < 12u, "t16_session_finishes");
+    CHECK_EQ(g_msgq_count, 1u, "t16_readable_delivered");
+    CHECK_EQ(g_mcsp_client.final_ack_flags, MCSP_ACK_FLAG_DONE, "t16_done_not_paused");
+    CHECK_EQ(g_mcsp_client.history_gap_seen, 1u, "t16_dropped_noise_reported");
+    /* The newest undecryptable records are the ones kept for a later key */
+    for (u32 i = 0u; i < SPOOL_DEFERRED_MAX; i++) {
+        CHECK(g_mcsp_client.deferred[i].used && g_mcsp_client.deferred[i].rec_seq > 10u - SPOOL_DEFERRED_MAX,
+              "t16_newest_deferred_kept");
+    }
+    t_pass("T16a_undecryptable_records_do_not_stall_catchup");
+
+    /* One DM before the clock was synced, then a reboot, then normal traffic */
+    CHECK_EQ(mount_fresh_spooler(0x1601u, 0u), 1u, "t16_mount2");
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+    build_dm_pkt(&g_alice, &g_comp, 1765700000u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"presync", 7u, &p);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 40u, 0u), 1u, "t16_arch_presync");
+    SpoolFlashOps ops = mf_ops();
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u,
+                                   0x1601u, 0u), 1u, "t16_reboot");
+    build_dm_pkt(&g_alice, &g_comp, 1765700100u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"after", 5u, &p);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765700100u, 2u), 2u, "t16_arch_after");
+    t16_pull_all(0x162u, 1765700200u, 6u);
+    CHECK_EQ(g_msgq_count, 1u, "t16_newer_record_delivered");
+    CHECK_EQ(g_mcsp_client.final_ack_flags, MCSP_ACK_FLAG_DONE, "t16_presync_done");
+    CHECK_EQ(g_mcsp_client.history_gap_seen, 1u, "t16_presync_reported_as_gap");
+    t_pass("T16b_presync_records_do_not_hide_newer_ones");
+}
+
 int test_main(void) {
-    t_puts("=== MCSP v2.2 Spooler Acceptance Suite (T01..T15) ===\n");
+    t_puts("=== MCSP v2.2 Spooler Acceptance Suite (T01..T16) ===\n");
     make_node(&g_alice,   0x11u, MC_ADV_TYPE_CHAT);
     make_node(&g_bob,     0x44u, MC_ADV_TYPE_CHAT);
     make_node(&g_spooler, 0x77u, MC_ADV_TYPE_REPEATER);
@@ -1341,6 +1401,7 @@ int test_main(void) {
     test_t13_b1_ttl_boot_gen_and_clock_anchor();
     test_t14_mcep_features_and_ui_getters();
     test_t15_fast_index_cold_scan_and_6item_page();
+    test_t16_catchup_never_stalls();
 
     t_puts("=== ALL MCSP v2.2 SPOOLER TESTS PASSED ===\n");
     return 0;
