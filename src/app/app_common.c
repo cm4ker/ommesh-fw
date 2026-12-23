@@ -1086,7 +1086,7 @@ void app_plat_sw_ble_init(const NodeState *node) {
     g_ble_host.prng_state |= 1u;
     hal_rng_fill(g_ble_host.local_irk, 16u);
 #else
-    mc_ble_init(&g_ble_host, node->pub_key, 123456u);
+    mc_ble_init(&g_ble_host, node->pub_key, BLE_PIN_RANDOM);
     hal_rng_fill((u8 *)&g_ble_host.prng_state, 4u);
     if (g_ble_host.prng_state == 0u) g_ble_host.prng_state = 0x5A3C9617u;
 #endif

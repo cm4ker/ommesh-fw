@@ -197,6 +197,53 @@ static void test_queued_write(const u8 *addr) {
     t_pass("att_authenticated_queued_nus_rx_mtu23");
 }
 
+/* Defined by the display HAL on real boards. */
+u32 g_ui_ble_pin;
+
+/* Runs one pairing up to the 20 confirm/random rounds, typing `pin` on the phone.
+ * Returns the number of rounds the node accepted. */
+static u32 pair_rounds(const u8 *peer_addr, u32 now, u32 pin, u32 use_shown_pin) {
+    static const u8 preq[7] = { 0x01, 0x02, 0x00, 0x0D, 0x10, 0x03, 0x03 };
+    u8 rsp[256], req[65], node_pub[64], na[16], c_be[16];
+    g_ble[BLE_OFF_PEER_TYPE] = 1;
+    memcpy(g_ble + BLE_OFF_PEER_ADDR, peer_addr, 6);
+    CHECK_EQ(mc_ble_handle_smp(g_ble, now, preq, 7, rsp, sizeof(rsp)), 7u, "rnd_pin_preq");
+    if (use_shown_pin) pin = g_ui_ble_pin;
+    req[0] = 0x0C;
+    rev_copy(req + 1, P256_S2_PKA, 32);
+    rev_copy(req + 33, P256_S2_PKA + 32, 32);
+    CHECK_EQ(mc_ble_handle_smp(g_ble, now + 1u, req, 65, rsp, sizeof(rsp)), 65u, "rnd_pin_pubkey");
+    rev_copy(node_pub, rsp + 1, 32);
+    rev_copy(node_pub + 32, rsp + 33, 32);
+    for (u32 bit = 0; bit < 20u; bit++) {
+        memset(na, (u8)(0x40u + bit), 16);
+        mc_ble_f4(P256_S2_PKA, node_pub, na, (u8)(0x80u | ((pin >> bit) & 1u)), c_be);
+        req[0] = 0x03; rev_copy(req + 1, c_be, 16);
+        if (mc_ble_handle_smp(g_ble, now + 2u, req, 17, rsp, sizeof(rsp)) != 17u) return bit;
+        req[0] = 0x04; rev_copy(req + 1, na, 16);
+        if (mc_ble_handle_smp(g_ble, now + 3u, req, 17, rsp, sizeof(rsp)) != 17u) return bit;
+    }
+    return 20u;
+}
+
+/* M1: with BLE_PIN_RANDOM a PIN recovered from one recorded pairing is useless for the next. */
+static void test_random_pin(const u8 *loc_addr, const u8 *peer_addr) {
+    mc_ble_init(g_ble, loc_addr, BLE_PIN_RANDOM);
+    g_ui_ble_pin = 0xFFFFFFFFu;
+    CHECK_EQ(pair_rounds(peer_addr, 1000u, 0u, 1u), 20u, "rnd_pin_shown_works");
+    u32 first = g_ui_ble_pin;
+    CHECK(first <= 999999u, "rnd_pin_range");
+    g_ble[32] = 0u; /* smp_stage: new connection */
+    CHECK(pair_rounds(peer_addr, 2000u, first, 0u) < 20u, "rnd_pin_replay_rejected");
+    CHECK(g_ui_ble_pin != first && g_ui_ble_pin <= 999999u, "rnd_pin_changes");
+    /* A PIN set by the owner is used as is and the screen value is left to the HAL. */
+    mc_ble_init(g_ble, loc_addr, 482910u);
+    g_ui_ble_pin = 7u;
+    CHECK_EQ(pair_rounds(peer_addr, 3000u, 482910u, 0u), 20u, "fixed_pin_still_works");
+    CHECK_EQ(g_ui_ble_pin, 7u, "fixed_pin_screen_untouched");
+    t_pass("smp_random_pin_per_pairing");
+}
+
 int test_main(void) {
     u8 pubA[64], pubB[64], dh1[32], dh2[32], mac[16], mk[16], ltk[16], h3[3];
     u8 rsp[256], req[128];
@@ -454,6 +501,8 @@ int test_main(void) {
     rlen = mc_ble_handle_smp(g_ble, 182999u, smp_preq, 7, rsp, sizeof(rsp));
     CHECK(rlen == 2 && rsp[0] == 0x05 && rsp[1] == SMP_ERR_REPEATED_ATTEMPTS, "smp_lockout_120s_enforced");
     t_pass("smp_lockout_backoff_60s_to_120s");
+
+    test_random_pin(loc_addr, peer_addr);
 
     t_puts("=== ALL BLE HOST TESTS PASSED ===\n");
     return 0;

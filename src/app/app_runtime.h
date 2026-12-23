@@ -184,6 +184,8 @@ static inline u32 app_plat_ble_ui_redraw(void) {
     return 0u;
 }
 static inline u32 app_plat_ble_pin_default(u32 pin) {
+    /* ESP32 boards with a screen show a fresh PIN per pairing, as SoftDevice boards do. */
+    if (pin == 0u && MC_HAS_WIFI && (g_board_desc.hw_caps & HW_CAP_SCREEN)) return BLE_PIN_RANDOM;
     if (pin == 0u && (MC_HAS_WIFI || (g_board_desc.hw_caps & HW_CAP_DEFAULT_PIN_123456))) return 123456u;
     return pin;
 }

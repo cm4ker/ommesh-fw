@@ -579,7 +579,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         cmp_put8(&w, COMP_MAX_CHANNELS);
         const McBoardDesc *bd = mc_board_desc();
         u32 pin = g_comp_ble_pin;
-        if (pin == 0u && ((bd && (bd->hw_caps & HW_CAP_DEFAULT_PIN_123456)) ||
+        u32 on_screen = (MC_HAS_WIFI && bd && (bd->hw_caps & HW_CAP_SCREEN)) ? 1u : 0u; /* 0 = random */
+        if (pin == 0u && !on_screen && ((bd && (bd->hw_caps & HW_CAP_DEFAULT_PIN_123456)) ||
                           (!bd && node->board_id == BOARD_PROMICRO))) pin = 123456u;
         cmp_put32(&w, pin);
         cmp_put_str_padded(&w, k_cmp_build, 12u);

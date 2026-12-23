@@ -558,6 +558,7 @@
 #define SMP_OP_PUBLIC_KEY                (0x0C)
 #define SMP_OP_DHKEY_CHECK               (0x0D)
 #define BLE_MAX_BONDS                    (4)
+#define BLE_PIN_RANDOM                   (0xFFFFFFFF)
 #define BLE_LOCKOUT_BASE_MS              (60000)
 #define BLE_LOCKOUT_MAX_MS               (3600000)
 #define LPP_DIGITAL_IN                   (0x00)

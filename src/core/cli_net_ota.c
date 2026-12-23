@@ -22,7 +22,7 @@ extern u32  mc_wifi_rt_was_stopped(void)         __attribute__((weak));
 extern u32  mc_wifi_rt_start_tcp_ota(u32 now_ms) __attribute__((weak));
 #endif
 #if !defined(ROLE_COMPANION)
-extern void app_start_ble_ota(u32 pin, u32 now_ms) __attribute__((weak));
+extern u32  app_start_ble_ota(u32 no_pin, u32 now_ms) __attribute__((weak));
 extern void mc_timesync_set_key(const u8 *pub32_or_null) __attribute__((weak));
 #endif
 #if MC_HAS_DISPLAY
@@ -701,12 +701,14 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
             mc_buf_puts(resp, cap, &pos, "Error: companion accepts BLE/USB OTA directly (use 'fw check' or app)");
             return pos;
         }
-        u32 pin = mc_str_eq(cmd, len, "fw ble open") ? 0u : 123456u;
-        void (*start_ble)(u32, u32) = (void (*)(u32, u32))mc_weak_ptr((void *)app_start_ble_ota);
-        if (start_ble) start_ble(pin, node->uptime_ms);
+        u32 no_pin = mc_str_eq(cmd, len, "fw ble open");
+        u32 on_screen = 0u;
+        u32 (*start_ble)(u32, u32) = (u32 (*)(u32, u32))mc_weak_ptr((void *)app_start_ble_ota);
+        if (start_ble) on_screen = start_ble(no_pin, node->uptime_ms);
         mc_buf_puts(resp, cap, &pos, "OK - BLE OTA open 15m: '");
         mc_buf_puts(resp, cap, &pos, (const char *)node->node_name);
-        mc_buf_puts(resp, cap, &pos, (pin == 0u) ? "' (no PIN)" : "' PIN 123456");
+        mc_buf_puts(resp, cap, &pos, no_pin ? "' (no PIN)" :
+                                     on_screen ? "' PIN on screen" : "' PIN 123456");
         return pos;
     }
     /* start ota / fw wifi */

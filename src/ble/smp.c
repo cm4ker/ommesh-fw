@@ -107,6 +107,27 @@ void mc_ble_set_peer_addr(BleHost *h, u8 kind, const u8 *addr6_air) {
 /* ============================================================================
  * SMP LESC Passkey Pairing State Machine + Lockout Backoff
  * ============================================================================ */
+extern u32 g_ui_ble_pin __attribute__((weak));
+
+static u32 s_smp_random_pin;
+
+static inline u32 smp_passkey(const BleHost *h) {
+    return (h->passkey == BLE_PIN_RANDOM) ? s_smp_random_pin : h->passkey;
+}
+
+/* 0..999999 without modulo bias; the UI modal already shows g_ui_ble_pin */
+static void smp_new_random_pin(BleHost *h) {
+    u8 r[4];
+    u32 v;
+    do {
+        ble_prng_bytes(h, r, sizeof(r));
+        v = mc_rd_le32(r) & 0xFFFFFu;
+    } while (v > 999999u);
+    s_smp_random_pin = v;
+    u32 *ui = (u32 *)mc_weak_ptr((void *)&g_ui_ble_pin);
+    if (ui) *ui = v;
+}
+
 static void smp_record_fail(BleHost *h, u32 now_ms) {
     if (h->smp_fail_count < 255u) h->smp_fail_count++;
     if (h->smp_fail_count >= 3u) {
@@ -178,6 +199,7 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
         if (oob != 0u)             return smp_fail_rsp(h, (u8)SMP_ERR_OOB_UNAVAIL, rsp, rsp_cap);
         if (io != 0x02u && io != 0x04u) return smp_fail_rsp(h, (u8)SMP_ERR_AUTH_REQ, rsp, rsp_cap);
 
+        if (h->passkey == BLE_PIN_RANDOM) smp_new_random_pin(h);
         memcpy(h->smp_req, req + 1u, 6u);
         h->smp_rsp[0] = 0x00u; /* DisplayOnly */
         h->smp_rsp[1] = 0x00u; /* OOB = 0 */
@@ -237,7 +259,7 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
         }
         ble_flip_copy(h->smp_confirm, req + 1u, 16u);
         ble_prng_bytes(h, h->smp_nonce, 16u);
-        u8 z = (u8)(0x80u | ((h->passkey >> h->smp_round) & 1u));
+        u8 z = (u8)(0x80u | ((smp_passkey(h) >> h->smp_round) & 1u));
         u8 our_c[16];
         mc_ble_f4(smp_pub_x_ptr(h), h->smp_peer_x, h->smp_nonce, z, our_c);
         h->smp_stage = (u8)SMP_STAGE_RANDOM;
@@ -253,7 +275,7 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
             return smp_fail_rsp(h, (u8)SMP_ERR_UNSPECIFIED, rsp, rsp_cap);
         }
         ble_flip_copy(h->smp_peer_nonce, req + 1u, 16u);
-        u8 z = (u8)(0x80u | ((h->passkey >> h->smp_round) & 1u));
+        u8 z = (u8)(0x80u | ((smp_passkey(h) >> h->smp_round) & 1u));
         u8 exp_c[16];
         mc_ble_f4(h->smp_peer_x, smp_pub_x_ptr(h), h->smp_peer_nonce, z, exp_c);
         if (!ble_ct_memeq(exp_c, h->smp_confirm, 16u)) {
@@ -283,7 +305,7 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
         ble_flip_copy(h->smp_ltk, ltk_be, 16u);
         memcpy(h->smp_mackey, mackey, 16u);
         memset(r16, 0, 12u);
-        mc_wr_be32(r16 + 12u, h->passkey);
+        mc_wr_be32(r16 + 12u, smp_passkey(h));
 
         ioc[0] = h->smp_req[2]; ioc[1] = h->smp_req[1]; ioc[2] = h->smp_req[0];
         mc_ble_f6(mackey, h->smp_peer_nonce, h->smp_nonce, r16, ioc, a1, a2, exp_ea);

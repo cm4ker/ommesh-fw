@@ -613,8 +613,8 @@ u32 app_ble_format_status(u8 *out, u32 cap) {
     u32 conn = hal_ble_is_connected();
     u32 pin  = app_plat_ble_pin_default(g_comp_ble_pin);
     mc_buf_puts(out, cap, &pos, conn ? "> ble=on (connected) pin=" : "> ble=on (advertising) pin=");
-    if (pin == 0u) {
-        mc_buf_putc(out, cap, &pos, '0');
+    if (pin == 0u || pin == BLE_PIN_RANDOM) {
+        mc_buf_puts(out, cap, &pos, "random (on screen)");
     } else {
         u32 lo = 0u;
         u32 hi = mc_udivmod32(pin, 1000u, &lo);
