@@ -1898,7 +1898,7 @@ static u32 wrt_ap_ota_feed(const u8 *chunk, u32 len, u32 content_len, u32 is_don
             }
 
             u32 *dec_p = (u32 *)mc_weak_ptr(&g_ui_ota_decision);
-            if (dec_p) *dec_p = OTA_DECISION_ACCEPT;
+            if (dec_p) *dec_p = OTA_DECISION_LOCAL;
             u32 rl;
             if (is_full) {
                 g_apota_is_delta  = 0u;

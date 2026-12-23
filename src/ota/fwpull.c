@@ -530,7 +530,7 @@ static i32 fwp_loader_feed(void *ota_sess, u32 offset, const u8 *piece, u32 piec
          * and signed .mcfd delta (flags=0x03 ZLIB|DELTA, file_len > env_len + 36).
          * Autonomous pull is already authorized by fw.auto / user trigger, so bypass push-OTA prompt. */
         u32 *dec_p = (u32 *)mc_weak_ptr(&g_ui_ota_decision);
-        if (dec_p) *dec_p = OTA_DECISION_ACCEPT;
+        if (dec_p) *dec_p = OTA_DECISION_LOCAL;
         u32 is_full_mcfw = (m->image_len > 64u && ld->file_len == env_len + m->image_len) ? 1u : 0u;
         u32 patch_off;
         u32 rlen;

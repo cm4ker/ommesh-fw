@@ -523,6 +523,8 @@
 #define OTA_DECISION_NONE                (0)
 #define OTA_DECISION_ACCEPT              (1)
 #define OTA_DECISION_REJECT              (2)
+#define OTA_DECISION_LOCAL               (3)
+#define OTA_CONSENT_MS                   (600000)
 #define COMP_ACK_SLOTS                   (32)
 #define COMP_FLOOD_GUARD_DEDUP           (32)
 #define COMP_FLOOD_GUARD_WINDOW_MS       (20000)

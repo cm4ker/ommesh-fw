@@ -648,6 +648,10 @@
 .equ OTA_DECISION_NONE,             0
 .equ OTA_DECISION_ACCEPT,           1
 .equ OTA_DECISION_REJECT,           2
+/* One BEGIN started by the node itself (firmware pull, owner's AP upload): no prompt */
+.equ OTA_DECISION_LOCAL,            3
+/* The owner's consent covers only the image shown in the prompt, for this long */
+.equ OTA_CONSENT_MS,                600000
 
 /* --- Companion & Repeater Bug-Fix Limits (0.9.0-dev.23..26) --- */
 .equ COMP_ACK_SLOTS,                32

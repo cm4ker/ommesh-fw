@@ -993,6 +993,49 @@ static void test_6_ota_ui_prompt_and_progress(void) {
     t_pass("ota_ui_prompt_accept_reject_and_progress");
 }
 
+static u32 t6_begin(u8 sha_xor) {
+    wr_le32(t_in + 0, 128u);
+    memcpy(t_in + 4, t_ota_sha, 32);
+    t_in[4] ^= sha_xor;
+    wr_le16(t_in + 36, 64u);
+    CHECK_EQ(mc_ota_handle_req(t_ota_sess, REQ_TYPE_OTA_BEGIN, t_in, 38, t_out, 64), 3u, "t6b_begin_len");
+    return t_out[0];
+}
+
+/* The owner's consent covers only the image that was on the screen. */
+static void test_6b_ota_consent_bound_to_image(void) {
+    memset(t_ota_sess, 0, sizeof(t_ota_sess));
+    mc_ota_init(t_ota_sess, &g_ota_vt, t_ota_slot);
+    g_ui_ota_prompt_en = 1u;
+
+    mc_ota_handle_req(t_ota_sess, REQ_TYPE_OTA_MANIFEST, t_ota_env, 69, t_out, 64);
+    CHECK_EQ(g_ui_ota_state, OTA_UI_PROMPT, "t6b_prompt");
+    g_ui_ota_decision = OTA_DECISION_ACCEPT;
+    /* Another image arrives after the button was pressed: ask again, under its own name */
+    CHECK(t6_begin(1u) != OTA_ERR_OK, "t6b_other_image_refused");
+    CHECK_EQ(g_ui_ota_state, OTA_UI_PROMPT, "t6b_other_image_prompts");
+    CHECK_EQ(g_ui_ota_decision, OTA_DECISION_NONE, "t6b_consent_dropped");
+    CHECK_MEM(g_ui_ota_ver, "raw", 4, "t6b_other_image_not_shown_as_v2");
+
+    /* The accepted image itself starts, and restarts after a broken transfer */
+    mc_ota_handle_req(t_ota_sess, REQ_TYPE_OTA_MANIFEST, t_ota_env, 69, t_out, 64);
+    CHECK_MEM(g_ui_ota_ver, "v2.0.0-ota", 11, "t6b_ver_back");
+    g_ui_ota_decision = OTA_DECISION_ACCEPT;
+    CHECK_EQ(t6_begin(0u), OTA_ERR_OK, "t6b_accepted_starts");
+    mc_ota_handle_req(t_ota_sess, REQ_TYPE_OTA_MANIFEST, t_ota_env, 69, t_out, 64);
+    CHECK_EQ(t6_begin(0u), OTA_ERR_OK, "t6b_accepted_restarts");
+    /* The transfer broke off; a different image must not ride on the old consent */
+    CHECK(t6_begin(1u) != OTA_ERR_OK, "t6b_later_image_refused");
+    CHECK_EQ(g_ui_ota_state, OTA_UI_PROMPT, "t6b_later_image_prompts");
+
+    /* An update the node started itself does not ask */
+    g_ui_ota_decision = OTA_DECISION_LOCAL;
+    CHECK_EQ(t6_begin(0u), OTA_ERR_OK, "t6b_local_starts");
+    mc_ota_handle_req(t_ota_sess, REQ_TYPE_OTA_ABORT, t_in, 0, t_out, 64);
+    g_ui_ota_prompt_en = 0u;
+    t_pass("ota_consent_bound_to_image");
+}
+
 /* ============================================================================
  * TEST 7: QA Adversarial Edge Cases (40ch, Scope, MCRS, Unique TS, Iter)
  * ============================================================================ */
@@ -5604,6 +5647,7 @@ int test_main(void) {
     test_4_companion_v14_cmds();
     test_5_repeater_air_and_pushes();
     test_6_ota_ui_prompt_and_progress();
+    test_6b_ota_consent_bound_to_image();
     test_7_qa_adversarial_parity();
     test_8_companion_ota_check_engine();
     test_9_v119_packet1_bugfixes();

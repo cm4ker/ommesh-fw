@@ -144,6 +144,16 @@ u8    g_ui_ota_ver[32];
 u8    g_ui_ota_src[24];
 void *g_ota_active_sess;
 
+/* Image the on-screen prompt was raised for: consent must not carry over to another one */
+static u8  g_ota_prompt_sha[32];
+static u32 g_ota_prompt_ms;
+static u32 g_ota_prompt_set;
+
+static u32 ota_now_ms(void) {
+    u32 (*ms)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_millis);
+    return ms ? ms() : 0u;
+}
+
 /* ============================================================================
  * Canonical OtaSession & OtaTargetVtable Helpers
  * ============================================================================ */
@@ -591,6 +601,7 @@ void mc_ota_init(void *sess, const OtaTargetVtable *vt, void *ctx) {
     g_ui_ota_total        = 0u;
     g_ui_ota_err          = 0u;
     g_ui_ota_ver[0]       = 0u;
+    g_ota_prompt_set      = 0u;
     g_ota_active_sess     = s;
 }
 
@@ -659,6 +670,22 @@ u32 mc_ota_has_chunk(const void *sess, u32 expected_gen, u32 idx) {
     const OtaSession *s = (const OtaSession *)sess;
     return mc_ota_owns_session(sess, expected_gen) && idx < s->total_chunks &&
            (s->rx_bitmap[idx >> 3] & (u8)(1u << (idx & 7u)));
+}
+
+static void ota_raise_prompt(const u8 *sha32) {
+    memcpy(g_ota_prompt_sha, sha32, 32u);
+    g_ota_prompt_ms   = ota_now_ms();
+    g_ota_prompt_set  = 1u;
+    g_ui_ota_decision = OTA_DECISION_NONE;
+    g_ui_ota_state    = OTA_UI_PROMPT;
+}
+
+/* 1 = no prompt needed, or the owner accepted exactly this image a short while ago */
+static u32 ota_consent_ok(const u8 *sha32) {
+    if (g_ui_ota_prompt_en == 0u || g_ui_ota_decision == OTA_DECISION_LOCAL) return 1u;
+    return (g_ui_ota_decision == OTA_DECISION_ACCEPT && g_ota_prompt_set != 0u &&
+            ota_memeq(g_ota_prompt_sha, sha32, 32u) &&
+            (ota_now_ms() - g_ota_prompt_ms) < (u32)OTA_CONSENT_MS) ? 1u : 0u;
 }
 
 u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap) {
@@ -763,8 +790,8 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
                             g_ui_ota_total = tmp_m.image_len;
                             g_ui_ota_done  = 0u;
                             g_ui_ota_err   = 0u;
-                            if (g_ui_ota_prompt_en != 0u && g_ui_ota_decision == 0u) {
-                                g_ui_ota_state = OTA_UI_PROMPT;
+                            if (g_ui_ota_decision != OTA_DECISION_REJECT && !ota_consent_ok(tmp_m.image_sha256)) {
+                                ota_raise_prompt(tmp_m.image_sha256);
                             }
                         }
                     }
@@ -793,15 +820,20 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         u32 size = mc_rd_le32(in + 0u);
         if (g_ui_ota_decision == OTA_DECISION_REJECT) {
             g_ui_ota_decision = 0u;
+            g_ota_prompt_set  = 0u;
             g_ui_ota_state = 0u;
             err = OTA_ERR_NO_SESSION;
             ui_err_update = 0u;
             goto beg_err;
         }
-        if (g_ui_ota_decision != OTA_DECISION_ACCEPT && g_ui_ota_prompt_en != 0u) {
+        if (!ota_consent_ok(in + 4u)) {
             g_ui_ota_total = size;
             g_ui_ota_done  = 0u;
-            g_ui_ota_state = OTA_UI_PROMPT;
+            /* The version on the screen belongs to the manifest: never show it for another image */
+            if (!s->has_release || !ota_memeq(s->manifest.image_sha256, in + 4u, 32u)) {
+                memcpy(g_ui_ota_ver, "raw", 4u);
+            }
+            ota_raise_prompt(in + 4u);
             err = OTA_ERR_NO_SESSION;
             ui_err_update = 0u;
             goto beg_err;
@@ -1023,6 +1055,7 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         s->session_gen++;
         g_ui_ota_err      = 0u;
         g_ui_ota_decision = 0u;
+        g_ota_prompt_set  = 0u;
         g_ui_ota_state    = OTA_UI_READY;
         out[0] = (u8)OTA_ERR_OK;
         return 1u;
@@ -1047,6 +1080,7 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
             g_ui_ota_total    = 0u;
             g_ui_ota_err      = 0u;
             g_ui_ota_decision = 0u;
+            g_ota_prompt_set  = 0u;
             s->session_gen++;
         }
         out[0] = (u8)OTA_ERR_OK;
