@@ -189,6 +189,8 @@ static inline u32 app_plat_ble_pin_default(u32 pin) {
     if (pin == 0u && (MC_HAS_WIFI || (g_board_desc.hw_caps & HW_CAP_DEFAULT_PIN_123456))) return BLE_PIN_DEFAULT;
     return pin;
 }
+/* 32 random bytes for a new node identity; slower than hal_rng_fill, see app_runtime.c */
+void app_rt_identity_seed(u8 seed32[32]);
 /* (Re)opens the time window in which BLE_PIN_DEFAULT pairs new devices */
 void app_rt_ble_pair_window_open(u32 now_ms);
 static inline u32 app_plat_comp_store_base(void) {

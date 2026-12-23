@@ -661,7 +661,7 @@ void app_plat_comp_legacy_id_fallback(NodeState *node) {
     }
     if (app_plat_migrate_upstream_key(node->pub_key, node->prv_key) != 1u) {
         u8 seed[MC_SEED_SIZE];
-        hal_rng_fill(seed, MC_SEED_SIZE);
+        app_rt_identity_seed(seed);
         mc_ed25519_from_seed(seed, node->prv_key, node->pub_key);
     }
     memcpy(id_buf, node->pub_key, 32u);
@@ -1055,7 +1055,7 @@ u32 app_plat_comp_init_native_id_addr(u32 *out_base, u32 *out_size) {
 void app_plat_comp_legacy_id_fallback(NodeState *node) {
     if (app_plat_migrate_upstream_key(node->pub_key, node->prv_key) != 1u) {
         u8 seed[MC_SEED_SIZE];
-        hal_rng_fill(seed, MC_SEED_SIZE);
+        app_rt_identity_seed(seed);
         mc_ed25519_from_seed(seed, node->prv_key, node->pub_key);
     }
 }

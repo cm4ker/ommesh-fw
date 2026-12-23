@@ -1053,7 +1053,7 @@ u32 role_load_storage(NodeState *n, const FlashOps *fl, u8 *scratch_4k) {
     if (loaded != 1u) {
         if (!app_plat_rptr_legacy_id_read(n)) {
             if (app_plat_migrate_upstream_key(n->pub_key, n->prv_key) != 1u) {
-                hal_rng_fill(g_boot_seed, MC_SEED_SIZE);
+                app_rt_identity_seed(g_boot_seed);
                 mc_ed25519_from_seed(g_boot_seed, n->prv_key, n->pub_key);
             }
         }
