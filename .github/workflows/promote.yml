@@ -38,7 +38,7 @@ jobs:
     # "Deployment branches: main" in Settings -> Environments -> release-signing.
     environment: release-signing
     container:
-      image: ghcr.io/cm4ker/ommesh-fw-ci:llvm22-xtensa15.2
+      image: ghcr.io/cm4ker/ommesh-fw-ci:llvm22-xtensa15.2@sha256:6061e7b90d1b28798b4a3748d78901eaf61d7797fca6361953985e0a2c388b40
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -54,7 +54,7 @@ jobs:
           fi
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 1
 

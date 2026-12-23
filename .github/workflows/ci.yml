@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  CI_IMAGE: ghcr.io/cm4ker/ommesh-fw-ci:llvm22-xtensa15.2
+  CI_IMAGE: ghcr.io/cm4ker/ommesh-fw-ci:llvm22-xtensa15.2@sha256:6061e7b90d1b28798b4a3748d78901eaf61d7797fca6361953985e0a2c388b40
 
 defaults:
   run:
@@ -26,18 +26,18 @@ jobs:
     name: Verify (QEMU + Purity + 20 Binaries + Delta Forecast)
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/cm4ker/ommesh-fw-ci:llvm22-xtensa15.2
+      image: ghcr.io/cm4ker/ommesh-fw-ci:llvm22-xtensa15.2@sha256:6061e7b90d1b28798b4a3748d78901eaf61d7797fca6361953985e0a2c388b40
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 20
 
       - name: Restore incremental object cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: build/.objcache
           key: objcache-${{ env.CI_IMAGE }}-${{ hashFiles('src/**', 'arch/**', 'boards/**', 'include/**', 'tools/toolchain.py') }}
@@ -80,7 +80,7 @@ jobs:
           cat build/preview-notes.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload CI build preview artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ommesh-fw-ci-preview
           path: build/preview/

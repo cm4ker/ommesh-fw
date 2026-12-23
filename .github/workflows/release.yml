@@ -49,7 +49,7 @@ jobs:
     # "Deployment branches: main" in Settings -> Environments -> release-signing.
     environment: release-signing
     container:
-      image: ghcr.io/cm4ker/ommesh-fw-ci:llvm22-xtensa15.2
+      image: ghcr.io/cm4ker/ommesh-fw-ci:llvm22-xtensa15.2@sha256:6061e7b90d1b28798b4a3748d78901eaf61d7797fca6361953985e0a2c388b40
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -73,7 +73,7 @@ jobs:
           fi
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 50
 
@@ -207,7 +207,7 @@ jobs:
           cat build/release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload signed release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ommesh-fw-signed-release
           path: build/release/
@@ -215,7 +215,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload debug ELF artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ommesh-fw-debug-elf
           path: build/debug-elf/
@@ -223,7 +223,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload release notes artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ommesh-fw-release-notes
           path: build/release-notes.md
@@ -238,13 +238,13 @@ jobs:
       contents: write
     steps:
       - name: Download signed release files
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ommesh-fw-signed-release
           path: release
 
       - name: Download release notes
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ommesh-fw-release-notes
           path: notes
