@@ -3573,7 +3573,9 @@ rx_poll:;
             g_wifi_unicast_rx_ms = now_ms ? now_ms : 1u;
             g_wifi_ka_probes     = 0u;
         }
-        u32 net_tx_len = 0, app_len = 0, app_sock = 0;
+        /* No socket until TCP names one: DNS and SNTP answers also give ev 1, and with 0 here they
+         * were taken for data of the companion session that usually sits in socket 0. */
+        u32 net_tx_len = 0, app_len = 0, app_sock = 0xFFFFFFFFu;
         ev = mc_net_rx_eth(&g_wifi_net, g_wifi_eth_rx, eth_len, now_ms,
                            g_wifi_eth_tx, &net_tx_len, g_wifi_app_rx, &app_len, &app_sock);
         if (ev != 0 || net_tx_len != 0u) wrt_ps_hold_awake(now_ms, 150u);

@@ -1305,6 +1305,39 @@ static void test_wifi_apps(void) {
             t_pass("Wi-Fi Runtime TCP :5000 OTA closed outside the fw tcp window");
         }
 
+        /* M29: an SNTP answer between two halves of a frame must not touch the TCP stream */
+        {
+            u8 sv_net[2], sv_ep[4], sv_q[14], ntp[48];
+            memcpy(sv_net, g_wifi_net + 42u, 2); memcpy(sv_ep, g_wifi_net + 48u, 4);
+            memcpy(sv_q, g_wifi_net + 636u, 14);
+            pseg = mc_tcp_send(ap_net, (u32)cli_sk, pipe, 3u, eth_rep);
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, pseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(2026u);
+            u32 nl = mc_net_build_sntp(g_wifi_net, 0x0104A8C0u, eth_tmp);   /* our question */
+            CHECK(nl > 0u, "M29: SNTP request built");
+            u32 sport = ((u32)eth_tmp[34] << 8) | eth_tmp[35];
+            memset(ntp, 0, sizeof(ntp));
+            ntp[0] = 0x24u; ntp[1] = 1u;                /* server, stratum 1 */
+            memcpy(ntp + 24u, eth_tmp + 42u + 40u, 8u); /* originate = our cookie */
+            mc_wr_be32(ntp + 40u, 1765000000u + 2208988800u);
+            nl = mc_net_build_udp(ap_net, sta_mac, 0x0204A8C0u, UDP_PORT_SNTP, sport, ntp, sizeof(ntp), eth_rep);
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, nl, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(2026u);
+            CHECK_EQ(rd_le32(g_wifi_net + 48u), 1765000000u, "M29: SNTP answer accepted");
+            memcpy(g_wifi_net + 42u, sv_net, 2); memcpy(g_wifi_net + 48u, sv_ep, 4);
+            memcpy(g_wifi_net + 636u, sv_q, 14);
+            pseg = mc_tcp_send(ap_net, (u32)cli_sk, pipe + 3u, 2u, eth_rep);
+            g_hal_tx_qn = 0; g_hal_tx_len = 0;
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, pseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(2026u);
+            u32 last = g_hal_tx_qn ? g_hal_tx_qn - 1u : 0u;
+            el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[last], g_hal_tx_ql[last], eth_tmp, sizeof(eth_tmp));
+            app_l = 0;
+            mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2026u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+            CHECK_EQ(app_l, 85u, "M29: frame completed after the SNTP answer");
+            t_pass("Wi-Fi Runtime TCP :5000 stream survives DNS/SNTP answers");
+        }
+
         /* ESP repeaters have their own legacy DEVICE_INFO layout on the serial port. */
         g_node_state.role = MC_ADV_TYPE_REPEATER;
         pseg = mc_tcp_send(ap_net, (u32)cli_sk, pipe, 5u, eth_rep);
