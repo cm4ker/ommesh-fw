@@ -39,7 +39,7 @@ extern u32 mc_timesync_get_clock_state(void) __attribute__((weak));
  * would shut its owner out until then, so it is not accepted when our own clock is known good. */
 bool mc_cli_ts_plausible(const NodeState *node, u32 sender_ts) {
     u32 (*state_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_timesync_get_clock_state);
-    if (!state_fn || state_fn() != TIME_CLOCK_TRUSTED) return true;
+    if (!state_fn || state_fn() != TIME_CLOCK_TRUSTED || node->rtc_sec < 1715806200u) return true;
     return sender_ts <= node->rtc_sec || sender_ts - node->rtc_sec <= 86400u;
 }
 
