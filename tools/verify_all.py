@@ -335,6 +335,13 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             "src/runtime/rtcmillis.c",
             "tests/rtc1_hal_arm_wrap.S", "tests/test_rtc1_hal.c",
         ]))
+    if "arm" in target_arches and (
+        not suite_filter or "ota-sram" in suite_filter or "arm-ota-sram" in suite_filter
+    ):
+        suites.append(("arm-ota-sram", "arm", [
+            "tests/crt0_arm.S", "tests/test_runtime.c",
+            "tests/ota_sram_arm_wrap.S", "tests/test_ota_sram.c",
+        ]))
 
     if not suites:
         arch_str = ",".join(sorted(arches)) if arches else "all"
