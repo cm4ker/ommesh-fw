@@ -1420,6 +1420,7 @@ static u32 spool_dispatch_decrypted(NodeState *node, const Packet *pkt,
 }
 
 static u32 spool_public_client_ok(SpoolServer *srv, const u8 *pub32, u32 now_ms) {
+    static u8 s_seen[MCSP_PUBLIC_NEW_MAX][6];   /* clients already counted in this window */
     for (u32 i = 0u; i < SPOOL_SESS_MAX; i++) {
         if (srv->sessions[i].used && memcmp(srv->sessions[i].client_pub32, pub32, 32u) == 0) return 1u;
     }
@@ -1428,7 +1429,11 @@ static u32 spool_public_client_ok(SpoolServer *srv, const u8 *pub32, u32 now_ms)
         srv->public_new_since_ms = now_ms;
         srv->public_new_cnt = 0u;
     }
+    for (u32 i = 0u; i < srv->public_new_cnt && i < (u32)MCSP_PUBLIC_NEW_MAX; i++) {
+        if (memcmp(s_seen[i], pub32, 6u) == 0) return 1u;
+    }
     if (srv->public_new_cnt >= (u32)MCSP_PUBLIC_NEW_MAX) return 0u;
+    memcpy(s_seen[srv->public_new_cnt], pub32, 6u);
     srv->public_new_cnt++;
     return 1u;
 }

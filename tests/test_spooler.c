@@ -1465,6 +1465,18 @@ static void test_m25_public_clients_limited(void) {
     }
     CHECK_EQ(first_ok, 1u, "m25_first_client_served");
     CHECK_EQ(served, 16u, "m25_sixteen_new_clients_per_window");
+    /* One of the sixteen comes back after its session has ended */
+    memset(g_spool_server.sessions, 0, sizeof(g_spool_server.sessions));
+    {
+        static NodeState again;
+        Packet tx2;
+        make_node(&again, 0x93u, MC_ADV_TYPE_CHAT);
+        reset_companion_state();
+        mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x2601u);
+        g_spooler.uptime_ms += 1000u;
+        CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &again, g_spooler.uptime_ms, &tx2), 1u, "m25_again_req");
+        CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx2, &rep, &ack), 1u, "m25_returning_client_served");
+    }
     /* After the window the door opens again */
     g_spooler.uptime_ms = 9000000u + 600000u;
     CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx, &rep, &ack), 1u, "m25_next_window");
