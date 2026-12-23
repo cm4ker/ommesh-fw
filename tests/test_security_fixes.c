@@ -403,6 +403,11 @@ static void test_login_lockout_spares_admin(void) {
     for (u32 i = 0u; i < 10u; i++) (void)sec_login(0x72u, 1700000200u + i, "wrong");
     SEC_EQ(sec_login(0x73u, 1700000300u, "secret1"), 0u, "m18_stranger_locked_out");
     SEC_EQ(sec_login(0x71u, 1700000400u, "secret1"), 1u, "m18_known_admin_gets_in");
+    /* A saved read-only peer comes back without a password, but cannot guess the admin's */
+    sec_init_node(&sec_admin, 0x74u, MC_ADV_TYPE_CHAT);
+    SEC_EQ(mc_repeater_acl_upsert(sec_admin.pub_key, PERM_ACL_RO, 0u), 1u, "m18_ro_saved");
+    SEC_EQ(sec_login(0x74u, 1700000500u, "secret1"), 0u, "m18_ro_cannot_guess_when_locked");
+    SEC_EQ(sec_login(0x74u, 1700000501u, ""), 1u, "m18_ro_returns_without_password");
     g_rptr_admin_cnt = 0u;
     t_pass("sec_m18_login_lockout_spares_admin");
 }

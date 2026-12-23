@@ -266,9 +266,12 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
     /* Wrong passwords of strangers must not lock out peers that already have access. The key
      * exchange below proves that the sender owns this public key. */
     const AdminAclEntry *known = find_acl_slot(&pkt->payload[1]);
-    if ((!known || known->perm == 0u || known->shared_login != 0u) &&
+    u32 no_password = 0u;   /* locked out: a saved non-admin may return, but not try passwords */
+    if ((!known || known->shared_login != 0u ||
+         (known->perm & PERM_ACL_ROLE_MASK) != PERM_ACL_ADMIN) &&
         mc_pass_throttle_check && !mc_pass_throttle_check(node, node->uptime_ms, 0u)) {
-        return 0u;
+        if (!known || known->perm == 0u || known->shared_login != 0u) return 0u;
+        no_password = 1u;
     }
 
     u8 secret[32];
@@ -355,6 +358,7 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
 
     /* Password login: saved ACL blank re-login -> admin -> ro (#4014) -> guest
      * (upstream MeshCore / meshcore-rs parity: empty guest_pass allows blank guest login). */
+    if (no_password != 0u && plain[4] != 0u) return 0u;
     u32 login_ts = mc_rd_le32(&plain[0]);
     AdminAclEntry *existing = NULL;
     {
