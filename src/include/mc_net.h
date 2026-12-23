@@ -157,8 +157,13 @@ typedef struct {
     u32      dhcp_bound_ms;       /* +620 (uptime_ms when DHCP ACK received) */
     u8       dhcp_renewing;       /* +624 (0=bound, 1=T1 renew, 2=T2 rebind) */
     u8       dhcp_bcast_flag;     /* +625 (0=unicast DHCP default, 1=broadcast fallback) */
-    u8       _pad_dhcp[2];        /* +626..627 */
-    u8       _pad[76];            /* +628 -> 704 */
+    u16      dns_sport;           /* +626 (source port of the pending DNS query) */
+    u32      dns_srv;             /* +628 (server the pending DNS query went to) */
+    u32      dns_qhash;           /* +632 (case-folded hash of its question section) */
+    u32      sntp_srv;            /* +636 (server of the pending SNTP request; 0=none) */
+    u32      sntp_cookie[2];      /* +640 (transmit timestamp the server must echo) */
+    u16      sntp_sport;          /* +648 */
+    u8       _pad[54];            /* +650 -> 704 */
 } NetState;
 
 _Static_assert(sizeof(NetState) == NET_STATE_SIZE, "NET_STATE_SIZE");
@@ -230,6 +235,8 @@ u32       mc_net_build_dhcp(NetState *net, u32 msg_type, u8 *eth_out);
 u32       mc_net_build_dns(NetState *net, const u8 *host, u32 host_len, u8 *eth_out);
 u32       mc_net_build_dns_to(NetState *net, u32 dns_ip_nbo, const u8 *host, u32 host_len, u8 *eth_out);
 u32       mc_net_build_sntp(NetState *net, u32 server_ip_nbo, u8 *eth_out);
+u32       mc_net_rand32(void);
+#define SNTP_MIN_UNIX_SEC 1700000000u /* older than this firmware: not a real time source */
 i32       mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
                         u8 *tx_out, u32 *tx_len_out, u8 *app_out, u32 *app_len_out, u32 *app_sock_out);
 

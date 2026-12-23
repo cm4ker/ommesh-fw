@@ -3351,8 +3351,8 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                             !g_wifi_sntp_http_inflight && g_wifi_app.tf_state == 0u) {
                             /* Fallback to HTTP /time/<nonce> on nw.ommesh.ru when UDP 123 is blocked */
                             u8 nonce8[8];
-                            mc_wr_le32(nonce8 + 0u, now_ms ^ 0x5A3C9617u);
-                            mc_wr_le32(nonce8 + 4u, tries ^ mc_rd_le32(nd->pub_key));
+                            mc_wr_le32(nonce8 + 0u, mc_net_rand32());
+                            mc_wr_le32(nonce8 + 4u, mc_net_rand32());
                             if (mc_wifi_rt_timefetch_start(nonce8, k_om_host)) {
                                 g_wifi_sntp_http_inflight = 1u;
                                 wrt_ps_hold_awake(now_ms, 3000u);

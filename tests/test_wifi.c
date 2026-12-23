@@ -164,6 +164,18 @@ static u32 g_hal_tx_qn = 0;
 static u8  g_hal_rx_buf[1600] ALIGN4;
 static u32 g_hal_rx_len = 0;
 
+/* Reply to a captured DNS/SNTP query: swap addresses and ports of the request */
+static u32 t_udp_reply(void *net, const u8 *query_eth, const u8 *dst_mac, const u8 *pay, u32 plen, u8 *out) {
+    u8 *n = (u8 *)net;
+    u32 own = rd_le32(n + NET_OFF_IP);
+    u32 sport = ((u32)query_eth[34] << 8) | query_eth[35];
+    u32 dport = ((u32)query_eth[36] << 8) | query_eth[37];
+    wr_le32(n + NET_OFF_IP, rd_le32(query_eth + 30));
+    u32 len = mc_net_build_udp(net, dst_mac, rd_le32(query_eth + 26), dport, sport, pay, plen, out);
+    wr_le32(n + NET_OFF_IP, own);
+    return len;
+}
+
 /* Deterministic stand-in for the hardware RNG (never repeats within a run) */
 void hal_rng_fill(u8 *dst, u32 len) {
     static u32 s = 0x1D872B41u;
@@ -598,6 +610,7 @@ static void test_net_ip_tcp(void) {
     static u8 srv[NET_STATE_SIZE] ALIGN4;
     static u8 eth_a[512] ALIGN4;
     static u8 eth_b[512] ALIGN4;
+    static u8 junk_tx[512] ALIGN4;
     static u8 app_buf[256] ALIGN4;
 
     const u8 cli_mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
@@ -681,20 +694,46 @@ static void test_net_ip_tcp(void) {
         dns_pay[aoff+3] = 1; dns_pay[aoff+5] = 1;       /* TYPE=A, CLASS=IN */
         dns_pay[aoff+11] = 4;                           /* RDLEN=4 */
         dns_pay[aoff+12] = 1; dns_pay[aoff+13] = 2; dns_pay[aoff+14] = 3; dns_pay[aoff+15] = 4;
-        u32 rlen = mc_net_build_udp(srv, cli_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001,
-                                    dns_pay, aoff + 16, eth_b);
+        u8 q_eth[42];
+        memcpy(q_eth, eth_a, sizeof(q_eth));
+        u32 rlen = t_udp_reply(srv, q_eth, cli_mac, dns_pay, aoff + 16, eth_b);
+        /* Forged answers: other port, other server, other name, a query instead of a reply */
+        for (u32 k = 0; k < 4u; k++) {
+            u8 bad_q[42], bad_pay[64];
+            memcpy(bad_q, q_eth, sizeof(bad_q));
+            memcpy(bad_pay, dns_pay, sizeof(bad_pay));
+            if (k == 0u) bad_q[35] ^= 1u;
+            if (k == 1u) bad_q[33] ^= 1u;
+            if (k == 2u) bad_pay[13] ^= 1u;
+            if (k == 3u) bad_pay[2] = 0x01u;
+            u32 bl = t_udp_reply(srv, bad_q, cli_mac, bad_pay, aoff + 16, eth_a);
+            mc_net_rx_eth(cli, eth_a, bl, 215, junk_tx, &tx_len, app_buf, &app_len, &app_sock);
+            CHECK_EQ(cli[NET_OFF_DNS_STATUS], 1, "forged DNS reply ignored");
+        }
         ev = mc_net_rx_eth(cli, eth_b, rlen, 220, eth_a, &tx_len, app_buf, &app_len, &app_sock);
         CHECK_EQ(cli[NET_OFF_DNS_STATUS], 2, "DNS resolved");
         CHECK_EQ(rd_le32(cli + NET_OFF_DNS_RESULT), 0x04030201u, "DNS A record == 1.2.3.4");
+
+        /* The slot is closed now: a second "answer" with the right id must not replace it */
+        dns_pay[aoff+15] = 99;
+        rlen = t_udp_reply(srv, q_eth, cli_mac, dns_pay, aoff + 16, eth_b);
+        mc_net_rx_eth(cli, eth_b, rlen, 221, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ(rd_le32(cli + NET_OFF_DNS_RESULT), 0x04030201u, "late DNS answer cannot overwrite");
 
         /* SNTP query + reply (Unix epoch 1750000000 = 0x684EFC80 -> NTP = +0x83AA7E80) */
         u32 slen = mc_net_build_sntp(cli, 0x0104A8C0u, eth_a);
         CHECK_EQ(slen, 42 + 48, "SNTP request built");
         u8 ntp[48];
         memset(ntp, 0, 48);
-        ntp[0] = 0x24;
+        ntp[0] = 0x24; ntp[1] = 2u;
         wr_be32(ntp + 40, 1750000000u + SNTP_EPOCH_OFFSET);
-        u32 nrlen = mc_net_build_udp(srv, cli_mac, 0x0204A8C0u, UDP_PORT_SNTP, 12301, ntp, 48, eth_b);
+        memcpy(q_eth, eth_a, sizeof(q_eth));
+        /* Unsolicited packet from port 123 without our cookie must not set the clock */
+        u32 nrlen = t_udp_reply(srv, q_eth, cli_mac, ntp, 48, eth_b);
+        mc_net_rx_eth(cli, eth_b, nrlen, 225, junk_tx, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ(cli[NET_OFF_SNTP_STATUS], 0, "SNTP without cookie ignored");
+        memcpy(ntp + 24, eth_a + 42 + 40, 8); /* originate = our transmit timestamp */
+        nrlen = t_udp_reply(srv, q_eth, cli_mac, ntp, 48, eth_b);
         mc_net_rx_eth(cli, eth_b, nrlen, 230, eth_a, &tx_len, app_buf, &app_len, &app_sock);
         CHECK_EQ(cli[NET_OFF_SNTP_STATUS], 1, "SNTP synced");
         CHECK_EQ(rd_le32(cli + NET_OFF_SNTP_EPOCH), 1750000000u, "SNTP Unix epoch exact");
@@ -723,15 +762,17 @@ static void test_net_ip_tcp(void) {
         dns_uncomp[ao2 + 9] = 4;                          /* RDLEN=4 */
         dns_uncomp[ao2 + 10] = 5; dns_uncomp[ao2 + 11] = 6;
         dns_uncomp[ao2 + 12] = 7; dns_uncomp[ao2 + 13] = 8;
-        u32 rlen2 = mc_net_build_udp(srv, cli_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001,
-                                     dns_uncomp, ao2 + 14, eth_b);
+        memcpy(q_eth, eth_a, sizeof(q_eth));
+        u32 rlen2 = t_udp_reply(srv, q_eth, cli_mac, dns_uncomp, ao2 + 14, eth_b);
         mc_net_rx_eth(cli, eth_b, rlen2, 240, eth_a, &tx_len, app_buf, &app_len, &app_sock);
         CHECK_EQ(cli[NET_OFF_DNS_STATUS], 2, "#22: uncompressed DNS resolved");
         CHECK_EQ(rd_le32(cli + NET_OFF_DNS_RESULT), 0x08070605u, "#22: uncompressed DNS A == 5.6.7.8");
 
         /* Issue #22: Zero/invalid SNTP transmit timestamp rejected */
+        mc_net_build_sntp(cli, 0x0104A8C0u, eth_a);
+        memcpy(ntp + 24, eth_a + 42 + 40, 8);
         wr_be32(ntp + 40, 0u);
-        nrlen = mc_net_build_udp(srv, cli_mac, 0x0204A8C0u, UDP_PORT_SNTP, 12301, ntp, 48, eth_b);
+        nrlen = t_udp_reply(srv, eth_a, cli_mac, ntp, 48, eth_b);
         mc_net_rx_eth(cli, eth_b, nrlen, 245, eth_a, &tx_len, app_buf, &app_len, &app_sock);
         CHECK_EQ(rd_le32(cli + NET_OFF_SNTP_EPOCH), 1750000000u, "#22: invalid zero SNTP ignored");
 
@@ -743,7 +784,7 @@ static void test_net_ip_tcp(void) {
         memset(dns_err, 0, sizeof(dns_err));
         dns_err[0] = eth_a[42]; dns_err[1] = eth_a[43];
         dns_err[2] = 0x81; dns_err[3] = 0x83; /* QR=1, RCODE=3 (NXDOMAIN) */
-        u32 rlen3 = mc_net_build_udp(srv, cli_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001, dns_err, 12, eth_b);
+        u32 rlen3 = t_udp_reply(srv, eth_a, cli_mac, dns_err, 12, eth_b);
         ev = mc_net_rx_eth(cli, eth_b, rlen3, 250, eth_a, &tx_len, app_buf, &app_len, &app_sock);
         CHECK_EQ((u32)ev, 3u, "DNS NXDOMAIN handled");
         CHECK_EQ(cli[NET_OFF_DNS_STATUS], 3u, "DNS RCODE!=0 sets dns_status=3");
@@ -1606,8 +1647,7 @@ static void test_wifi_apps(void) {
         mct_dns_rsp[maoff + 11] = 4;
         mct_dns_rsp[maoff + 12] = 192; mct_dns_rsp[maoff + 13] = 168;
         mct_dns_rsp[maoff + 14] = 4;   mct_dns_rsp[maoff + 15] = 1;
-        u32 mct_dns_eth = mc_net_build_udp(ap_net, sta_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001u,
-                                           mct_dns_rsp, maoff + 16u, eth_rep);
+        u32 mct_dns_eth = t_udp_reply(ap_net, mct_dns_q, sta_mac, mct_dns_rsp, maoff + 16u, eth_rep);
         g_hal_tx_qn = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, mct_dns_eth, g_hal_rx_buf, sizeof(g_hal_rx_buf));
         mc_wifi_rt_poll(15160u);
@@ -1776,8 +1816,7 @@ static void test_wifi_apps(void) {
             memcpy(mct_dns_rsp + 12u, eth_tmp + 54u, qlen);
             memmove(mct_dns_rsp + 12u + qlen, mct_dns_rsp + maoff, 16u);
             mct_dns_rsp[27u + qlen] = 5u;
-            len = mc_net_build_udp(ap_net, sta_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001u,
-                                   mct_dns_rsp, 28u + qlen, eth_rep);
+            len = t_udp_reply(ap_net, eth_tmp, sta_mac, mct_dns_rsp, 28u + qlen, eth_rep);
             g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, len, g_hal_rx_buf, sizeof(g_hal_rx_buf));
             mc_wifi_rt_poll(t + 10u);
             g_hal_tx_qn = 0;
@@ -2914,8 +2953,7 @@ static void test_wifi_liveness_regressions(void) {
         dns_rsp[aoff + 11] = 4;
         dns_rsp[aoff + 12] = 192; dns_rsp[aoff + 13] = 168;
         dns_rsp[aoff + 14] = 4;   dns_rsp[aoff + 15] = 1;
-        u32 deth = mc_net_build_udp(ap_net, sta_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001u,
-                                    dns_rsp, aoff + 16u, eth_rep);
+        u32 deth = t_udp_reply(ap_net, eth_tmp, sta_mac, dns_rsp, aoff + 16u, eth_rep);
         g_hal_tx_qn = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, deth, g_hal_rx_buf, sizeof(g_hal_rx_buf));
         mc_wifi_rt_poll(2010u);

@@ -8,6 +8,8 @@ __attribute__((weak))
 extern i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
                         u8 *tx_out, u32 *tx_len_out, u8 *app_out, u32 *app_len_out, u32 *app_sock_out);
 
+extern void hal_rng_fill(u8 *out, u32 len) __attribute__((weak));
+
 static const u8 k_eth_bcast[6]   = { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
 static const u8 k_dhcp_magic[4]  = { 0x63u, 0x82u, 0x53u, 0x63u };
 
@@ -21,6 +23,36 @@ u32 mc_ip_checksum(const u8 *buf, u32 len) {
     if (len != 0u) sum += (u32)buf[0] << 8;
     while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
     return (~sum) & 0xFFFFu;
+}
+
+/* Unpredictable identifiers for request/response protocols without authentication.
+ * The counter mix is only for unit tests that link no RNG. */
+u32 mc_net_rand32(void) {
+    void (*rng)(u8 *, u32) = (void (*)(u8 *, u32))mc_weak_ptr(hal_rng_fill);
+    static u32 s_ctr;
+    u32 r = 0u;
+    if (rng) {
+        rng((u8 *)&r, sizeof(r));
+        return r;
+    }
+    s_ctr += 0x9E3779B9u;
+    r = s_ctr ^ (s_ctr >> 15);
+    return r ^ (r << 7);
+}
+
+static u16 nip_ephemeral_port(void) {
+    return (u16)(0xC000u | (mc_net_rand32() & 0x3FFFu));
+}
+
+/* DNS question section: servers may change letter case but nothing else. */
+static u32 nip_dns_qhash(const u8 *q, u32 len) {
+    u32 h = 2166136261u;
+    for (u32 i = 0u; i < len; i++) {
+        u8 c = q[i];
+        if (c >= (u8)'A' && c <= (u8)'Z') c = (u8)(c + 32u);
+        h = (h ^ c) * 16777619u;
+    }
+    return h;
 }
 
 static inline u32 bswap32(u32 x) {
@@ -180,7 +212,7 @@ u32 mc_net_build_dhcp(NetState *net, u32 msg_type, u8 *eth_out) {
 u32 mc_net_build_dns_to(NetState *net, u32 dns_ip_nbo, const u8 *host, u32 host_len, u8 *eth_out) {
     u8 dns[128];
     memset(dns, 0, sizeof(dns));
-    net->dns_xid++;
+    net->dns_xid = (u16)mc_net_rand32();
     mc_wr_be16(dns + 0u, net->dns_xid);
     dns[2] = 1u; dns[5] = 1u;
 
@@ -208,7 +240,10 @@ u32 mc_net_build_dns_to(NetState *net, u32 dns_ip_nbo, const u8 *host, u32 host_
     if (dst_dns == 0u) dst_dns = 0x08080808u;
 
     net->dns_status = 1u;
-    return mc_net_build_udp(net, 0, dst_dns, 53001u, (u32)UDP_PORT_DNS,
+    net->dns_sport  = nip_ephemeral_port();
+    net->dns_srv    = dst_dns;
+    net->dns_qhash  = nip_dns_qhash(dns + 12u, (u32)(wptr - dns) - 12u);
+    return mc_net_build_udp(net, 0, dst_dns, net->dns_sport, (u32)UDP_PORT_DNS,
                             dns, (u32)(wptr - dns), eth_out);
 }
 
@@ -220,7 +255,14 @@ u32 mc_net_build_sntp(NetState *net, u32 server_ip_nbo, u8 *eth_out) {
     u8 ntp[48];
     memset(ntp, 0, sizeof(ntp));
     ntp[0] = 0x23u;
-    return mc_net_build_udp(net, 0, server_ip_nbo, 12301u, (u32)UDP_PORT_SNTP,
+    /* RFC 4330: the server copies our transmit timestamp into "originate". We do not need
+     * it as a time, so send a random cookie there. */
+    net->sntp_cookie[0] = mc_net_rand32();
+    net->sntp_cookie[1] = mc_net_rand32();
+    memcpy(ntp + 40u, net->sntp_cookie, 8u);
+    net->sntp_srv   = server_ip_nbo;
+    net->sntp_sport = nip_ephemeral_port();
+    return mc_net_build_udp(net, 0, server_ip_nbo, net->sntp_sport, (u32)UDP_PORT_SNTP,
                             ntp, sizeof(ntp), eth_out);
 }
 
@@ -397,6 +439,18 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
 
         if (sport == (u16)UDP_PORT_DNS) {
             if (len < 42u + 12u || mc_rd_be16(eth + 42u) != net->dns_xid) return 0;
+            /* Only the answer to the one pending query, from the server it was sent to */
+            if (net->dns_status != 1u || src_ip != net->dns_srv || dport != net->dns_sport ||
+                (eth[44] & 0x80u) == 0u) return 0;
+            u16 qdcnt = mc_rd_be16(eth + 46u);
+            if (qdcnt == 1u) {
+                u32 qend = 54u;
+                while (qend < len && eth[qend] != 0u) qend += 1u + (u32)eth[qend];
+                qend += 5u; /* root label + QTYPE + QCLASS */
+                if (qend > len || nip_dns_qhash(eth + 54u, qend - 54u) != net->dns_qhash) return 0;
+            } else if (qdcnt != 0u || (eth[45] & 0x0Fu) == 0u) {
+                return 0; /* only an error reply may omit the question */
+            }
             if ((eth[45] & 0x0Fu) != 0u) {
                 /* DNS error RCODE (NXDOMAIN/SERVFAIL/REFUSED) -> fast-fail */
                 net->dns_status = 3u;
@@ -444,8 +498,13 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
 
         if (sport == (u16)UDP_PORT_SNTP) {
             if (len < 42u + 48u) return 0;
+            /* Mode 4 (server), a real stratum, and an echo of our request's cookie */
+            if (net->sntp_srv == 0u || src_ip != net->sntp_srv || dport != net->sntp_sport ||
+                (eth[42] & 0x07u) != 4u || eth[43] == 0u || eth[43] > 15u ||
+                memcmp(eth + 66u, net->sntp_cookie, 8u) != 0) return 0;
             u32 ntp_sec = mc_rd_be32(eth + 82u);
-            if (ntp_sec <= (u32)SNTP_EPOCH_OFFSET) return 0;
+            if (ntp_sec < (u32)SNTP_EPOCH_OFFSET + SNTP_MIN_UNIX_SEC) return 0;
+            net->sntp_srv    = 0u;
             net->sntp_epoch  = ntp_sec - (u32)SNTP_EPOCH_OFFSET;
             net->sntp_status = 1u;
             return 3;
