@@ -140,7 +140,7 @@ static WifiBssidBan g_wifi_ban[4];
 static u32          g_wifi_scan_pass;
 
 #if !defined(ROLE_COMPANION)
-/* Dual-Broker MQTT Observer FSM (0=meshcoretel.ru, 1=nw.ommesh.ru) + per-broker ARQ + 8-slot LoRa queue */
+/* Dual-Broker MQTT Observer FSM (0=meshcoretel.ru, 1=nw.ommesh.ru) + per-broker ARQ + bounded LoRa queue */
 #define MQTT_IDX_MESHCORETEL  0u
 #define MQTT_IDX_OMMESH       1u
 #define MQTT_BROKER_MAX       2u
@@ -148,7 +148,13 @@ static u32          g_wifi_scan_pass;
 #define MQTT_BIT_MESHCORETEL  0x01u
 #define MQTT_BIT_OMMESH       0x08u
 
+#define MQTT_PACKET_QUEUE_CAP   32u
+#define MQTT_PACKET_QUEUE_MASK  (MQTT_PACKET_QUEUE_CAP - 1u)
 #define MQTT_PACKET_MAX_AGE_MS 30000u
+
+_Static_assert(MQTT_PACKET_QUEUE_CAP > 0u &&
+               (MQTT_PACKET_QUEUE_CAP & MQTT_PACKET_QUEUE_MASK) == 0u,
+               "MQTT packet queue capacity must be a power of two");
 typedef struct {
     u32 ms;
     u32 st;
@@ -197,7 +203,7 @@ typedef struct {
 } MqttQueueSlot;
 
 static u32           g_mqtt_q_tail;
-static MqttQueueSlot g_mqtt_q[8];
+static MqttQueueSlot g_mqtt_q[MQTT_PACKET_QUEUE_CAP];
 
 static u8  g_wifi_cid_buf[32];
 static u8  g_wifi_usr_buf[72];
@@ -878,7 +884,7 @@ i32 mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta) {
     u32 mf = wrt_mqtt_flags();
     if ((mf & 0x02u) == 0u) return 0;
     if ((rx_meta & (1u << 16)) != 0u && (mf & 0x04u) == 0u) return 0;
-    u32 slot_idx = g_mqtt_q_tail & 7u;
+    u32 slot_idx = g_mqtt_q_tail & MQTT_PACKET_QUEUE_MASK;
     g_mqtt_q[slot_idx].len  = (u16)raw_len;
     g_mqtt_q[slot_idx].meta = rx_meta;
     g_mqtt_q[slot_idx].queued_ms = g_wifi_last_now_ms;
@@ -1206,11 +1212,11 @@ static void wrt_mqtt_poll_one(u32 idx, const NodeState *node, u32 dst_ip, u32 no
 
     /* Drain at most one fresh report per poll (paced >= 40ms). Packet
      * timestamps are generated at publish, so don't backfill stale reports. */
-    if ((u32)(g_mqtt_q_tail - b->q_head) > 8u) {
-        b->q_head = g_mqtt_q_tail - 8u;
+    if ((u32)(g_mqtt_q_tail - b->q_head) > MQTT_PACKET_QUEUE_CAP) {
+        b->q_head = g_mqtt_q_tail - MQTT_PACKET_QUEUE_CAP;
     }
     while (b->q_head != g_mqtt_q_tail) {
-        const MqttQueueSlot *slot = &g_mqtt_q[b->q_head & 7u];
+        const MqttQueueSlot *slot = &g_mqtt_q[b->q_head & MQTT_PACKET_QUEUE_MASK];
         if ((u32)(now_ms - slot->queued_ms) >= MQTT_PACKET_MAX_AGE_MS) {
             b->q_head++;
             continue;
