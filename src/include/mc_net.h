@@ -85,7 +85,11 @@ typedef struct {
     u8  mgmt_rx_pn_set; /* +487: 1 if mgmt_rx_pn initialized */
     u8  mgmt_rx_pn[6];  /* +488: 802.11w unicast protected mgmt RX PN */
     u8  pmk_ready;      /* +494: 1 if PMK already computed for current pwd/ssid */
-    u8  _pad_mid[17];   /* +495..511 */
+    u8  gtk_pn_set;     /* +495: 1 if rx_pn_gtk holds the last group packet number */
+    u8  rx_pn_gtk[6];   /* +496: group RX PN/TSC (6B LE) of the installed GTK */
+    u8  eapol_cnt_set;  /* +502: 1 if eapol_rx_cnt is valid */
+    u8  eapol_rx_cnt[8];/* +503: replay counter of the last authentic EAPOL-Key frame */
+    u8  _pad_mid[1];    /* +511 */
     WifiSaeCtx sae;     /* +512..895 (384B) */
 } WifiMacState;
 

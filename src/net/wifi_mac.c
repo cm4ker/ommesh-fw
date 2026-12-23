@@ -185,6 +185,8 @@ void mc_wifi_reset_sta_keys(WifiMacState *st) {
     memset(st->rx_pn_tid, 0, sizeof(st->rx_pn_tid));
     memset(st->mgmt_rx_pn, 0, sizeof(st->mgmt_rx_pn));
     st->mgmt_rx_pn_set = 0u;
+    st->gtk_pn_set     = 0u;
+    st->eapol_cnt_set  = 0u;
     st->igtk_id        = 0u;
     st->sae_state      = (st->ap_akm == (u8)WIFI_AKM_WPA3_SAE) ? 1u : 0u;
     memset(&st->sae, 0, sizeof(st->sae));
@@ -203,6 +205,13 @@ extern u32 g_rptr_wifi_wpa3 __attribute__((weak));
 static u32 wmac_wpa3_only(void) {
     const u32 *p = (const u32 *)mc_weak_ptr((void *)&g_rptr_wifi_wpa3);
     return (p && *p != 0u) ? 1u : 0u;
+}
+
+/* The packet number starts over only with a new key: installing the same one again would let
+ * recorded group frames in. */
+static void wmac_install_gtk(WifiMacState *st, const u8 *gtk16) {
+    if (!(st->flags & WIFI_FLG_GTK_VALID) || memcmp(st->gtk, gtk16, 16u) != 0) st->gtk_pn_set = 0u;
+    memcpy(st->gtk, gtk16, 16u);
 }
 
 static u32 wmac_match_ssid(const u8 *frame, u32 len, const u8 *ssid, u32 ssid_len) {
@@ -563,8 +572,14 @@ i32 mc_wifi_unwrap_data(WifiMacState *st, const u8 *frame, u32 len, u8 *out_eth,
 
         if (is_mcast) {
             if (!(st->flags & WIFI_FLG_GTK_VALID)) return -1;
-            if (st->mode == (u8)WIFI_MODE_STA &&
-                st->ap_group_cipher == (u8)WIFI_CIPHER_TKIP) {
+            if (blen < 8u) return -1;
+            const u8 *iv = frame + hlen;
+            u32 tkip = (st->mode == (u8)WIFI_MODE_STA && st->ap_group_cipher == (u8)WIFI_CIPHER_TKIP) ? 1u : 0u;
+            pn6[0] = tkip ? iv[2] : iv[0];      /* TKIP: TSC1, seed, TSC0; CCMP: PN0, PN1 */
+            pn6[1] = tkip ? iv[0] : iv[1];
+            memcpy(pn6 + 2u, iv + 4u, 4u);
+            if (st->gtk_pn_set && !wmac_pn_gt(pn6, st->rx_pn_gtk)) return -1; /* group replay */
+            if (tkip) {
                 d = mc_tkip_decrypt(st->gtk, st->gtk_mic, frame, frame + hlen, blen, dec_buf);
             } else {
                 d = mc_ccmp_decrypt(st->gtk, frame, frame + hlen, blen, dec_buf);
@@ -579,7 +594,10 @@ i32 mc_wifi_unwrap_data(WifiMacState *st, const u8 *frame, u32 len, u8 *out_eth,
             d = mc_ccmp_decrypt(st->ptk + 32u, frame, frame + hlen, blen, dec_buf);
         }
         if (d < 0) return -1;
-        if (!is_mcast) {
+        if (is_mcast) {
+            memcpy(st->rx_pn_gtk, pn6, 6u);
+            st->gtk_pn_set = 1u;
+        } else {
             memcpy(st->rx_pn_tid[tid], pn6, 6u);
             if (tid == 0u) memcpy(st->rx_pn, pn6, 6u);
         }
@@ -911,6 +929,9 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
                 if ((st->ap_caps & WIFI_APCAP_PMF_ON) && (st->flags & WIFI_FLG_PTK_VALID)) {
                     return 0;
                 }
+                /* A forged Deauth during SAE would restart the slow key computation again and
+                 * again. A real refusal comes as an authentication status, or the timer retries. */
+                if (st->state == (u8)WIFI_ST_AUTH && st->ap_akm == (u8)WIFI_AKM_WPA3_SAE) return 0;
                 reason = mc_rd_le16(frame + 24u);
             }
             st->last_status = (u16)(0x8000u | reason);
@@ -1090,6 +1111,14 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
     memset(ep + 81u, 0, 16u);
     wmac_eapol_mic(st, st->ptk, ep, mic_len, calc);
     if (!wmac_ct_eq16(calc, saved_mic)) return 0;
+    if (st->eapol_cnt_set) {
+        /* An old M3 or group message must not bring an old key back. The same M3 again is fine:
+         * the AP missed our M4, and the keys are not reinstalled. */
+        i32 cmp = memcmp(ep + 9u, st->eapol_rx_cnt, 8u);
+        if (cmp < 0 || (cmp == 0 && !is_pairwise)) return 0;
+    }
+    memcpy(st->eapol_rx_cnt, ep + 9u, 8u);
+    st->eapol_cnt_set = 1u;
     memcpy(st->replay_cnt, ep + 9u, 8u);
 
     u16 kdlen = mc_rd_be16(ep + 97u);
@@ -1100,7 +1129,7 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
         if (st->ap_caps & WIFI_APCAP_WPA1) {
             /* WPA1 Group Key M1 carries raw GTK directly (16B CCMP or 32B TKIP) */
             if (!is_pairwise && kd_plain_len >= 16u) {
-                memcpy(st->gtk, gtk_kd, 16u);
+                wmac_install_gtk(st, gtk_kd);
                 if (kd_plain_len >= 32u && st->ap_group_cipher == (u8)WIFI_CIPHER_TKIP) {
                     memcpy(st->gtk_mic, gtk_kd + 16u, 16u);
                 }
@@ -1114,7 +1143,7 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
                 if (tag == 0xDDu && tlen >= 22u && pos + 24u <= kd_plain_len &&
                     gtk_kd[pos + 2u] == 0x00u && gtk_kd[pos + 3u] == 0x0Fu &&
                     gtk_kd[pos + 4u] == 0xACu && gtk_kd[pos + 5u] == 0x01u) {
-                    memcpy(st->gtk, gtk_kd + pos + 8u, 16u);
+                    wmac_install_gtk(st, gtk_kd + pos + 8u);
                     if (tlen >= 38u && pos + 40u <= kd_plain_len) {
                         /* 32-byte TKIP GTK: bytes 16..31 = Auth TX/RX Michael MIC keys */
                         memcpy(st->gtk_mic, gtk_kd + pos + 24u, 16u);

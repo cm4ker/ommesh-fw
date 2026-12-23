@@ -3586,6 +3586,8 @@ static void test_wifi_realworld_compat(void) {
         CHECK_EQ(eth_l, 28u, "MixedAP: decrypted eth len == 14 + 14");
         CHECK(eth[12] == 0x08u && eth[13] == 0x06u, "MixedAP: decrypted ARP ethertype");
         CHECK_MEM(eth + 14u, "TKIP-ARP-TEST!", 14, "MixedAP: broadcast TKIP payload exact");
+        CHECK_EQ((u32)mc_wifi_handle_rx(sta, tkip_bcast, sizeof(tkip_bcast), tx, &tx_l, eth, &eth_l), 0u,
+                 "M28: replayed group frame rejected");
 
         /* Retransmitted M3 in WIFI_ST_CONNECTED -> STA stays CONNECTED and sends plaintext M4 */
         tx_l = 0u;
@@ -3593,6 +3595,8 @@ static void test_wifi_realworld_compat(void) {
         CHECK_EQ((u32)ev, 3u, "MixedAP: retransmitted M3 answered");
         CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "MixedAP: stays CONNECTED after re-M3");
         CHECK(tx_l >= 131u && !(tx[1] & WLAN_FC1_PROTECTED), "MixedAP: re-M3 reply M4 is unencrypted");
+        CHECK_EQ((u32)mc_wifi_handle_rx(sta, tkip_bcast, sizeof(tkip_bcast), tx, &tx_l, eth, &eth_l), 0u,
+                 "M28: re-M3 with the same GTK does not reopen group replay");
         t_pass("WPA/WPA2 Mixed (TKIP GTK RX) + 168B M3 + Bridged SA + Padding + Re-M3");
     }
 
