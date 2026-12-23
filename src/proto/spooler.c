@@ -665,8 +665,28 @@ u32 mc_spool_acl_find(const SpoolServer *srv, u8 src_hash, u32 start_idx) {
     return MCSP_ACL_MAX;
 }
 
+static u32 spool_is_blank(const SpoolServer *srv, u32 addr, u32 len) {
+    u8 buf[64];
+    while (len > 0u) {
+        u32 n = (len < (u32)sizeof(buf)) ? len : (u32)sizeof(buf);
+        if (!srv->fl.read(srv->fl.ctx, addr, buf, n)) return 0u;
+        for (u32 i = 0u; i < n; i++) {
+            if (buf[i] != 0xFFu) return 0u;
+        }
+        addr += n;
+        len  -= n;
+    }
+    return 1u;
+}
+
 static u32 zone_prepare_write(SpoolServer *srv, u32 z_idx, u32 rec_sz, u32 *out_addr) {
     SpoolZone *z = &srv->zones[z_idx];
+    /* A record cut off by a power loss leaves programmed bytes behind the last good record.
+     * Writing over them would damage the new record and hide the rest of the sector. */
+    if (z->wr_off + rec_sz <= SPOOL_SECTOR_SIZE &&
+        !spool_is_blank(srv, z->base_addr + z->wr_sector * SPOOL_SECTOR_SIZE + z->wr_off, rec_sz)) {
+        z->wr_off = SPOOL_SECTOR_SIZE;
+    }
     if (z->wr_off + rec_sz > SPOOL_SECTOR_SIZE) {
         u32 next_sec = z->wr_sector + 1u;
         if (next_sec >= z->sector_count) next_sec = 0u;

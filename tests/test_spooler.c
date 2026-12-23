@@ -1397,8 +1397,33 @@ static void test_m23_replay_does_not_fill_archive(void) {
     t_pass("M23_replay_does_not_fill_archive");
 }
 
+/* M24: a record cut off by a power loss must not damage the ones written after it. */
+static void test_m24_write_after_torn_record(void) {
+    CHECK_EQ(mount_fresh_spooler(0x2400u, 1u), 1u, "m24_mount");
+    Packet p;
+    build_dm_pkt(&g_alice, &g_comp, 1765900000u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"rec-0", 5u, &p);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765900000u, 2u), 1u, "m24_rec0");
+    build_dm_pkt(&g_alice, &g_comp, 1765900001u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"torn!", 5u, &p);
+    g_mflash.fail_write_countdown = 3u;     /* header and payload written, magic lost */
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765900001u, 2u), 0u, "m24_torn");
+    SpoolFlashOps ops = mf_ops();
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u,
+                                   0x2400u, 2u), 1u, "m24_power_back");
+    for (u32 i = 0u; i < 5u; i++) {
+        u8 txt[5] = { 'n', 'e', 'w', '-', (u8)('0' + i) };
+        build_dm_pkt(&g_alice, &g_comp, 1765900010u + i, MC_TXT_TYPE_PLAIN, 0u, txt, 5u, &p);
+        CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765900010u + i, 2u), 2u + i, "m24_new");
+    }
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u,
+                                   0x2400u, 3u), 1u, "m24_remount");
+    CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_DM].live_count, 6u, "m24_all_good_records_live");
+    CHECK_EQ(g_spool_server.next_seq, 7u, "m24_next_seq");
+    t_pass("M24_write_after_torn_record");
+}
+
 int test_main(void) {
     t_puts("=== MCSP v2.2 Spooler Acceptance Suite (T01..T16) ===\n");
+    test_m24_write_after_torn_record();
     test_m23_replay_does_not_fill_archive();
     make_node(&g_alice,   0x11u, MC_ADV_TYPE_CHAT);
     make_node(&g_bob,     0x44u, MC_ADV_TYPE_CHAT);
