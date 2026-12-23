@@ -306,7 +306,8 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             ]))
             arch_suites.append(("flashops-error", "arm-flashops-error", arch, [
                 *crt, "src/proto/storage_fs.c", "src/app/app_common.c",
-                "arch/arm/hal/nvmc_rng.S", "tests/test_arm_flashops.c",
+                "arch/arm/hal/nvmc_rng.S", "src/core/rng_pool.c", _rel_mod(arch, "crypto", "sha256"),
+                "tests/test_arm_flashops.c",
             ]))
         if arch == "rv32":
             arch_suites.append(("ble-ll", "rv32-ble-ll", arch, [

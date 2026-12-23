@@ -386,6 +386,10 @@ typedef struct {
 
 _Static_assert(sizeof(OtaPolicy) == 24, "OtaPolicy size");
 
+/* Entropy pool behind hal_rng_fill (rng_pool.c) */
+void mc_rng_pool_stir(const u8 *data, u32 len);
+void mc_rng_pool_extract(u8 *dst, u32 len, u32 extra);
+
 /* Shared secret with a known peer, cached (repeater_admin.c; absent on the companion) */
 u32 mc_rptr_peer_secret(const NodeState *node, const u8 *peer_pub32, u8 *secret32) __attribute__((weak));
 

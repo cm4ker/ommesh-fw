@@ -74,6 +74,8 @@ hal_rng_fill:
     push    {r4-r8, lr}
     mov     r4, r0                  /* buf */
     mov     r5, r1                  /* len */
+    mov     r8, r0
+    mov     r7, r1
     cmp     r5, #0
     beq     .Lrng_done
 
@@ -107,18 +109,19 @@ hal_rng_fill:
     cmp     r0, #500
     blo     1b
 3:
-    /* Fallback deterministic mix if pool starved (never leave buffer zeroed!) */
+    /* SoftDevice cannot deliver: take the chunk from our own pool, which is fed by every
+     * earlier hardware output. It must never be guessable from the uptime alone. */
     bl      hal_millis
-    eor     r8, r0, #0xA5
-4:  eor     r8, r8, r8, lsl #13
-    eor     r8, r8, r8, lsr #17
-    eor     r8, r8, r8, lsl #5
-    strb    r8, [r4], #1
-    subs    r5, r5, #1
-    subs    r6, r6, #1
-    bne     4b
-    b       .Lrng_sd_chunk
+    mov     r2, r0
+    mov     r0, r4
+    mov     r1, r6
+    bl      mc_rng_pool_extract
+    b       5f
 2:
+    mov     r0, r4
+    mov     r1, r6
+    bl      mc_rng_pool_stir
+5:
     add     r4, r4, r6
     subs    r5, r5, r6
     b       .Lrng_sd_chunk
@@ -150,6 +153,9 @@ hal_rng_fill:
 
     movs    r0, #1
     str     r0, [r6, #RNG_TASKS_STOP]
+    mov     r0, r8
+    mov     r1, r7
+    bl      mc_rng_pool_stir
 
 .Lrng_done:
     pop     {r4-r8, pc}

@@ -450,7 +450,22 @@ static void test_peer_secret_cache(void) {
     t_pass("sec_m22_peer_secret_cache");
 }
 
+/* R2: when the hardware generator fails, output must come from the pool, not from the clock. */
+static void test_rng_pool(void) {
+    u8 a[48], b[48], c[48];
+    mc_rng_pool_stir((const u8 *)"hardware bytes", 14u);
+    mc_rng_pool_extract(a, sizeof(a), 12345u);
+    mc_rng_pool_extract(b, sizeof(b), 12345u);          /* the same clock value */
+    SEC_CHECK(memcmp(a, b, 16u) != 0, "r2_no_repeat_at_same_time");
+    SEC_CHECK(memcmp(a, a + 16u, 16u) != 0 && memcmp(a, a + 32u, 16u) != 0, "r2_blocks_differ");
+    mc_rng_pool_stir((const u8 *)"more", 4u);
+    mc_rng_pool_extract(c, sizeof(c), 12345u);
+    SEC_CHECK(memcmp(c, a, 16u) != 0 && memcmp(c, b, 16u) != 0, "r2_stir_changes_output");
+    t_pass("sec_r2_rng_pool");
+}
+
 void test_security_fixes(void) {
+    test_rng_pool();
     test_peer_secret_cache();
     test_req_replay();
     test_login_lockout_spares_admin();
