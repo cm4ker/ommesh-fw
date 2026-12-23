@@ -717,6 +717,8 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         if (src == g_ota_sess_src) {
             g_ota_sess_ms = ota_now_ms();
         } else if (src != (u8)OTA_SRC_SERIAL &&
+                   /* the node's own background download never keeps its owner waiting */
+                   !(g_ota_sess_src == (u8)OTA_SRC_PULL && req_type != (u8)REQ_TYPE_OTA_DATA) &&
                    (ota_now_ms() - g_ota_sess_ms) < (u32)OTA_SRC_IDLE_MS) {
             if (req_type == (u8)REQ_TYPE_OTA_DATA || out_cap < 3u) return 0u;
             out[0] = (u8)OTA_ERR_BUSY; out[1] = 0u; out[2] = 0u;

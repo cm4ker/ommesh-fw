@@ -525,7 +525,8 @@ static i32 fwp_loader_feed(void *ota_sess, u32 offset, const u8 *piece, u32 piec
             memcpy(req + 5u, ld->head + off, plen);
             u32 rlen = fwp_ota_req(ota_sess, (u8)REQ_TYPE_OTA_MANIFEST, req, 5u + plen, rsp, sizeof(rsp));
             if (rlen < 1u || rsp[0] != (u8)OTA_ERR_OK) {
-                fwp_set_status("release refused (bad sig)");
+                fwp_set_status(rlen >= 1u && rsp[0] == (u8)OTA_ERR_BUSY ? "another update is running"
+                                                                        : "release refused (bad sig)");
                 return -1;
             }
         }
