@@ -198,6 +198,13 @@ void mc_wifi_derive_ptk(WifiMacState *st) {
 /* ============================================================================
  * Beacon / ProbeResp Full IE Parser & Dynamic AP Security/Rate Selection
  * ============================================================================ */
+extern u32 g_rptr_wifi_wpa3 __attribute__((weak));
+
+static u32 wmac_wpa3_only(void) {
+    const u32 *p = (const u32 *)mc_weak_ptr((void *)&g_rptr_wifi_wpa3);
+    return (p && *p != 0u) ? 1u : 0u;
+}
+
 static u32 wmac_match_ssid(const u8 *frame, u32 len, const u8 *ssid, u32 ssid_len) {
     if (len < 38u || ssid_len == 0u) return 0u;
     /* Fast path: Tag 0 is first IE per 802.11 */
@@ -319,7 +326,9 @@ u32 mc_wifi_parse_beacon_ies(const u8 *frame, u32 len, u8 *out_ch, u8 *out_group
     u8 akm = (u8)WIFI_AKM_OPEN;
     if (has_rsn) {
         grp = (rsn_grp == (u8)WIFI_CIPHER_TKIP) ? (u8)WIFI_CIPHER_TKIP : (u8)WIFI_CIPHER_CCMP;
-        if ((rsn_akm_mask & 0x01u) && !(caps & WIFI_APCAP_PMF_REQ)) {
+        if ((rsn_akm_mask & 0x04u) && wmac_wpa3_only()) {
+            akm = (u8)WIFI_AKM_WPA3_SAE;
+        } else if ((rsn_akm_mask & 0x01u) && !(caps & WIFI_APCAP_PMF_REQ)) {
             akm = (u8)WIFI_AKM_WPA2_PSK;
         } else if (rsn_akm_mask & 0x02u) {
             akm = (u8)WIFI_AKM_WPA2_SHA256;
@@ -348,8 +357,10 @@ u32 mc_wifi_parse_beacon_ies(const u8 *frame, u32 len, u8 *out_ch, u8 *out_group
 }
 
 /* With a password configured an open network of the same name is not ours: joining it
- * would hand all traffic to whoever put it up. */
+ * would hand all traffic to whoever put it up. With "wifi.wpa3 on" a WPA2 network is not ours
+ * either: a fake one would collect a handshake good for guessing the password offline. */
 u32 mc_wifi_akm_allowed(const WifiMacState *st, u8 akm) {
+    if (st->pwd_len != 0u && wmac_wpa3_only()) return (akm == (u8)WIFI_AKM_WPA3_SAE) ? 1u : 0u;
     return (st->pwd_len == 0u || akm != (u8)WIFI_AKM_OPEN) ? 1u : 0u;
 }
 

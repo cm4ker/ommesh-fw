@@ -404,6 +404,18 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, g_rptr_wifi_ps ? "OK - wifi.ps on" : "OK - wifi.ps off");
         return pos;
     }
+    if (mc_str_eq(cmd, len, "get wifi.wpa3")) {
+        mc_buf_puts(resp, cap, &pos, g_rptr_wifi_wpa3 ? "> on" : "> off");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "set wifi.wpa3 on") || mc_str_eq(cmd, len, "set wifi.wpa3 off")) {
+        g_rptr_wifi_wpa3 = mc_str_eq(cmd, len, "set wifi.wpa3 on") ? 1u : 0u;
+        cp->prefs_dirty = 1u;
+        mc_buf_puts(resp, cap, &pos, g_rptr_wifi_wpa3
+                    ? "OK - only WPA3 networks are joined from the next connection"
+                    : "OK - WPA2 and WPA3 networks are joined");
+        return pos;
+    }
     if (mc_str_eq(cmd, len, "get wifi.status")) {
         u32 (*get_ip)(void)  = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_ip);
         i32 (*get_err)(void) = (i32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_init_err);

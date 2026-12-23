@@ -506,6 +506,8 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             g_rptr_wifi_en = parse_scaled(v, 1u);
         } else if ((v = match_pfx(p, "wifi_ps=")) != 0) {
             g_rptr_wifi_ps = parse_scaled(v, 1u) ? 1u : 0u;
+        } else if ((v = match_pfx(p, "wifi_wpa3=")) != 0) {
+            g_rptr_wifi_wpa3 = parse_scaled(v, 1u) ? 1u : 0u;
         } else if ((v = match_pfx(p, "ble_enabled=")) != 0) {
             g_rptr_ble_en = parse_scaled(v, 1u) ? 1u : 0u;
         } else if ((v = match_pfx(p, "fw_mode=")) != 0 || (v = match_pfx(p, "fw_auto=")) != 0) {
@@ -975,6 +977,7 @@ static void comp_init_ota_policy(u8 board_id) {
     mc_cli_prefs_ensure_init();
     g_rptr_wifi_en = 1u;
     g_rptr_wifi_ps = 1u;
+    g_rptr_wifi_wpa3 = 0u;
     g_rptr_ble_en  = 1u;
 #if defined(MCFW_DEFAULT_ROOT_EN) && MCFW_DEFAULT_ROOT_EN
     {
@@ -1447,6 +1450,7 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     mc_cli_prefs_ensure_init();
     g_rptr_wifi_en = 1u;
     g_rptr_wifi_ps = 1u;
+    g_rptr_wifi_wpa3 = 0u;
     g_rptr_ble_en  = 1u;
 #if defined(MCFW_DEFAULT_ROOT_EN) && MCFW_DEFAULT_ROOT_EN
     {
@@ -1664,6 +1668,7 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }
     mc_buf_puts(scratch_4k, cap, &pos, "wifi_enabled="); mc_buf_put_u32(scratch_4k, cap, &pos, g_rptr_wifi_en); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    if (g_rptr_wifi_wpa3) mc_buf_puts(scratch_4k, cap, &pos, "wifi_wpa3=1\n");
     mc_buf_puts(scratch_4k, cap, &pos, "wifi_ps="); mc_buf_put_u32(scratch_4k, cap, &pos, g_rptr_wifi_ps ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "ble_enabled="); mc_buf_put_u32(scratch_4k, cap, &pos, g_rptr_ble_en ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "fw_mode="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->fw_mode); mc_buf_putc(scratch_4k, cap, &pos, '\n');

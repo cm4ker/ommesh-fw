@@ -27,6 +27,7 @@ u8  g_rptr_wifi_ssid[36];
 u8  g_rptr_wifi_pwd[68];
 u32 g_rptr_wifi_en;
 u32 g_rptr_wifi_ps = 1u;
+u32 g_rptr_wifi_wpa3;     /* 1 = join WPA3 networks only */
 u32 g_rptr_ble_en;
 u8  g_rptr_mqtt_iata[16];
 u32 g_rptr_mqtt_brokers;
@@ -197,6 +198,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
     CliPrefs *cp = &g_cli_prefs;
     g_rptr_wifi_en      = 1u;
     g_rptr_wifi_ps      = 1u;
+    g_rptr_wifi_wpa3    = 0u;
 #if !MC_HAS_SW_BLE && defined(ROLE_REPEATER)
     g_rptr_ble_en       = 1u;
 #else
@@ -423,6 +425,8 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 g_rptr_wifi_en = parse_scaled(v, 1u);
             } else if ((v = match_pfx(cur, "wifi_ps=")) != NULL) {
                 g_rptr_wifi_ps = parse_scaled(v, 1u) ? 1u : 0u;
+            } else if ((v = match_pfx(cur, "wifi_wpa3=")) != NULL) {
+                g_rptr_wifi_wpa3 = parse_scaled(v, 1u) ? 1u : 0u;
             } else if ((v = match_pfx(cur, "ble_enabled=")) != NULL) {
                 g_rptr_ble_en = parse_scaled(v, 1u) ? 1u : 0u;
             } else if ((v = match_pfx(cur, "mqtt_iata=")) != NULL) {
@@ -775,6 +779,7 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
     kv_str(scratch_4k, cap, &pos, "wifi_pwd", (const char *)g_rptr_wifi_pwd);
     kv_u32(scratch_4k, cap, &pos, "wifi_enabled", g_rptr_wifi_en);
     kv_u32(scratch_4k, cap, &pos, "wifi_ps", g_rptr_wifi_ps ? 1u : 0u);
+    if (g_rptr_wifi_wpa3) kv_u32(scratch_4k, cap, &pos, "wifi_wpa3", 1u);
     kv_u32(scratch_4k, cap, &pos, "ble_enabled", g_rptr_ble_en ? 1u : 0u);
     kv_str(scratch_4k, cap, &pos, "mqtt_iata", (const char *)g_rptr_mqtt_iata);
     kv_u32(scratch_4k, cap, &pos, "mqtt_brokers", g_rptr_mqtt_brokers);

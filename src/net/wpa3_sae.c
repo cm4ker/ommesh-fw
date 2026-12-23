@@ -347,25 +347,36 @@ static u32 sae_derive_pwe_hnp(const u8 *sta_mac6, const u8 *ap_mac6,
     if (pwd_len > 63u) pwd_len = 63u;
     memcpy(msg, pwd, pwd_len);
 
+    /* Always 40 rounds, whatever round succeeds: the time must not depend on the password */
+    u32 found = 0u;
     for (u32 ctr = 1u; ctr <= 40u; ctr++) {
+        if ((ctr & 7u) == 0u) sae_yield();
         msg[pwd_len] = (u8)ctr;
         mc_hmac_sha256(macs, 12u, msg, pwd_len + 1u, pwd_seed, 32u);
         mc_wpa2_kdf_sha256(pwd_seed, 32u, "SAE Hunting and Pecking", p_be, 32u, pwd_val, 32u);
 
-        Fe256 x, rhs, y, y2;
+        Fe256 x, rhs, y, y2, yn;
+        u8 cand[64];
         fe_from_be(pwd_val, &x);
-        if (fe_cmp(&x, &k_p256_p) >= 0) continue;
+        u32 ok = (fe_cmp(&x, &k_p256_p) < 0) ? 1u : 0u;
+        if (!ok) memset(&x, 0, sizeof(x));      /* chance 2^-32 */
         fe_rhs(&x, &rhs);
         fe_sqrt(&rhs, &y);
         fe_sqr(&y, &y2);
-        if (fe_cmp(&y2, &rhs) != 0) continue;
+        u32 diff = 0u;
+        for (u32 i = 0u; i < 8u; i++) diff |= y2.w[i] ^ rhs.w[i];
+        ok &= (diff == 0u) ? 1u : 0u;
 
-        if ((y.w[0] & 1u) != (u32)(pwd_seed[31] & 1u)) fe_neg(&y, &y);
-        fe_to_be(&x, out_pwe64);
-        fe_to_be(&y, out_pwe64 + 32u);
-        return 1u;
+        fe_neg(&y, &yn);
+        u32 flip = 0u - ((y.w[0] ^ (u32)pwd_seed[31]) & 1u);
+        for (u32 i = 0u; i < 8u; i++) y.w[i] ^= (y.w[i] ^ yn.w[i]) & flip;
+        fe_to_be(&x, cand);
+        fe_to_be(&y, cand + 32u);
+        u8 take = (u8)(0u - (ok & (found ^ 1u)));
+        for (u32 i = 0u; i < 64u; i++) out_pwe64[i] = (u8)(out_pwe64[i] ^ ((out_pwe64[i] ^ cand[i]) & take));
+        found |= ok;
     }
-    return 0u;
+    return found;
 }
 
 /* Simplified SWU map onto NIST P-256 (a = -3, z = -10) per IEEE 802.11-2020 */

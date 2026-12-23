@@ -149,6 +149,7 @@ extern u32  mc_tcp_tick(void *net, u32 now_ms, u32 comp_idle_ms, u8 *tx_out);
 extern u32  g_wifi_mqtt_pub_cnt;
 u32         g_rptr_mqtt_brokers = 0x08u;
 u32         g_rptr_wifi_ps      = 0u;
+u32         g_rptr_wifi_wpa3    = 0u;
 static u32  g_test_mqtt_flags = 0x07u;
 u32         mc_cli_get_mqtt_flags(void) { return g_test_mqtt_flags; }
 extern u32  mc_mqtt_format_topic(const u8 *iata, const u8 *pub32, const u8 *leaf, u8 *out, u32 cap);
@@ -3782,6 +3783,43 @@ static void test_wifi_realworld_compat(void) {
         CHECK_EQ((u32)ev, 3u, "PMF-SHA256: protected Deauth decrypted & accepted");
         CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_AUTH, "PMF-SHA256: STA re-auths after valid protected Deauth");
         t_pass("WPA2-PSK-SHA256 (Ver 3 CMAC/KDF256) + 802.11w PMF (IGTK + Protected Deauth)");
+    }
+
+    /* 5b. "wifi.wpa3 on": SAE is chosen in a mixed network and a WPA2-only one is not joined */
+    {
+        static u8 sta[WIFI_STATE_SIZE] ALIGN4;
+        static u8 rx[512] ALIGN4;
+        static u8 tx[512] ALIGN4;
+        static u8 eth[512] ALIGN4;
+        const u8 sta_mac[6] = { 0x02,0x41,0x42,0x43,0x44,0x45 };
+        const u8 bssid[6]   = { 0x02,0xD1,0xD2,0xD3,0xD4,0xD5 };
+        const u8 rates_b[10] = { 0x01,8, 0x82,0x84,0x8B,0x96, 0x0C,0x12,0x18,0x24 };
+        const u8 rsn_mixed[26] = {      /* PSK + SAE, PMF capable */
+            0x30,24, 0x01,0x00, 0x00,0x0F,0xAC,0x04, 0x01,0x00, 0x00,0x0F,0xAC,0x04,
+            0x02,0x00, 0x00,0x0F,0xAC,0x02, 0x00,0x0F,0xAC,0x08, 0x80,0x00
+        };
+        const u8 rsn_psk[22] = {
+            0x30,20, 0x01,0x00, 0x00,0x0F,0xAC,0x04, 0x01,0x00, 0x00,0x0F,0xAC,0x04,
+            0x01,0x00, 0x00,0x0F,0xAC,0x02, 0x00,0x00
+        };
+        u32 tx_l = 0, eth_l = 0;
+        for (u32 only = 0u; only < 2u; only++) {
+            g_rptr_wifi_wpa3 = only;
+            mc_wifi_init(sta, sta_mac, WIFI_MODE_STA, (const u8 *)"MixNet", 6, (const u8 *)"dragonfly2026", 13);
+            u32 bl = t_build_custom_beacon(bssid, "MixNet", 6, 0x0411, rates_b, sizeof(rates_b), NULL, 0,
+                                           rsn_psk, sizeof(rsn_psk), NULL, 0, rx);
+            tx_l = 0;
+            u32 e = (u32)mc_wifi_handle_rx(sta, rx, bl, tx, &tx_l, eth, &eth_l);
+            CHECK_EQ(e, only ? 0u : 3u, "M27: WPA2-only network joined unless wpa3 only");
+            mc_wifi_init(sta, sta_mac, WIFI_MODE_STA, (const u8 *)"MixNet", 6, (const u8 *)"dragonfly2026", 13);
+            bl = t_build_custom_beacon(bssid, "MixNet", 6, 0x0411, rates_b, sizeof(rates_b), NULL, 0,
+                                       rsn_mixed, sizeof(rsn_mixed), NULL, 0, rx);
+            tx_l = 0;
+            CHECK_EQ((u32)mc_wifi_handle_rx(sta, rx, bl, tx, &tx_l, eth, &eth_l), 3u, "M27: mixed network joined");
+            CHECK_EQ((u32)tx[24], only ? 3u : 0u, "M27: SAE used in a mixed network when wpa3 only");
+        }
+        g_rptr_wifi_wpa3 = 0u;
+        t_pass("WPA3-only mode refuses a downgrade to WPA2");
     }
 
     /* 6. WPA3-Personal SAE Group 19 End-to-End: Hunting-and-Pecking + H2E SSWU + Anti-Clogging Token */

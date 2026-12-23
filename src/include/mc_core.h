@@ -397,6 +397,7 @@ extern u8  g_rptr_wifi_ssid[36];
 extern u8  g_rptr_wifi_pwd[68];
 extern u32 g_rptr_wifi_en;
 extern u32 g_rptr_wifi_ps;
+extern u32 g_rptr_wifi_wpa3;
 extern u32 g_rptr_ble_en;
 extern u8  g_rptr_mqtt_iata[16];
 extern u32 g_rptr_mqtt_brokers;
