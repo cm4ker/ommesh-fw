@@ -4728,14 +4728,16 @@ static void test_21_plain_retry_coalescing(void) {
     CHECK_EQ(t_pkt2[PKT_OFF_HEADER] & MC_PH_ROUTE_MASK, MC_ROUTE_FLOOD, "t21_ack_a4_flood");
     CHECK_EQ(rd_le32(t_pkt2 + PKT_OFF_PAYLOAD), ack4, "t21_ack_a4_current");
 
-    /* Fresh attempt 0 with same sender/ts/text must NOT be falsely deduped */
+    /* Attempt 0 again with the same sender/ts/text is byte for byte the first packet (the
+     * encryption is deterministic), so it is a recording: confirmed, but not shown twice */
     cmd[2] = 0u;
     CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 13u, "t21_send_fresh0");
     memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
     memset(t_pkt2, 0, PKT_STRUCT_SIZE);
-    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t21_rx_fresh0");
-    CHECK_EQ(g_msgq_count, 2u, "t21_q_fresh0");
-    CHECK_EQ(g_ui_msg_count, ui_base + 2u, "t21_ui_fresh0");
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t21_rx_replayed0");
+    CHECK_EQ(g_msgq_count, 1u, "t21_q_replayed0");
+    CHECK_EQ(g_ui_msg_count, ui_base + 1u, "t21_ui_replayed0");
+    CHECK_EQ(rd_le32(t_pkt2 + PKT_OFF_PAYLOAD), ack0, "t21_ack_replayed0");
 
     /* Attempt 1 with same ts but different full text (long shared prefix) -> admitted */
     cmd[2] = 1u;
@@ -4744,14 +4746,14 @@ static void test_21_plain_retry_coalescing(void) {
     memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
     memset(t_pkt2, 0, PKT_STRUCT_SIZE);
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t21_rx_long_a1");
-    CHECK_EQ(g_msgq_count, 3u, "t21_q_long_a1");
+    CHECK_EQ(g_msgq_count, 2u, "t21_q_long_a1");
 
     memcpy(cmd + 13, txt_long_b, 32u);
     CHECK_EQ(send_cmd(t_node_a, cmd, 45u), 13u, "t21_send_long_b1");
     memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
     memset(t_pkt2, 0, PKT_STRUCT_SIZE);
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t21_rx_long_b1");
-    CHECK_EQ(g_msgq_count, 4u, "t21_q_long_b1");
+    CHECK_EQ(g_msgq_count, 3u, "t21_q_long_b1");
 
     /* Attempt 1 with same text but new timestamp -> admitted */
     wr_le32(cmd + 3, 1770030011u);
@@ -4760,7 +4762,7 @@ static void test_21_plain_retry_coalescing(void) {
     memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
     memset(t_pkt2, 0, PKT_STRUCT_SIZE);
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t21_rx_newts_a1");
-    CHECK_EQ(g_msgq_count, 5u, "t21_q_newts_a1");
+    CHECK_EQ(g_msgq_count, 4u, "t21_q_newts_a1");
 
     t_pass("normal_companion_plain_text_retry_coalescing");
 }

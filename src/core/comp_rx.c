@@ -617,13 +617,13 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             rx_text_digest(&rc, end, rc.peer_pub32, ack_hash);
             memcpy(plain_key, ack_hash, sizeof(plain_key));
             rc.plain[4] = type_attempt;
-            if (is_retry) {
-                if (type_attempt & 3u) rx_text_digest(&rc, end, rc.peer_pub32, ack_hash);
-                for (u32 i = 0u; i < plain_count; i++) {
-                    if (memcmp(plain_history[i], plain_key, sizeof(plain_key)) != 0) continue;
-                    rx_build_return_pkt(node, pkt, &rc, out_ack_pkt, MC_PT_ACK, ack_hash, 4u, 1u);
-                    return 0u;
-                }
+            if (is_retry && (type_attempt & 3u)) rx_text_digest(&rc, end, rc.peer_pub32, ack_hash);
+            /* Same sender, time and text = the same message, also with attempt number 0: it may
+             * be a recording. Confirm it again, but do not show it twice. */
+            for (u32 i = 0u; i < plain_count; i++) {
+                if (memcmp(plain_history[i], plain_key, sizeof(plain_key)) != 0) continue;
+                rx_build_return_pkt(node, pkt, &rc, out_ack_pkt, MC_PT_ACK, ack_hash, 4u, is_retry);
+                return 0u;
             }
         }
 
