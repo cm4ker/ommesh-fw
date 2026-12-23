@@ -28,6 +28,7 @@ extern void hal_delay_ms(u32 ms)                       __attribute__((weak));
 extern void hal_rng_fill(u8 *out, u32 len)             __attribute__((weak));
 extern void hal_esp_ota_select_slot(u32 slot, u32 st)  __attribute__((weak));
 extern u32  mc_ota_dispatch_active(u8 req, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
+extern u8   g_ota_req_src __attribute__((weak));
 extern u32  mc_mcep_handle_cmd(void *node, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
 extern void mc_timesync_note_set(void *node, u32 trust) __attribute__((weak));
 extern u32  mc_timesync_verify_token(const u8 *tok85, const u8 *server_pub32,
@@ -302,6 +303,11 @@ static const char k_mct_host[]  = "meshcoretel.ru";
 static const char k_mct_cred[]  = "meshcore";
 #endif
 static const char k_hex_upper[] = "0123456789ABCDEF";
+
+static void wrt_ota_set_src(u8 src) {
+    u8 *p = (u8 *)mc_weak_ptr((void *)&g_ota_req_src);
+    if (p) *p = src;
+}
 static const char k_fw_brand[]  = "ommesh-fw";
 static const char k_fw_ver[]    = OMMESH_FW_VER_RS;
 
@@ -1752,6 +1758,7 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem, u32 now_ms) {
                         u32 (*ota_fn)(u8, const u8 *, u32, u8 *, u32) =
                             (u32 (*)(u8, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_ota_dispatch_active);
                         if (ota_fn) {
+                            wrt_ota_set_src((u8)OTA_SRC_TCP);
                             u32 rlen = ota_fn(cmd, g_wifi_comp_rx + 4u, flen - 1u, g_wifi_app_tx + 4u, 255u);
                             if (rlen > 0u) {
                                 u32 tot = rlen + 1u;
@@ -1789,6 +1796,11 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem, u32 now_ms) {
 /* ============================================================================
  * AP HTTP OTA (/update) Streaming Bridge -> mc_ota_dispatch_active
  * ============================================================================ */
+static u32 wrt_ota_http(u8 req, const u8 *in, u32 in_len, u8 *out, u32 cap) {
+    wrt_ota_set_src((u8)OTA_SRC_HTTP);
+    return mc_ota_dispatch_active(req, in, in_len, out, cap);
+}
+
 static void wrt_ap_ota_reset(void) {
     g_apota_st        = 0u;
     g_apota_is_delta  = 0u;
@@ -1803,7 +1815,7 @@ static void wrt_ap_ota_reset(void) {
 static void wrt_ap_ota_abort(void) {
     if (g_apota_st != 0u || g_apota_owner != 0u) {
         u32 (*ota_fn)(u8, const u8 *, u32, u8 *, u32) =
-            (u32 (*)(u8, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_ota_dispatch_active);
+            mc_weak_ptr(mc_ota_dispatch_active) ? wrt_ota_http : NULL;
         if (ota_fn) {
             u8 rsp[8];
             ota_fn((u8)REQ_TYPE_OTA_ABORT, NULL, 0u, rsp, sizeof(rsp));
@@ -1836,7 +1848,7 @@ static u32 wrt_ap_ota_flush_chunk(u32 (*ota_fn)(u8, const u8 *, u32, u8 *, u32))
 
 static u32 wrt_ap_ota_feed(const u8 *chunk, u32 len, u32 content_len, u32 is_done) {
     u32 (*ota_fn)(u8, const u8 *, u32, u8 *, u32) =
-        (u32 (*)(u8, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_ota_dispatch_active);
+        mc_weak_ptr(mc_ota_dispatch_active) ? wrt_ota_http : NULL;
     if (!ota_fn) return 1u; /* minimal unit tests without OTA linked */
 
     if (g_apota_st == 3u) return 0u;

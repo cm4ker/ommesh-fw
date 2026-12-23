@@ -522,6 +522,7 @@ void role_on_cli_line(const u8 *line, u32 len, u32 now_ms) {
 #if MC_HAS_SW_BLE
     /* Raw binary OTA/MCRS/BLE PDUs sent on serial line */
     if (line[0] >= REQ_TYPE_OTA_BEGIN && line[0] <= REQ_TYPE_OTA_MANIFEST) {
+        g_ota_req_src = (u8)OTA_SRC_SERIAL;
         u32 n = mc_ota_handle_req(&g_ota_sess, line[0], line + 1, len - 1u, g_cli_resp, 256u);
         if (n > 0u) hal_serial_write(g_cli_resp, n);
         return;

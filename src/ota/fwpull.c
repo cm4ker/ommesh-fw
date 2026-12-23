@@ -152,6 +152,11 @@ static FwPullState g_fwp;
 /* ============================================================================
  * Board / Transport Capability Helpers
  * ============================================================================ */
+static u32 fwp_ota_req(void *ota_sess, u8 req, const u8 *in, u32 in_len, u8 *out, u32 cap) {
+    g_ota_req_src = (u8)OTA_SRC_PULL;
+    return mc_ota_handle_req(ota_sess, req, in, in_len, out, cap);
+}
+
 static u32 fwp_board_has_rollback(const NodeState *node) {
     const McBoardDesc *bd = mc_board_desc();
     if (bd && (!node || node->board_id == 0u || node->board_id == bd->board_id)) {
@@ -402,7 +407,7 @@ static u32 fwp_build_own_query(const NodeState *node, void *ota_sess, u32 for_lo
                                u32 *out_roots_cnt, u32 *out_slot_cap) {
     if (!node || !ota_sess || !q) return 0u;
     u8 info[72];
-    u32 ilen = mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_INFO, NULL, 0u, info, sizeof(info));
+    u32 ilen = fwp_ota_req(ota_sess, (u8)REQ_TYPE_OTA_INFO, NULL, 0u, info, sizeof(info));
     if (ilen < 26u || info[0] == 0u) return 0u;
 
     u32 slot_cap = mc_rd_le32(info + 1u);
@@ -518,7 +523,7 @@ static i32 fwp_loader_feed(void *ota_sess, u32 offset, const u8 *piece, u32 piec
             mc_wr_le16(req + 2u, (u16)env_len);
             req[4] = (u8)plen;
             memcpy(req + 5u, ld->head + off, plen);
-            u32 rlen = mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_MANIFEST, req, 5u + plen, rsp, sizeof(rsp));
+            u32 rlen = fwp_ota_req(ota_sess, (u8)REQ_TYPE_OTA_MANIFEST, req, 5u + plen, rsp, sizeof(rsp));
             if (rlen < 1u || rsp[0] != (u8)OTA_ERR_OK) {
                 fwp_set_status("release refused (bad sig)");
                 return -1;
@@ -540,7 +545,7 @@ static i32 fwp_loader_feed(void *ota_sess, u32 offset, const u8 *piece, u32 piec
             memcpy(req + 4u, m->image_sha256, 32u);
             mc_wr_le16(req + 36u, (u16)FWSHARE_PIECE_LEN);
             req[38] = 0x00u; /* raw uncompressed full image */
-            rlen = mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_BEGIN, req, 39u, rsp, sizeof(rsp));
+            rlen = fwp_ota_req(ota_sess, (u8)REQ_TYPE_OTA_BEGIN, req, 39u, rsp, sizeof(rsp));
         } else {
             patch_off = env_len + 36u;
             if (patch_off >= ld->file_len) {
@@ -556,7 +561,7 @@ static i32 fwp_loader_feed(void *ota_sess, u32 offset, const u8 *piece, u32 piec
             mc_wr_le32(req + 39u, m->image_len);
             mc_wr_le32(req + 43u, ld->hdr.base_len);
             memcpy(req + 47u, ld->hdr.base_sha256, 32u);
-            rlen = mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_BEGIN, req, 79u, rsp, sizeof(rsp));
+            rlen = fwp_ota_req(ota_sess, (u8)REQ_TYPE_OTA_BEGIN, req, 79u, rsp, sizeof(rsp));
         }
         if (dec_p) *dec_p = OTA_DECISION_NONE;
         if (rlen < 1u || rsp[0] != (u8)OTA_ERR_OK) {
@@ -582,7 +587,7 @@ static i32 fwp_loader_feed(void *ota_sess, u32 offset, const u8 *piece, u32 piec
         }
         mc_wr_le16(req, (u16)idx);
         memcpy(req + 2u, piece, want);
-        mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_DATA, req, 2u + want, rsp, sizeof(rsp));
+        fwp_ota_req(ota_sess, (u8)REQ_TYPE_OTA_DATA, req, 2u + want, rsp, sizeof(rsp));
         if (!mc_ota_has_chunk(ota_sess, g_fwp.owned_session, idx)) {
             fwp_set_status("flash write failed");
             return -1;
@@ -596,7 +601,7 @@ static i32 fwp_loader_feed(void *ota_sess, u32 offset, const u8 *piece, u32 piec
     /* Verify all chunks received via REQ_TYPE_OTA_STATUS */
     u8 sreq[2] = { 0u, 0u };
     u8 srsp[32];
-    u32 slen = mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_STATUS, sreq, 2u, srsp, sizeof(srsp));
+    u32 slen = fwp_ota_req(ota_sess, (u8)REQ_TYPE_OTA_STATUS, sreq, 2u, srsp, sizeof(srsp));
     if (slen >= 5u && srsp[0] == (u8)OTA_ERR_OK &&
         mc_rd_le16(srsp + 1u) == mc_rd_le16(srsp + 3u)) {
         return 0;
@@ -760,7 +765,7 @@ static u32 fwp_build_anon_pkt(const NodeState *node, u32 now_ms, u8 kind,
 static void fwp_abort_owned(void *ota_sess) {
     if (ota_sess && g_fwp.owned_session != 0u && mc_ota_owns_session(ota_sess, g_fwp.owned_session)) {
         u8 rsp[8];
-        mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_ABORT, NULL, 0u, rsp, sizeof(rsp));
+        fwp_ota_req(ota_sess, (u8)REQ_TYPE_OTA_ABORT, NULL, 0u, rsp, sizeof(rsp));
     }
     g_fwp.owned_session = 0u;
     g_fwp.has_resume    = 0u;
@@ -868,7 +873,7 @@ static u32 fwp_do_commit(NodeState *node, void *ota_sess, u32 now_ms) {
     }
     u8 allow_nrb = !fwp_board_has_rollback(node) ? 1u : 0u;
     u8 rsp[8];
-    u32 rlen = mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_COMMIT, &allow_nrb, 1u, rsp, sizeof(rsp));
+    u32 rlen = fwp_ota_req(ota_sess, (u8)REQ_TYPE_OTA_COMMIT, &allow_nrb, 1u, rsp, sizeof(rsp));
     if (rlen >= 1u && rsp[0] == (u8)OTA_ERR_OK) {
         g_fwp.owned_session = 0u;
         g_fwp.has_resume    = 0u;

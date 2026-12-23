@@ -6,6 +6,7 @@
 extern u32  mc_pass_throttle_check(NodeState *node, u32 now_ms, u32 record_fail) __attribute__((weak));
 extern u32  mc_acl_add(const u8 *pub6, u8 perm) __attribute__((weak));
 extern u32  mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
+extern u8   g_ota_req_src __attribute__((weak));
 extern u32  mc_ota_dispatch_active(u8 req_type, const u8 *data, u32 len, u8 *reply, u32 cap) __attribute__((weak));
 extern u32  mc_timeserve_handle_req(NodeState *node, const Packet *pkt, const u8 *secret32,
                                     const u8 *plain, u32 plain_len, Packet *out_reply_pkt) __attribute__((weak));
@@ -757,6 +758,8 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
                 ota_in = &safe_commit;
                 ota_in_len = (ota_in_len > 0u) ? 1u : 0u;
             }
+            u8 *src_p = (u8 *)mc_weak_ptr((void *)&g_ota_req_src);
+            if (src_p) *src_p = (u8)OTA_SRC_LORA;
             u32 n = mc_ota_dispatch_active(req_type, ota_in, ota_in_len, &reply[4], 140u);
             if (n == 0u) {
                 out_reply_pkt->payload_len = 0u;

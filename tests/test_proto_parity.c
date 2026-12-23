@@ -1036,6 +1036,59 @@ static void test_6b_ota_consent_bound_to_image(void) {
     t_pass("ota_consent_bound_to_image");
 }
 
+extern u8  g_ota_req_src;
+extern u32 mc_ota_get_received_cnt(const void *sess);
+static u32 t6_from(u8 src, u8 op, const u8 *in, u32 len) {
+    g_ota_req_src = src;
+    memset(t_out, 0xEE, 8);
+    return mc_ota_handle_req(t_ota_sess, op, in, len, t_out, 64);
+}
+
+/* A host on the network must not disturb an update that runs over another channel. */
+static void test_6c_ota_channel_isolation(void) {
+    ALIGN4 u8 beg[40], dat[68];
+    memset(t_ota_sess, 0, sizeof(t_ota_sess));
+    mc_ota_init(t_ota_sess, &g_ota_vt, t_ota_slot);
+    wr_le32(beg + 0, 128u); memcpy(beg + 4, t_ota_sha, 32); wr_le16(beg + 36, 64u);
+
+    CHECK_EQ(t6_from(OTA_SRC_BLE, REQ_TYPE_OTA_BEGIN, beg, 38), 3u, "t6c_begin");
+    CHECK_EQ(t_out[0], OTA_ERR_OK, "t6c_begin_ok");
+    wr_le16(dat, 0); memcpy(dat + 2, t_ota_img, 64);
+    t6_from(OTA_SRC_BLE, REQ_TYPE_OTA_DATA, dat, 66);
+    CHECK_EQ(mc_ota_get_received_cnt(t_ota_sess), 1u, "t6c_chunk0");
+
+    CHECK_EQ(t6_from(OTA_SRC_TCP, REQ_TYPE_OTA_ABORT, beg, 0), 1u, "t6c_abort_len");
+    CHECK_EQ(t_out[0], OTA_ERR_BUSY, "t6c_abort_refused");
+    CHECK_EQ(t6_from(OTA_SRC_TCP, REQ_TYPE_OTA_BEGIN, beg, 38), 3u, "t6c_begin2_len");
+    CHECK_EQ(t_out[0], OTA_ERR_BUSY, "t6c_begin2_refused");
+    CHECK_EQ(t6_from(OTA_SRC_HTTP, REQ_TYPE_OTA_MANIFEST, t_ota_env, 69), 3u, "t6c_manifest_len");
+    CHECK_EQ(t_out[0], OTA_ERR_BUSY, "t6c_manifest_refused");
+    CHECK_EQ(t6_from(OTA_SRC_LORA, REQ_TYPE_OTA_COMMIT, beg, 0), 1u, "t6c_commit_len");
+    CHECK_EQ(t_out[0], OTA_ERR_BUSY, "t6c_commit_refused");
+    wr_le16(dat, 1); memset(dat + 2, 0x5A, 64);
+    CHECK_EQ(t6_from(OTA_SRC_TCP, REQ_TYPE_OTA_DATA, dat, 66), 0u, "t6c_data_silent");
+    CHECK_EQ(mc_ota_get_received_cnt(t_ota_sess), 1u, "t6c_foreign_chunk_dropped");
+    CHECK(t6_from(OTA_SRC_TCP, REQ_TYPE_OTA_STATUS, beg, 0) >= 6u && t_out[0] == OTA_ERR_OK, "t6c_status_open");
+
+    /* The owner's own channel finishes the update */
+    memcpy(dat + 2, t_ota_img + 64, 64);
+    t6_from(OTA_SRC_BLE, REQ_TYPE_OTA_DATA, dat, 66);
+    CHECK_EQ(t6_from(OTA_SRC_BLE, REQ_TYPE_OTA_COMMIT, beg, 0), 1u, "t6c_commit");
+    CHECK_EQ(t_out[0], OTA_ERR_OK, "t6c_commit_ok");
+
+    /* Serial always takes over: the owner is at the board */
+    memset(t_ota_sess, 0, sizeof(t_ota_sess));
+    mc_ota_init(t_ota_sess, &g_ota_vt, t_ota_slot);
+    t6_from(OTA_SRC_BLE, REQ_TYPE_OTA_BEGIN, beg, 38);
+    t6_from(OTA_SRC_SERIAL, REQ_TYPE_OTA_BEGIN, beg, 38);
+    CHECK_EQ(t_out[0], OTA_ERR_OK, "t6c_serial_takes_over");
+    t6_from(OTA_SRC_BLE, REQ_TYPE_OTA_ABORT, beg, 0);
+    CHECK_EQ(t_out[0], OTA_ERR_BUSY, "t6c_session_now_serial");
+    t6_from(OTA_SRC_SERIAL, REQ_TYPE_OTA_ABORT, beg, 0);
+    CHECK_EQ(t_out[0], OTA_ERR_OK, "t6c_serial_abort");
+    t_pass("ota_channel_isolation");
+}
+
 /* ============================================================================
  * TEST 7: QA Adversarial Edge Cases (40ch, Scope, MCRS, Unique TS, Iter)
  * ============================================================================ */
@@ -5648,6 +5701,7 @@ int test_main(void) {
     test_5_repeater_air_and_pushes();
     test_6_ota_ui_prompt_and_progress();
     test_6b_ota_consent_bound_to_image();
+    test_6c_ota_channel_isolation();
     test_7_qa_adversarial_parity();
     test_8_companion_ota_check_engine();
     test_9_v119_packet1_bugfixes();

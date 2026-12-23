@@ -33,7 +33,7 @@ OTA_ERR_NAMES = {
     4: "no_session", 5: "flash_err", 6: "incomplete", 7: "hash_mismatch",
     8: "bad_image", 9: "base_mismatch", 10: "unsigned", 11: "untrusted",
     12: "wrong_target", 13: "downgrade", 14: "bad_manifest", 15: "not_owner",
-    16: "no_root", 17: "installed", 18: "no_rb_space",
+    16: "no_root", 17: "installed", 18: "no_rb_space", 19: "busy",
 }
 
 UI_MODE_NAMES = {0: "auto", 1: "man", 2: "off"}

@@ -149,6 +149,11 @@ static u8  g_ota_prompt_sha[32];
 static u32 g_ota_prompt_ms;
 static u32 g_ota_prompt_set;
 
+/* Channel isolation: a running session is not touched by requests from other channels */
+u8         g_ota_req_src;
+static u8  g_ota_sess_src;
+static u32 g_ota_sess_ms;
+
 static u32 ota_now_ms(void) {
     u32 (*ms)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_millis);
     return ms ? ms() : 0u;
@@ -691,6 +696,19 @@ static u32 ota_consent_ok(const u8 *sha32) {
 u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap) {
     OtaSession *s = (OtaSession *)sess;
     s->requests++;
+    u8 src = g_ota_req_src;
+    g_ota_req_src = (u8)OTA_SRC_NONE;
+
+    if (s->state == 1u && req_type != (u8)REQ_TYPE_OTA_INFO && req_type != (u8)REQ_TYPE_OTA_STATUS) {
+        if (src == g_ota_sess_src) {
+            g_ota_sess_ms = ota_now_ms();
+        } else if (src != (u8)OTA_SRC_SERIAL &&
+                   (ota_now_ms() - g_ota_sess_ms) < (u32)OTA_SRC_IDLE_MS) {
+            if (req_type == (u8)REQ_TYPE_OTA_DATA || out_cap < 3u) return 0u;
+            out[0] = (u8)OTA_ERR_BUSY; out[1] = 0u; out[2] = 0u;
+            return (req_type == (u8)REQ_TYPE_OTA_MANIFEST || req_type == (u8)REQ_TYPE_OTA_BEGIN) ? 3u : 1u;
+        }
+    }
 
     /* ---- REQ_TYPE_OTA_INFO (0xF5) ---- */
     if (req_type == (u8)REQ_TYPE_OTA_INFO) {
@@ -918,6 +936,8 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
 
         s->state    = 1u;
         s->owner_id = s->session_gen;
+        g_ota_sess_src = src;
+        g_ota_sess_ms  = ota_now_ms();
 
         g_ui_ota_total = size;
         g_ui_ota_done  = 0u;

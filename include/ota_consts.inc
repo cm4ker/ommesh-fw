@@ -8,6 +8,17 @@
 .equ OTA_ERR_NOT_OWNER,      15
 .equ OTA_ERR_NO_ROOT,        16
 .equ OTA_ERR_INSTALLED,      17
+.equ OTA_ERR_BUSY,           19   /* another channel is updating right now */
+
+/* Who sent an OTA request; a running session belongs to the channel that opened it */
+.equ OTA_SRC_NONE,           0
+.equ OTA_SRC_SERIAL,         1    /* physical access: may always take over */
+.equ OTA_SRC_BLE,            2
+.equ OTA_SRC_TCP,            3
+.equ OTA_SRC_HTTP,           4
+.equ OTA_SRC_LORA,           5
+.equ OTA_SRC_PULL,           6
+.equ OTA_SRC_IDLE_MS,        120000   /* silent this long = other channels may take over */
 
 /* --- Release Metadata Struct Offsets (84 bytes) --- */
 .equ RM_OFF_BOARD,           0

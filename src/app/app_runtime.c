@@ -392,6 +392,7 @@ u32 app_rt_ota_dispatch(u8 op, const u8 *in, u32 in_len, u8 *out, u32 out_cap,
                         const char *src, u32 now_ms) {
     (void)now_ms;
     app_rt_set_ota_src(src);
+    g_ota_req_src = (src[0] == 'B') ? (u8)OTA_SRC_BLE : (u8)OTA_SRC_SERIAL;
     out[0] = op;
     u32 n = mc_ota_handle_req(&g_ota_sess, op, in, in_len, out + 1, out_cap > 0u ? out_cap - 1u : 0u);
     return (n > 0u) ? (n + 1u) : 0u;

@@ -45,6 +45,7 @@ static const char *ota_err_name(u32 err) {
         case OTA_ERR_NO_ROLLBACK_SPACE: return "no_rb_space";
         case OTA_ERR_NO_ROOT:           return "no_root";
         case OTA_ERR_INSTALLED:         return "installed";
+        case OTA_ERR_BUSY:              return "busy";
         default:                        return "err";
     }
 }

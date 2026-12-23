@@ -200,6 +200,8 @@ u8   mc_ota_get_board(const void *s);
 u32  mc_ota_slot_bootable(void);
 u32  mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 void mc_ota_prime_running_info(void *session);
+/* Channel (OTA_SRC_*) of the next mc_ota_handle_req call; consumed by that call */
+extern u8 g_ota_req_src;
 u32  mc_ota_claim_owner(void *s);
 u32  mc_ota_owns_session(const void *s, u32 expected_gen);
 u32  mc_ota_has_chunk(const void *s, u32 expected_gen, u32 idx);
