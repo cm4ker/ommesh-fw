@@ -1442,6 +1442,15 @@ static void test_low_gap_survives_reboot(void) {
     CHECK(evicted != 0u, "gap_evicted");
     CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u, 0x2700u, 3u), 1u, "gap_re2");
     CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_DM].max_evicted_seq, evicted, "gap_kept_after_reboot");
+    /* Power lost after the next sector was erased and before its first record was written */
+    {
+        const SpoolZone *z = &g_spool_server.zones[SPOOL_ZONE_DM];
+        u32 nxt = z->wr_sector + 1u;
+        CHECK(nxt + 1u < z->sector_count, "gap_erase_inside_zone");
+        CHECK_EQ(ops.erase_sector(ops.ctx, z->base_addr + nxt * 4096u), 1u, "gap_erase_next");
+        CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u, 0x2700u, 4u), 1u, "gap_re3");
+        CHECK(g_spool_server.zones[SPOOL_ZONE_DM].max_evicted_seq > evicted, "gap_seen_behind_erased_sector");
+    }
     t_pass("LOW_gap_survives_reboot");
 }
 

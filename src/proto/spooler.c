@@ -420,7 +420,14 @@ static void zone_scan_mount(SpoolServer *srv, u32 z_idx) {
         SpoolFlashHdr h;
         u32 nxt = (best_sec + 1u < z->sector_count) ? best_sec + 1u : 0u;
         u32 nb  = z->base_addr + nxt * SPOOL_SECTOR_SIZE;
-        if (spool_verify_record(&srv->fl, nb, nb + SPOOL_SECTOR_SIZE, &h, NULL) != 0u &&
+        u32 used = spool_verify_record(&srv->fl, nb, nb + SPOOL_SECTOR_SIZE, &h, NULL);
+        /* Power lost right after the next sector was erased: the oldest records are in the one
+         * behind it. (Not across the end of the zone: a zone never filled looks the same.) */
+        if (used == 0u && nxt + 1u < z->sector_count && nxt + 1u != best_sec) {
+            nb  += SPOOL_SECTOR_SIZE;
+            used = spool_verify_record(&srv->fl, nb, nb + SPOOL_SECTOR_SIZE, &h, NULL);
+        }
+        if (used != 0u &&
             h.seq_id > 1u && h.seq_id - 1u > z->max_evicted_seq) {
             z->max_evicted_seq = h.seq_id - 1u;
         }
