@@ -999,6 +999,13 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         }
         if (s->rx_bitmap[idx >> 3] & (u8)(1u << (idx & 7u))) return 0u;
 
+        /* The slot may still hold an older bootable image. Its first sector goes before any
+         * byte of this transfer is written, also when chunk 0 comes late or never. */
+        if (s->received_cnt == 0u) {
+            if (!s->vt->erase(s->ctx, 0u, (u32)OTA_SECTOR_SIZE)) return 0u;
+            if (s->base_offset == 0u) s->erased_bitmap[0] |= 1u;
+        }
+
         u32 first_sec = off >> 12;
         u32 last_sec  = (off + exp_len - 1u) >> 12;
         for (u32 sec = first_sec; sec <= last_sec; sec++) {

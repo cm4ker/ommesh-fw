@@ -502,6 +502,25 @@ int test_main(void) {
     CHECK_EQ(mc_ota_slot_bootable(), 1u, "ota_committed_slot_bootable");
     t_pass("ota_0xf0_0xf6_ooo_crc32_commit");
 
+    /* 6a0. The slot holds the good image: a transfer that never sends its first sector must
+     *      not leave the old head in front of new, unverified bytes. */
+    {
+        mc_ota_init(g_ota_sess, &g_vt, 0);
+        CHECK_EQ(mc_ota_slot_bootable(), 1u, "ota_old_image_still_there");
+        u8 big_begin[40];
+        memcpy(big_begin, req_begin, sizeof(big_begin));
+        wr_le32(big_begin + 0, 4096u + 128u);
+        orlen = mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_BEGIN, big_begin, 39, ota_rsp, sizeof(ota_rsp));
+        CHECK(orlen >= 3 && ota_rsp[0] == OTA_ERR_OK, "ota_tail_only_begin");
+        wr_le16(req_data + 0, 64u);     /* offset 4096 */
+        memset(req_data + 2, 0x66, 64);
+        wr_le32(req_data + 66, mc_crc32(0, req_data, 66));
+        mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_DATA, req_data, 70, ota_rsp, sizeof(ota_rsp));
+        CHECK_EQ(g_stage[4096], 0x66u, "ota_tail_only_written");
+        CHECK_EQ(mc_ota_slot_bootable(), 0u, "ota_tail_only_not_bootable");
+        t_pass("ota_tail_only_transfer_not_bootable");
+    }
+
     /* 6a. A signed manifest's size/hash with other bytes: COMMIT fails and the slot that
      *     "fw rollback" would boot stays without a head, for raw and zlib transfers. */
     {
