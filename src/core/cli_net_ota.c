@@ -38,6 +38,7 @@ extern void mc_ota_sync_active_policy(const void *pol) __attribute__((weak));
 extern void mc_fwstore_clear_cache(void) __attribute__((weak));
 #if !defined(ROLE_REPEATER)
 extern u8   g_comp_cli_non_serial __attribute__((weak));
+extern u8   g_rptr_cli_non_serial __attribute__((weak));
 extern OtaPolicy g_comp_ota_policy __attribute__((weak));
 extern u8   g_comp_ota_roots[128] __attribute__((weak));
 extern u8   g_comp_ota_owners[128] __attribute__((weak));
@@ -165,6 +166,11 @@ u32 mc_cli_bridge_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
         return pos;
     }
     if (mc_str_eq(cmd, len, "get bridge.secret")) {
+        const u8 *remote = (const u8 *)mc_weak_ptr((void *)&g_rptr_cli_non_serial);
+        if (remote && *remote != 0u) {
+            mc_buf_puts(resp, cap, &pos, "Error: bridge.secret can only be read on the serial console");
+            return pos;
+        }
         mc_buf_puts(resp, cap, &pos, "> ");
         mc_buf_puts(resp, cap, &pos, cp->bridge_secret);
         return pos;

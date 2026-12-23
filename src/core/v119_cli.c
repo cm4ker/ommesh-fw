@@ -164,6 +164,10 @@ u32 mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
 #if !defined(ROLE_COMPANION)
     /* 1. get ro.password */
     if (mc_str_eq(cmd, cmd_len, "get ro.password")) {
+        if (g_rptr_cli_non_serial != 0u) {
+            mc_buf_puts(resp, resp_cap, &pos, "Error: ro.password can only be read on the serial console");
+            return pos;
+        }
         mc_buf_puts(resp, resp_cap, &pos, "> ");
         mc_buf_puts(resp, resp_cap, &pos, (const char *)g_rptr_ro_pass);
         return pos;
