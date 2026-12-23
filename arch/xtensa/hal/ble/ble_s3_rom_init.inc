@@ -423,8 +423,14 @@ s3_osi_srand:
     .align 4
 s3_osi_rand:
     entry   sp, 16
+    /* The controller takes session key and IV parts from here: mix in the hardware generator,
+     * which has full entropy while the radio is on. The state only smooths fast reads. */
+    movi    a4, 0x6003507C          /* WDEV_RND_REG */
+    memw
+    l32i    a5, a4, 0
     movi    a4, g_s3_prng_state
     l32i    a2, a4, 0
+    xor     a2, a2, a5
     bnez    a2, 1f
     movi    a2, 0x5A3C9617
 1:  slli    a5, a2, 13; xor a2, a2, a5
