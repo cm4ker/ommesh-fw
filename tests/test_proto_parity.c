@@ -2853,7 +2853,17 @@ static void t16_run_lora_pull(u8 *client_node, u8 is_rptr, u8 board, u8 role,
         T16FwFetchJob job;
         if (!fetched && mc_fwstore_take_pending_fetch(&job)) {
             memcpy(t16_fwcache + job.flash_addr, mcfd, mcfd_len);
-            mc_fwstore_complete_fetch(&job, mcfd_len, t_udivmod(now_ms, 1000u, 0));
+            /* A server with a pinned root refuses to offer a badly signed release. One without a
+             * root does offer it, and then the client has to notice. */
+            extern void *g_ota_active_sess;
+            void *sess = g_ota_active_sess;
+            if (scenario == T16_BAD_SIGNATURE) {
+                CHECK_EQ(mc_fwstore_complete_fetch(&job, mcfd_len, t_udivmod(now_ms, 1000u, 0)), 0u,
+                         "t16_bad_signature_not_served");
+                g_ota_active_sess = 0;
+            }
+            CHECK_EQ(mc_fwstore_complete_fetch(&job, mcfd_len, t_udivmod(now_ms, 1000u, 0)), 1u, "t16_cached");
+            g_ota_active_sess = sess;
             fetched = 1u;
         }
 

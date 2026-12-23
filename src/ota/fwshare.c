@@ -457,6 +457,24 @@ u32 mc_fwstore_take_pending_fetch(FwFetchJob *out) {
     return 1u;
 }
 
+static u32 fws_image_matches(u32 addr, u32 len, const u8 *sha32) {
+    extern void hal_wdt_feed(void) __attribute__((weak));
+    void (*feed)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wdt_feed);
+    u8 ctx[108] __attribute__((aligned(4)));
+    u8 buf[256], sha[32];
+    mc_sha256_init(ctx);
+    while (len > 0u) {
+        u32 n = (len < sizeof(buf)) ? len : (u32)sizeof(buf);
+        if (g_fwstore.fl->read(g_fwstore.fl->ctx, addr, buf, n) != MC_FL_OK) return 0u;
+        mc_sha256_update(ctx, buf, n);
+        addr += n;
+        len  -= n;
+        if (feed && (len & 0xFFFu) < 256u) feed();
+    }
+    mc_sha256_final(ctx, sha);
+    return (memcmp(sha, sha32, 32u) == 0) ? 1u : 0u;
+}
+
 u32 mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec) {
     g_fwstore.fetching = 0u;
     if (!job || !g_fwstore.fl || job->slot >= g_fwstore.num_slots ||
@@ -501,7 +519,6 @@ u32 mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec) 
         mc_fwstore_record_fail(job, now_sec, "not a delta");
         return 0u;
     }
-    (void)is_delta;
     if (m->board != job->query.board || m->role != job->query.role) {
         mc_fwstore_record_fail(job, now_sec, "wrong image");
         return 0u;
@@ -514,6 +531,16 @@ u32 mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec) 
     }
     if (!mc_fwshare_envelope_has_owner8(head, env_len, job->query.owner8)) {
         mc_fwstore_record_fail(job, now_sec, "wrong owner");
+        return 0u;
+    }
+
+    /* Other nodes check what they install, but serving a bad file wastes hours of airtime */
+    if (!mc_ota_release_trusted(head, env_len)) {
+        mc_fwstore_record_fail(job, now_sec, "bad signature");
+        return 0u;
+    }
+    if (!is_delta && !fws_image_matches(job->flash_addr + env_len, m->image_len, m->image_sha256)) {
+        mc_fwstore_record_fail(job, now_sec, "bad hash");
         return 0u;
     }
 

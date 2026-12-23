@@ -202,6 +202,8 @@ u32  mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 
 void mc_ota_prime_running_info(void *session);
 /* Channel (OTA_SRC_*) of the next mc_ota_handle_req call; consumed by that call */
 extern u8 g_ota_req_src;
+/* Is this release envelope signed by a pinned root? 1 also when no root is pinned */
+u32  mc_ota_release_trusted(const u8 *env, u32 env_len);
 u32  mc_ota_claim_owner(void *s);
 u32  mc_ota_owns_session(const void *s, u32 expected_gen);
 u32  mc_ota_has_chunk(const void *s, u32 expected_gen, u32 idx);

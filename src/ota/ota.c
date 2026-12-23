@@ -657,6 +657,20 @@ u32 mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 o
     return mc_ota_handle_req(g_ota_active_sess, req_type, in, in_len, out, out_cap);
 }
 
+u32 mc_ota_release_trusted(const u8 *env, u32 env_len) {
+    const OtaSession *s = (const OtaSession *)g_ota_active_sess;
+    if (!s || s->policy.roots_count == 0u) return 1u;
+    ReleaseManifest m;
+    if (!mc_release_parse_manifest(env, env_len, &m)) return 0u;
+    /* Only the signature: the release may be for another board and older than ours */
+    ReleasePolicy pol = s->policy;
+    pol.owners_count = 0u;
+    pol.board        = m.board;
+    pol.role         = m.role;
+    pol.min_counter  = 0u;
+    return (mc_release_verify_envelope(env, env_len, &pol, &m) == OTA_ERR_OK) ? 1u : 0u;
+}
+
 u32 mc_ota_claim_owner(void *sess) {
     OtaSession *s = (OtaSession *)sess;
     if (s->state != 1u) return 0u;
