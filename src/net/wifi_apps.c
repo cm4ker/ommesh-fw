@@ -7,9 +7,9 @@
 static const char k_wa_hex[] = "0123456789abcdef";
 static const char k_wa_ota_html[] =
     "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-    "<h1>ommesh-fw OTA</h1><form method=POST action=/update?code=123456 enctype=\"multipart/form-data\""
+    "<h1>ommesh-fw OTA</h1><form method=POST action=/update enctype=\"multipart/form-data\""
     " onsubmit=\"this.action='/update?code='+this.code.value\">"
-    "Code: <input name=code value=123456> <input type=file name=f><button>Flash</button></form>\n";
+    "Code: <input name=code required> <input type=file name=f><button>Flash</button></form>\n";
 static const char k_wa_http_403[] = "HTTP/1.0 403 Forbidden\r\nConnection: close\r\n\r\nBad code\n";
 static const char k_wa_http_400[] = "HTTP/1.0 400 Bad Request\r\nConnection: close\r\n\r\nBad request\n";
 static const char k_wa_http_200[] = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nOK\n";

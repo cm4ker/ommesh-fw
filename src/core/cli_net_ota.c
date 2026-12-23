@@ -10,8 +10,7 @@
 extern void mc_wifi_rt_mqtt_request_status(void) __attribute__((weak));
 extern void mc_wifi_rt_get_mqtt_info(u32 out5[5]) __attribute__((weak));
 extern u32  mc_wifi_rt_get_mqtt_broker_state(u32 idx) __attribute__((weak));
-extern i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
-                                    u32 ota_code, u32 now_ms) __attribute__((weak));
+extern i32  mc_wifi_rt_start_ap_ota_once(u32 now_ms, char out_pwd[11], u32 *out_code) __attribute__((weak));
 #endif
 extern u32  mc_wifi_rt_get_ip(void)              __attribute__((weak));
 extern u32  mc_wifi_rt_get_state(void)           __attribute__((weak));
@@ -713,10 +712,15 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
             return pos;
         }
 #if MC_HAS_WIFI
-        i32 (*start_ap)(const u8 *, u32, const u8 *, u32, u32, u32) =
-            (i32 (*)(const u8 *, u32, const u8 *, u32, u32, u32))mc_weak_ptr((void *)mc_wifi_rt_start_ap_ota);
-        if (start_ap && start_ap((const u8 *)"MeshCore-OTA", 12u, (const u8 *)"meshcore1", 9u, 123456u, node->uptime_ms) == 0) {
-            mc_buf_puts(resp, cap, &pos, "OK - Wi-Fi AP 'MeshCore-OTA' (pwd: meshcore1) 15m: http://192.168.4.1/update code 123456");
+        i32 (*start_ap)(u32, char *, u32 *) =
+            (i32 (*)(u32, char *, u32 *))mc_weak_ptr((void *)mc_wifi_rt_start_ap_ota_once);
+        char ap_pwd[11];
+        u32  ap_code = 0u;
+        if (start_ap && start_ap(node->uptime_ms, ap_pwd, &ap_code) == 0) {
+            mc_buf_puts(resp, cap, &pos, "OK - Wi-Fi AP 'MeshCore-OTA' (pwd: ");
+            mc_buf_puts(resp, cap, &pos, ap_pwd);
+            mc_buf_puts(resp, cap, &pos, ") 15m: http://192.168.4.1/update code ");
+            mc_buf_put_u32(resp, cap, &pos, ap_code);
         } else
 #endif
         {
