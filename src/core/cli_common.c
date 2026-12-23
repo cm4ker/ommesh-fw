@@ -33,6 +33,32 @@ static bool board_has_fem_rxgain(const NodeState *node) {
     return false;
 }
 
+extern u32 mc_timesync_get_clock_state(void) __attribute__((weak));
+
+/* A sender's timestamp is remembered against replays. One from a phone that lives in the future
+ * would shut its owner out until then, so it is not accepted when our own clock is known good. */
+bool mc_cli_ts_plausible(const NodeState *node, u32 sender_ts) {
+    u32 (*state_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_timesync_get_clock_state);
+    if (!state_fn || state_fn() != TIME_CLOCK_TRUSTED) return true;
+    return sender_ts <= node->rtc_sec || sender_ts - node->rtc_sec <= 86400u;
+}
+
+/* Commands that change nothing: running one twice does no harm, so its timestamp is not worth
+ * a flash write. Anything not listed counts as a change. */
+bool mc_cli_is_read_only(const u8 *cmd, u32 len) {
+    static const char *const k_ro[] = { "stats", "stats-core", "stats-radio", "stats-packets",
+                                        "clock", "ver", "board", "neighbors", "wifi status" };
+    while (len > 0u && cmd[0] == ' ') { cmd++; len--; }
+    if (len > 3u && cmd[2] == '|') { cmd += 3u; len -= 3u; }    /* "NN|" app prefix */
+    while (len > 0u && cmd[0] == ' ') { cmd++; len--; }
+    while (len > 0u && (cmd[len - 1u] == ' ' || cmd[len - 1u] == '\r' || cmd[len - 1u] == '\n')) len--;
+    if (mc_str_starts(cmd, len, "get ") != 0u) return true;
+    for (u32 i = 0u; i < sizeof(k_ro) / sizeof(k_ro[0]); i++) {
+        if (mc_str_eq(cmd, len, k_ro[i])) return true;
+    }
+    return false;
+}
+
 CliPrefs g_cli_prefs;
 
 void mc_cli_prefs_reset(void) {

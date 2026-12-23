@@ -554,6 +554,50 @@ static void test_clock_sync_bounds(void) {
     t_pass("sec_low_clock_sync_bounds");
 }
 
+/* A phone dated years ahead must not shut its owner out until that date. */
+static void test_future_sender_clock(void) {
+    static u8 out[64];
+    static char line[96];
+    sec_init_node(&sec_node, 0x4Eu, MC_ADV_TYPE_REPEATER);
+    sec_init_node(&sec_admin, 0x4Fu, MC_ADV_TYPE_CHAT);
+    g_rptr_admin_cnt = 0u;
+    sec_node.rtc_sec = 1790000000u;
+    SEC_EQ(mc_repeater_acl_upsert(sec_admin.pub_key, PERM_ACL_ADMIN, 1780000000u), 1u, "fut_acl");
+    mc_timesync_note_set(&sec_node, TIME_CLOCK_TRUSTED);
+    SEC_EQ(sec_req(&sec_admin, 1850000000u, REQ_TYPE_GET_STATUS), 0u, "fut_req_refused");
+    SEC_EQ(sec_req(&sec_admin, 1790000100u, REQ_TYPE_GET_STATUS), 1u, "fut_req_right_clock_ok");
+    /* Our own clock unknown: nothing to compare with, but the serial console helps */
+    mc_timesync_note_set(&sec_node, TIME_CLOCK_UNKNOWN);
+    SEC_EQ(sec_req(&sec_admin, 1850000000u, REQ_TYPE_GET_STATUS), 1u, "fut_unsynced_accepts");
+    SEC_EQ(sec_req(&sec_admin, 1790000200u, REQ_TYPE_GET_STATUS), 0u, "fut_locked");
+    u32 n = 0u;
+    memcpy(line, "setperm ", 8u); n = 8u;
+    for (u32 i = 0u; i < 32u; i++) {
+        line[n++] = "0123456789abcdef"[sec_admin.pub_key[i] >> 4];
+        line[n++] = "0123456789abcdef"[sec_admin.pub_key[i] & 15u];
+    }
+    line[n++] = ' '; line[n++] = '3';
+    g_rptr_cli_sender_ts = 1790000300u;     /* over the air: no reset */
+    (void)mc_repeater_cli(&sec_node, (const u8 *)line, n, out, sizeof(out));
+    g_rptr_cli_sender_ts = 0u;
+    SEC_EQ(g_rptr_admin_acl[0].last_ts, 1850000000u, "fut_remote_setperm_keeps_ts");
+    (void)mc_repeater_cli(&sec_node, (const u8 *)line, n, out, sizeof(out));
+    SEC_EQ(sec_req(&sec_admin, 1790000400u, REQ_TYPE_GET_STATUS), 1u, "fut_serial_setperm_unlocks");
+    g_rptr_admin_cnt = 0u;
+    g_cli_prefs.acl_dirty = 0u;
+
+    memset(g_comp_rcli_seen, 0, sizeof(g_comp_rcli_seen));
+    SEC_EQ(cmp_rcli_accept(sec_admin.pub_key, 1850000000u), 1u, "fut_comp_far");
+    g_comp_rcli_floor = 1850000000u;
+    SEC_EQ(cmp_rcli_accept(sec_admin.pub_key, 1790000000u), 0u, "fut_comp_locked");
+    cmp_rcli_forget(sec_admin.pub_key, 1790000000u);
+    SEC_EQ(cmp_rcli_accept(sec_admin.pub_key, 1790000000u), 1u, "fut_comp_grant_unlocks");
+    memset(g_comp_rcli_seen, 0, sizeof(g_comp_rcli_seen));
+    g_comp_rcli_floor = 0u;
+    g_cli_prefs.prefs_dirty = 0u;
+    t_pass("sec_future_sender_clock");
+}
+
 /* The app can bring back a clock that was set far ahead, but not turn it back a little. */
 static u32 sec_set_time(u32 ts) {
     static u8 in[8], out[64];
@@ -581,6 +625,7 @@ static void test_companion_time(void) {
 
 void test_security_fixes(void) {
     test_companion_time();
+    test_future_sender_clock();
     test_clock_sync_bounds();
     test_region_load_timeout();
     test_acl_roles();

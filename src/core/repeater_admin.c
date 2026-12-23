@@ -398,6 +398,7 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
     if (existing && existing->last_ts != 0u && login_ts <= existing->last_ts) {
         return 0u;
     }
+    if (!mc_cli_ts_plausible(node, login_ts)) return 0u;
     bool acl_changed = !shared_login;
     if (existing && existing->perm == perm && existing->shared_login == 0u) {
         acl_changed = false;
@@ -479,7 +480,7 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
     }
 
     u32 sender_ts = mc_rd_le32(&plain[0]);
-    if (sender_ts == 0u || sender_ts < acl->last_ts) {
+    if (sender_ts == 0u || sender_ts < acl->last_ts || !mc_cli_ts_plausible(node, sender_ts)) {
         return 1u; /* replay -> ignore */
     }
     /* A retried frame (same timestamp) must still be ACKed, but its command must not be
@@ -638,7 +639,7 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
     /* Replay guard, as upstream: the time in a request must grow. OTA_DATA may repeat it, a
      * chunk that was already written is ignored. */
     u32 req_ts = mc_rd_le32(plain);
-    if (req_ts < acl_slot->last_ts ||
+    if (req_ts < acl_slot->last_ts || !mc_cli_ts_plausible(node, req_ts) ||
         (req_ts == acl_slot->last_ts && plain[4] != REQ_TYPE_OTA_DATA)) {
         out_reply_pkt->payload_len = 0u;
         return 1u;

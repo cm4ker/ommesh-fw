@@ -555,6 +555,8 @@ void mc_cli_prefs_reset(void);
 bool mc_cli_is_valid_name(const u8 *s, u32 len);
 void mc_cli_fmt_utc(u32 epoch_sec, u8 *out, u32 cap, u32 *pos);
 bool mc_cli_parse_u32(const u8 *s, u32 len, u32 *out);
+bool mc_cli_ts_plausible(const NodeState *node, u32 sender_ts);
+bool mc_cli_is_read_only(const u8 *cmd, u32 len);
 bool mc_cli_parse_i32(const u8 *s, u32 len, i32 *out);
 bool mc_cli_parse_scaled(const u8 *s, u32 len, u32 scale, u32 *out);
 void mc_cli_put_fixed(u8 *out, u32 cap, u32 *pos, u32 val, u32 scale, u32 min_dec);

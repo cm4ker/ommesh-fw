@@ -307,6 +307,7 @@ typedef struct {
 extern CompRcliSeen g_comp_rcli_seen[COMP_RCLI_ADMINS];
 extern u32          g_comp_rcli_floor;
 u32  cmp_rcli_accept(const u8 *pub32, u32 sender_ts);
+void cmp_rcli_forget(const u8 *pub32, u32 rtc_sec);
 u32  cmp_route_to_contact(NodeState *node, Packet *pkt, const CompContact *slot);
 u32  mc_companion_exec_cli(NodeState *node, const u8 *cmd, u32 cmd_len,
                            u8 *out_reply, u32 out_cap, u32 is_remote);

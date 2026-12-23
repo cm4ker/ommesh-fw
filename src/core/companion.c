@@ -942,6 +942,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         }
         memcpy(slot->pub_key, in + 1u, 32u);
         slot->type         = in[33];
+        if ((in[34] & MC_CONTACT_FLAG_REMOTE_CLI) != 0u &&
+            (slot->flags & MC_CONTACT_FLAG_REMOTE_CLI) == 0u) cmp_rcli_forget(slot->pub_key, node->rtc_sec);
         slot->flags        = in[34];
         slot->out_path_len = in[35];
         slot->out_path_ts  = 0u;

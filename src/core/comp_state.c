@@ -617,6 +617,16 @@ u32 cmp_rcli_accept(const u8 *pub32, u32 sender_ts) {
     return 1u;
 }
 
+/* The owner grants remote CLI (again): start afresh, also after a clock far in the future. */
+void cmp_rcli_forget(const u8 *pub32, u32 rtc_sec) {
+    for (u32 i = 0u; i < COMP_RCLI_ADMINS; i++) {
+        CompRcliSeen *e = &g_comp_rcli_seen[i];
+        if (e->ts != 0u && memcmp(e->pub6, pub32, 6u) == 0) memset(e, 0, sizeof(*e));
+    }
+    if (g_comp_rcli_floor > rtc_sec && g_comp_rcli_floor - rtc_sec > 86400u) g_comp_rcli_floor = 0u;
+    g_cli_prefs.prefs_dirty = 1u;
+}
+
 i32 cmp_lookup_peer_slot(const NodeState *node, const u8 *pfx, u32 pfx_len,
                          u8 *out_pub32, u8 *out_name32, CompContact **out_slot) {
     if (out_slot) *out_slot = 0;

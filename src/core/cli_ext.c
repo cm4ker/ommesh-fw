@@ -347,6 +347,13 @@ static void cmd_setperm(const u8 *arg, u32 arg_len, u8 *resp, u32 cap, u32 *pos)
         mc_buf_puts(resp, cap, pos, "Err - invalid params");
         return;
     }
+    /* On the serial console this also forgets the last timestamp of that key: the way back in
+     * for an admin whose phone once had a clock far in the future. */
+    if (g_rptr_cli_non_serial == 0u && g_rptr_cli_sender_ts == 0u) {
+        for (u32 i = 0u; i < g_rptr_admin_cnt && i < 16u; i++) {
+            if (memcmp(g_rptr_admin_acl[i].pub32, pub, 32u) == 0) g_rptr_admin_acl[i].last_ts = 0u;
+        }
+    }
     {
         u32 (*acl_add)(const u8 *, u8) = (u32 (*)(const u8 *, u8))mc_weak_ptr((void *)mc_acl_add);
         if (acl_add) {

@@ -547,7 +547,8 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             u32 cmd_len = 0u;
             while (5u + cmd_len < (u32)dlen && rc.plain[5u + cmd_len] != 0u) cmd_len++;
             /* A recorded or retried command must not run twice, not even after a reboot. */
-            if (!cmp_rcli_accept(rc.peer_pub32, sender_ts)) return 0u;
+            if (!mc_cli_ts_plausible(node, sender_ts) ||
+                !cmp_rcli_accept(rc.peer_pub32, sender_ts)) return 0u;
             u32 tag = (cmd_len > 4u && rc.plain[7] == '|') ? 3u : 0u; /* "NN|" app prefix */
             if (mc_str_starts(rc.plain + 5u + tag, cmd_len - tag, "get ") == 0u) {
                 g_cli_prefs.prefs_dirty = 1u; /* save the new timestamp with the change */
