@@ -818,6 +818,10 @@ static void rep_process_rx(u32 raw_len, u32 now_ms, bool counted) {
 }
 
 void role_tick_1hz(u32 now_ms) {
+    static u16 s_up_s;
+    if (g_rptr_default_pass_open != 0u && ++s_up_s >= RPTR_DEFAULT_PASS_WINDOW_S) {
+        g_rptr_default_pass_open = 0u;
+    }
     g_adv_last_rtc++;
     app_rt_gps_1hz_tick(now_ms);
     if (app_plat_comp_needs_1hz_ui_poll() == 0u) {
@@ -990,7 +994,7 @@ void role_init_defaults(NodeState *n) {
     n->max_hops          = RPTR_MAX_FLOOD_HOPS;
     n->tx_delay_factor   = 10u;
     n->flags             = (u16)(1u | ((u16)MC_DEFAULT_PATH_HASH_MODE << NODE_FLAG_HASH_MODE_SHIFT));
-    app_rt_strlcpy(n->admin_pass, "password", sizeof(n->admin_pass));
+    app_rt_strlcpy(n->admin_pass, RPTR_DEFAULT_ADMIN_PASS, sizeof(n->admin_pass));
     app_rt_strlcpy(n->node_name,
                    g_board_desc.name_ptr ? g_board_desc.name_ptr : "MeshCore-Rptr",
                    sizeof(n->node_name));
@@ -1039,6 +1043,11 @@ void role_on_boot_ready(NodeState *n, u32 now_ms, u32 trial_boot, u32 radio_ok) 
     g_rptr_screen_dirty = 1u;
     app_rt_refresh_ui(now_ms);
     app_rt_serial_puts("\r\n" OMMESH_FW_VER " Repeater\r\n");
+    if (mc_str_eq(n->admin_pass, sizeof(RPTR_DEFAULT_ADMIN_PASS) - 1u, RPTR_DEFAULT_ADMIN_PASS) &&
+        n->admin_pass[sizeof(RPTR_DEFAULT_ADMIN_PASS) - 1u] == 0u) {
+        app_rt_serial_puts("WARNING: default admin password. Radio login closes in 15 min, "
+                           "set your own with: password <new>\r\n");
+    }
 
     app_plat_ota_confirm(trial_boot, radio_ok);
     app_rt_radio_set_rx();

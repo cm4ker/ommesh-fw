@@ -737,6 +737,11 @@ typedef struct {
 } McPersistRetry;
 
 #define RPTR_ACL_TS_SAVE_MS 10000u
+/* The factory password is public knowledge. Over the radio it admits a new admin only for
+ * the first minutes after power-up, i.e. to somebody who is at the device. */
+#define RPTR_DEFAULT_ADMIN_PASS     "password"
+#define RPTR_DEFAULT_PASS_WINDOW_S  900u
+extern u8 g_rptr_default_pass_open;   /* 1 = window open; the role clears it */
 void mc_repeater_acl_ts_poll(u32 now_ms, u32 force);
 u32 mc_repeater_flush_dirty(NodeState *node, PowerSaveState *ps,
                             const FlashOps *fl, u32 data_base, u8 *scratch_4k,

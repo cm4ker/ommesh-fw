@@ -200,6 +200,10 @@ u32 mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
             mc_buf_puts(resp, resp_cap, &pos, "Error, must differ from guest and ro passwords");
             return pos;
         }
+        if (mc_str_eq(pw, n, RPTR_DEFAULT_ADMIN_PASS)) {
+            mc_buf_puts(resp, resp_cap, &pos, "Error, this is the public default password");
+            return pos;
+        }
         memcpy(node->admin_pass, pw, n);
         node->admin_pass[n] = 0u;
         mc_buf_puts(resp, resp_cap, &pos, "password now: ");

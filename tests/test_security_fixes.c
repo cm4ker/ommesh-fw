@@ -243,7 +243,53 @@ static void test_root_pinning(void) {
     t_pass("sec_h6_root_pinned_from_serial_only");
 }
 
+/* H11: the public default password must not admit strangers for the whole uptime. */
+static u32 sec_login(u8 seed_byte, u32 ts, const char *pw) {
+    static NodeState who;
+    u8 secret[32], plain[20];
+    sec_init_node(&who, seed_byte, MC_ADV_TYPE_CHAT);
+    memset(plain, 0, sizeof(plain));
+    mc_wr_le32(plain, ts);
+    for (u32 i = 0u; pw[i] != 0; i++) plain[4u + i] = (u8)pw[i];
+    memset(&sec_pkt, 0, sizeof(sec_pkt));
+    SEC_EQ(mc_ed25519_key_exchange(who.prv_key, sec_node.pub_key, secret), 1u, "h11_ecdh");
+    sec_pkt.header     = (u8)((MC_PT_ANON_REQ << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+    sec_pkt.payload[0] = sec_node.pub_key[0];
+    memcpy(sec_pkt.payload + 1u, who.pub_key, 32u);
+    sec_pkt.payload_len = (u16)(33u + mc_encrypt_then_mac(secret, sec_pkt.payload + 33u, plain, sizeof(plain)));
+    return mc_repeater_rx_admin_pkt(&sec_node, &sec_pkt, &sec_reply, &sec_ack);
+}
+
+static void test_default_password_window(void) {
+    u8 out[96];
+    sec_init_node(&sec_node, 0x3Bu, MC_ADV_TYPE_REPEATER);
+    memcpy(sec_node.admin_pass, RPTR_DEFAULT_ADMIN_PASS, sizeof(RPTR_DEFAULT_ADMIN_PASS));
+    memcpy(sec_node.guest_pass, "guestpw", 8u);
+    memset(g_rptr_admin_acl, 0, sizeof(g_rptr_admin_acl));
+    g_rptr_admin_cnt = 0u;
+
+    g_rptr_default_pass_open = 1u;
+    SEC_EQ(sec_login(0x51u, 100u, "password"), 1u, "h11_owner_logs_in_after_power_up");
+    SEC_EQ(g_rptr_admin_acl[0].perm, PERM_ACL_ADMIN, "h11_owner_is_admin");
+    g_rptr_default_pass_open = 0u;
+    SEC_EQ(sec_login(0x52u, 100u, "password"), 0u, "h11_stranger_refused_later");
+    SEC_EQ(g_rptr_admin_cnt, 1u, "h11_stranger_not_in_acl");
+    SEC_EQ(sec_login(0x51u, 200u, "password"), 1u, "h11_known_admin_still_ok");
+
+    u32 n = mc_repeater_cli(&sec_node, (const u8 *)"password password", 17u, out, sizeof(out));
+    SEC_CHECK(n > 5u && memcmp(out, "Error", 5u) == 0, "h11_default_cannot_be_set");
+    n = mc_repeater_cli(&sec_node, (const u8 *)"password myOwn1", 15u, out, sizeof(out));
+    SEC_CHECK(n > 5u && memcmp(out, "password now", 12u) == 0, "h11_own_password_set");
+    SEC_EQ(sec_login(0x52u, 300u, "myOwn1"), 1u, "h11_own_password_works_any_time");
+    g_rptr_default_pass_open = 1u;
+    memset(g_rptr_admin_acl, 0, sizeof(g_rptr_admin_acl));
+    g_rptr_admin_cnt = 0u;
+    g_cli_prefs.acl_dirty = 0u;
+    t_pass("sec_h11_default_password_only_after_power_up");
+}
+
 void test_security_fixes(void) {
+    test_default_password_window();
     test_root_pinning();
     test_admin_replay_survives_reboot();
     test_companion_rcli_replay();

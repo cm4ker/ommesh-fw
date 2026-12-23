@@ -336,6 +336,10 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
         perm = existing->perm;
         shared_login = 1u;
     } else if (node->admin_pass[0] != 0u && pass_eq16(&plain[4], node->admin_pass)) {
+        static const u8 k_def[16] = RPTR_DEFAULT_ADMIN_PASS;
+        u32 known_admin = (existing && existing->shared_login == 0u &&
+                           (existing->perm & PERM_ACL_ROLE_MASK) == PERM_ACL_ADMIN) ? 1u : 0u;
+        if (!g_rptr_default_pass_open && !known_admin && pass_eq16(node->admin_pass, k_def)) return 0u;
         perm = PERM_ACL_ADMIN;
         shared_login = 0u;
     } else if (g_rptr_ro_pass[0] != 0u && pass_eq16(&plain[4], g_rptr_ro_pass)) {
@@ -399,6 +403,8 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
     }
     return 1u;
 }
+
+u8 g_rptr_default_pass_open = 1u;
 
 static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
                           Packet *out_reply_pkt, Packet *out_ack_pkt) {
