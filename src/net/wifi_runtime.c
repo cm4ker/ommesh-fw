@@ -3825,7 +3825,6 @@ static u8 *wcli_u32(u8 *dst, u32 val) {
 }
 
 u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap) {
-    (void)out_cap;
     u8 *p = out;
 
 #if !defined(ROLE_COMPANION)
@@ -3950,6 +3949,9 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
 
     /* 5. "wifi status" */
     if (wcli_pfx(cmd, cmd_len, "wifi status", 11u)) {
+        /* With all counters at their largest the line outgrows a CLI reply: build it aside */
+        u8 line[384];
+        p = line;
         u8 mac[6];
         memset(mac, 0, 6u);
         void (*read_mac)(u8 *) = (void (*)(u8 *))mc_weak_ptr(hal_wifi_read_mac);
@@ -4024,7 +4026,10 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
             p = wcli_cp(p, " fails=", 7u);
             p = wcli_u32(p, g_wifi_init_fails);
         }
-        return (u32)(p - out);
+        u32 n = (u32)(p - line);
+        if (n > out_cap) n = out_cap;
+        memcpy(out, line, n);
+        return n;
     }
 
 #if !defined(ROLE_COMPANION)
