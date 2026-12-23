@@ -970,6 +970,78 @@ _c6_ll_arm_conn_event:
     ret
 
 /* ============================================================================
+ * Internal: _c6_ll_conn_params_ok(a0 = &WinSize) -> 1 valid / 0 out of spec
+ *   WinSize(1) WinOffset(2) Interval(2) Latency(2) Timeout(2): the same layout in
+ *   CONNECT_IND (+19) and LL_CONNECTION_UPDATE_IND (+1). Core 5.3 Vol 6 Part B 4.5.
+ *   Leaf, called from the ISR: clobbers a0, t0-t5 only.
+ * ============================================================================ */
+    .balign 4
+_c6_ll_conn_params_ok:
+    lbu     t0, 0(a0)                       /* WinSize 1..8 (1.25..10 ms) */
+    addi    t0, t0, -1
+    li      t1, 8
+    bgeu    t0, t1, .Lcpo_bad
+    lbu     t2, 3(a0)                       /* Interval 6..3200 (7.5 ms..4 s) */
+    lbu     t0, 4(a0)
+    slli    t0, t0, 8
+    or      t2, t2, t0
+    addi    t0, t2, -6
+    li      t1, 3195
+    bgeu    t0, t1, .Lcpo_bad
+    lbu     t3, 1(a0)                       /* WinOffset 0..Interval */
+    lbu     t0, 2(a0)
+    slli    t0, t0, 8
+    or      t3, t3, t0
+    bltu    t2, t3, .Lcpo_bad
+    lbu     t4, 5(a0)                       /* Latency 0..499 */
+    lbu     t0, 6(a0)
+    slli    t0, t0, 8
+    or      t4, t4, t0
+    li      t1, 500
+    bgeu    t4, t1, .Lcpo_bad
+    lbu     t5, 7(a0)                       /* Timeout 10..3200 (100 ms..32 s) */
+    lbu     t0, 8(a0)
+    slli    t0, t0, 8
+    or      t5, t5, t0
+    addi    t0, t5, -10
+    li      t1, 3191
+    bgeu    t0, t1, .Lcpo_bad
+    addi    t4, t4, 1                       /* Timeout > (1 + Latency) * Interval * 2 */
+    mul     t4, t4, t2
+    slli    t5, t5, 2
+    bgeu    t4, t5, .Lcpo_bad
+    li      a0, 1
+    ret
+.Lcpo_bad:
+    li      a0, 0
+    ret
+
+/* Internal: _c6_ll_chm_ok(a0 = 5-byte ChM) -> nonzero when at least 2 data channels are used.
+ * Leaf, called from the ISR: clobbers a0, t0-t2 only. */
+    .balign 4
+_c6_ll_chm_ok:
+    lbu     t0, 0(a0)
+    lbu     t1, 1(a0)
+    slli    t1, t1, 8
+    or      t0, t0, t1
+    lbu     t1, 2(a0)
+    slli    t1, t1, 16
+    or      t0, t0, t1
+    lbu     t1, 3(a0)
+    slli    t1, t1, 24
+    or      t0, t0, t1                      /* channels 0..31 */
+    lbu     t1, 4(a0)
+    andi    t1, t1, 0x1F                    /* channels 32..36 */
+    beqz    t0, 1f
+    beqz    t1, 1f
+    li      a0, 1                           /* one in each part */
+    ret
+1:  or      t0, t0, t1
+    addi    t2, t0, -1
+    and     a0, t0, t2                      /* nonzero if two or more bits are set */
+    ret
+
+/* ============================================================================
  * Internal: _c6_ll_enter_conn_from_ind(void)
  *   Parses captured 34-byte CONNECT_IND in g_c6_ll_conn_ind_buf, initializes
  *   g_c6_conn_ls & CSA#1 state, and schedules the very first connection event.
@@ -1304,6 +1376,20 @@ c6_ble_mac_isr:
     addi    t1, t1, 1
     li      t2, 34
     bltu    t1, t2, .Lisr_cp_ci
+
+    /* Out-of-spec parameters (e.g. a 655 s timeout) would block BLE for minutes: skip the PDU */
+    la      a0, g_c6_ll_conn_ind_buf + 19
+    call    _c6_ll_conn_params_ok
+    beqz    a0, .Lisr_adv_rx_nx
+    la      a0, g_c6_ll_conn_ind_buf + 28
+    call    _c6_ll_chm_ok
+    beqz    a0, .Lisr_adv_rx_nx
+    la      t0, g_c6_ll_conn_ind_buf
+    lbu     t0, 33(t0)
+    andi    t0, t0, 0x1F                    /* Hop 5..16 */
+    addi    t0, t0, -5
+    li      t1, 12
+    bgeu    t0, t1, .Lisr_adv_rx_nx
 
     /* Record Peer TxAdd bit (hdr0 bit 6) at peer_addr+6 */
     lbu     t4, 28(s3)
@@ -1798,6 +1884,9 @@ _c6_ll_handle_llcp:
 .Lllcp_cupd:
     li      t1, 12
     bltu    s1, t1, .Lllcp_ret
+    addi    a0, s0, 1
+    call    _c6_ll_conn_params_ok
+    beqz    a0, .Lllcp_term                 /* the peer switches at Instant anyway: drop the link */
     li      t3, 1250
     lbu     t0, 1(s0)
     mul     t0, t0, t3
@@ -1845,6 +1934,9 @@ _c6_ll_handle_llcp:
 .Lllcp_chm:
     li      t1, 8
     bltu    s1, t1, .Lllcp_ret
+    addi    a0, s0, 1
+    call    _c6_ll_chm_ok
+    beqz    a0, .Lllcp_term
     la      t0, g_c6_upd_chm_new
     li      t1, 0
     li      t2, 5

@@ -70,6 +70,9 @@ static void hw_event_end(void) {
     c6_ble_mac_isr();
 }
 
+static u8 s_ci_win = 2u, s_ci_chm = 0xFFu;
+static u16 s_ci_lat;
+
 static void connect_ex(u16 itvl, u16 timeout, u8 hop) {
     static const u8 bd[6] = { 1, 2, 3, 4, 5, 6 };
     static const u8 adv[3] = { 2, 1, 6 };
@@ -80,11 +83,12 @@ static void connect_ex(u16 itvl, u16 timeout, u8 hop) {
     for (u32 i = 0; i < 6u; i++) ci[i] = (u8)(0xC0u + i);
     memcpy(ci + 6, bd, 6);
     wr_le32(ci + 12, 0x8E89BED7u);
-    ci[19] = 2u;
+    ci[19] = s_ci_win;
     wr_le16(ci + 22, itvl);
+    wr_le16(ci + 24, s_ci_lat);
     wr_le16(ci + 26, timeout);
-    memset(ci + 28, 0xFF, 4);
-    ci[32] = 0x1Fu;
+    memset(ci + 28, s_ci_chm, 4);
+    ci[32] = (u8)(s_ci_chm & 0x1Fu);
     ci[33] = hop;
     hw_rx(g_c6_adv_rx_buf + RX_STRIDE, 5u, ci, sizeof(ci));
     hw_event_end();
@@ -106,6 +110,59 @@ static void rx_llcp(const u8 *pdu, u32 len) {
 
 static u8 last_tx_opcode(void) {
     return g_c6_conn_tx_buf[((g_c6_conn_tx_tail + 7u) & 7u) * TX_STRIDE + 18u];
+}
+
+/* M6: out-of-spec connection parameters must not occupy the only BLE link. */
+static u32 try_connect(u16 itvl, u16 timeout, u8 hop) {
+    connect_ex(itvl, timeout, hop);
+    return c6_ll_is_connected();
+}
+
+static u32 upd(u8 win, u16 off, u16 itvl, u16 lat, u16 tmo) {
+    u8 p[12];
+    p[0] = 0x00u; p[1] = win;
+    wr_le16(p + 2, off); wr_le16(p + 4, itvl); wr_le16(p + 6, lat);
+    wr_le16(p + 8, tmo); wr_le16(p + 10, 100u);
+    connect();
+    rx_llcp(p, sizeof(p));
+    return c6_ll_is_connected();
+}
+
+static void test_conn_params_checked(void) {
+    CHECK_EQ(try_connect(6u, 10u, 5u), 1u, "c6_ll_min_params_ok");
+    CHECK_EQ(try_connect(3200u, 3200u, 16u), 1u, "c6_ll_max_params_ok");
+    CHECK_EQ(try_connect(24u, 0xFFFFu, 7u), 0u, "c6_ll_timeout_655s_ignored");
+    CHECK_EQ(try_connect(24u, 9u, 7u), 0u, "c6_ll_timeout_short_ignored");
+    CHECK_EQ(try_connect(0u, 400u, 7u), 0u, "c6_ll_interval_0_ignored");
+    CHECK_EQ(try_connect(3201u, 3200u, 7u), 0u, "c6_ll_interval_long_ignored");
+    CHECK_EQ(try_connect(24u, 400u, 4u), 0u, "c6_ll_hop_low_ignored");
+    CHECK_EQ(try_connect(24u, 400u, 17u), 0u, "c6_ll_hop_high_ignored");
+    s_ci_lat = 499u;
+    CHECK_EQ(try_connect(24u, 3000u, 7u), 0u, "c6_ll_timeout_vs_latency_ignored");
+    CHECK_EQ(try_connect(24u, 3001u, 7u), 1u, "c6_ll_timeout_vs_latency_ok");
+    s_ci_lat = 0u;
+    s_ci_win = 0u;
+    CHECK_EQ(try_connect(24u, 400u, 7u), 0u, "c6_ll_window_0_ignored");
+    s_ci_win = 2u; s_ci_chm = 0u;
+    CHECK_EQ(try_connect(24u, 400u, 7u), 0u, "c6_ll_empty_chm_ignored");
+    s_ci_chm = 0xFFu;
+    /* Advertising goes on after a rejected request */
+    CHECK_EQ(try_connect(24u, 400u, 7u), 1u, "c6_ll_connects_after_reject");
+
+    CHECK_EQ(upd(2u, 0u, 40u, 4u, 500u), 1u, "c6_ll_update_ok");
+    CHECK_EQ(upd(2u, 0u, 40u, 4u, 0xFFFFu), 0u, "c6_ll_update_timeout_drops");
+    CHECK_EQ(g_c6_ll_disc_pend, 1u, "c6_ll_update_drop_reported");
+    CHECK_EQ(upd(2u, 0u, 0u, 0u, 500u), 0u, "c6_ll_update_interval_0_drops");
+    CHECK_EQ(upd(2u, 41u, 40u, 0u, 500u), 0u, "c6_ll_update_offset_drops");
+    {
+        u8 chm[8] = { 0x01u, 0x10u, 0u, 0u, 0u, 0u, 100u, 0u };
+        connect(); rx_llcp(chm, sizeof(chm));
+        CHECK_EQ(c6_ll_is_connected(), 0u, "c6_ll_chm_one_channel_drops");
+        chm[5] = 0x01u;
+        connect(); rx_llcp(chm, sizeof(chm));
+        CHECK_EQ(c6_ll_is_connected(), 1u, "c6_ll_chm_two_channels_ok");
+    }
+    t_pass("c6_ll_connection_params_validated");
 }
 
 static void test_enc_bypass_rejected(void) {
@@ -173,6 +230,7 @@ void test_main(void) {
     CHECK_EQ(map_mac_page(), MAC_BASE, "map_ble_mac_page");
     test_enc_bypass_rejected();
     test_enc_procedure_ok();
+    test_conn_params_checked();
     t_puts("=== ALL C6 LINK LAYER TESTS PASSED ===\n");
     sys_exit(0);
 }
