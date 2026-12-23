@@ -1421,6 +1421,30 @@ static void test_m24_write_after_torn_record(void) {
     t_pass("M24_write_after_torn_record");
 }
 
+/* Evictions must still be reported as a gap after the repeater was rebooted. */
+static void test_low_gap_survives_reboot(void) {
+    CHECK_EQ(mount_fresh_spooler(0x2700u, 1u), 1u, "gap_mount");
+    Packet p;
+    SpoolFlashOps ops = mf_ops();
+    u32 n = 0u;
+    for (; n < 5u; n++) {
+        build_dm_pkt(&g_alice, &g_comp, 1766000000u + n, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"gap", 3u, &p);
+        CHECK(mc_spool_archive_pkt(&g_spool_server, &p, 1766000000u + n, 2u) != 0u, "gap_few");
+    }
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u, 0x2700u, 2u), 1u, "gap_re1");
+    CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_DM].max_evicted_seq, 0u, "gap_none_before_wrap");
+    while (g_spool_server.zones[SPOOL_ZONE_DM].max_evicted_seq == 0u && n < 4000u) {
+        build_dm_pkt(&g_alice, &g_comp, 1766000000u + n, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"gap", 3u, &p);
+        CHECK(mc_spool_archive_pkt(&g_spool_server, &p, 1766000000u + n, 2u) != 0u, "gap_fill");
+        n++;
+    }
+    u32 evicted = g_spool_server.zones[SPOOL_ZONE_DM].max_evicted_seq;
+    CHECK(evicted != 0u, "gap_evicted");
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u, 0x2700u, 3u), 1u, "gap_re2");
+    CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_DM].max_evicted_seq, evicted, "gap_kept_after_reboot");
+    t_pass("LOW_gap_survives_reboot");
+}
+
 /* M25: a stranger cannot walk through all key bytes to list everybody's messages. */
 static void test_m25_public_clients_limited(void) {
     static NodeState st;
@@ -1483,6 +1507,7 @@ int test_main(void) {
     test_m23_replay_does_not_fill_archive();
     test_m24_write_after_torn_record();
     test_m25_public_clients_limited();
+    test_low_gap_survives_reboot();
 
     t_puts("=== ALL MCSP v2.2 SPOOLER TESTS PASSED ===\n");
     return 0;

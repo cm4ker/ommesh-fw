@@ -412,6 +412,19 @@ static void zone_scan_mount(SpoolServer *srv, u32 z_idx) {
     }
     z->wr_sector = best_sec;
     z->wr_off    = best_end;
+
+    /* The eviction mark lives in RAM only. A zone writes its sectors in a circle, so if the
+     * sector after the newest one is in use, older records have been erased before: report a
+     * gap to clients that ask for something older than what is left. */
+    if (best_seq != 0u) {
+        SpoolFlashHdr h;
+        u32 nxt = (best_sec + 1u < z->sector_count) ? best_sec + 1u : 0u;
+        u32 nb  = z->base_addr + nxt * SPOOL_SECTOR_SIZE;
+        if (spool_verify_record(&srv->fl, nb, nb + SPOOL_SECTOR_SIZE, &h, NULL) != 0u &&
+            h.seq_id > 1u && h.seq_id - 1u > z->max_evicted_seq) {
+            z->max_evicted_seq = h.seq_id - 1u;
+        }
+    }
 }
 
 u32 mc_spool_server_mount(SpoolServer *srv, const SpoolFlashOps *fl,
