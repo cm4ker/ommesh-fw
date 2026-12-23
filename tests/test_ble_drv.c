@@ -786,6 +786,21 @@ static void rv32_test_2_l2cap_frag_att_nus_io_and_readv(void) {
     memset(over, 0x5A, sizeof(over));
     CHECK_EQ(hal_ble_send_frame(over, sizeof(over)), 0u, "c6_tx_reject_oversize");
 
+    /* A write that does not fit into the RX ring is refused, not confirmed and dropped */
+    u8 wreq[8] = { 0x12, 0x09, 0x00, 'q', 0, 0, 0, 0 };
+    for (u32 i = 0; i < 5; i++) {
+        wreq[4] = (u8)('0' + i);
+        c6_inject_att(wreq, 5, 0);
+        if (i < 4) CHECK_EQ(g_c6.tx_l2cap[4], 0x13u, "c6_rx_ring_write_ok");
+    }
+    CHECK(g_c6.tx_l2cap[4] == 0x01u && g_c6.tx_l2cap[5] == 0x12u && g_c6.tx_l2cap[8] == 0x11u,
+          "c6_rx_ring_full_refused");
+    for (u32 i = 0; i < 4; i++) {
+        CHECK_EQ(hal_ble_recv_frame(got, sizeof(got)), 2u, "c6_rx_ring_frame");
+        CHECK_EQ(got[1], (u32)('0' + i), "c6_rx_ring_order");
+    }
+    CHECK_EQ(hal_ble_recv_frame(got, sizeof(got)), 0u, "c6_rx_ring_drained");
+
     /* Queue an unread RX frame, then disconnect -> RXQ & link state must be flushed */
     c6_inject_att(rx_att, 43, 0);
     u32 adv_before = g_c6.adv_cnt;

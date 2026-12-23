@@ -379,6 +379,27 @@ _c6_host_on_l2cap_frag:
     li      a4, 256
     call    mc_ble_handle_att
     beqz    a0, .Ll2_att_chk_rx
+    /* Refuse a write before acknowledging it if the RX ring is full (as on S3) */
+    la      t0, g_c6_ble_host
+    lw      t1, C6_BLE_OFF_RX_LEN(t0)
+    beqz    t1, .Ll2_att_submit
+    la      t1, g_c6_rxq_count
+    lw      t1, 0(t1)
+    li      t2, C6_RXQ_SLOTS
+    bltu    t1, t2, .Ll2_att_submit
+    sw      zero, C6_BLE_OFF_RX_LEN(t0)
+    li      t1, 0x01                        /* ATT Error Response */
+    sb      t1, 0(sp)
+    la      t1, g_c6_l2_rx_buf
+    lbu     t1, 0(t1)
+    sb      t1, 1(sp)
+    li      t1, 9                           /* NUS RX */
+    sb      t1, 2(sp)
+    sb      zero, 3(sp)
+    li      t1, 0x11                        /* Insufficient Resources */
+    sb      t1, 4(sp)
+    li      a0, 5
+.Ll2_att_submit:
     mv      a2, a0
     li      a0, 0x0004
     mv      a1, sp
