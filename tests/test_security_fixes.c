@@ -480,7 +480,28 @@ static void test_owner_info_no_injection(void) {
     t_pass("sec_low_owner_info_no_injection");
 }
 
+/* A region must not become its own ancestor. */
+static u32 sec_cli_ok(const char *cmd) {
+    static u8 out[128];
+    u32 n = 0u;
+    while (cmd[n] != 0) n++;
+    n = mc_repeater_cli(&sec_node, (const u8 *)cmd, n, out, sizeof(out));
+    return (n >= 2u && (memcmp(out, "OK", 2u) == 0 || memcmp(out, " OK", 3u) == 0)) ? 1u : 0u;
+}
+
+static void test_region_no_cycle(void) {
+    sec_init_node(&sec_node, 0x48u, MC_ADV_TYPE_REPEATER);
+    SEC_EQ(sec_cli_ok("region put secA"), 1u, "low_region_a");
+    SEC_EQ(sec_cli_ok("region put secB secA"), 1u, "low_region_b");
+    SEC_EQ(sec_cli_ok("region put secA secA"), 0u, "low_region_self_parent");
+    SEC_EQ(sec_cli_ok("region put secA secB"), 0u, "low_region_loop");
+    SEC_EQ(sec_cli_ok("region remove secB"), 1u, "low_region_remove_b");
+    SEC_EQ(sec_cli_ok("region remove secA"), 1u, "low_region_remove_a");
+    t_pass("sec_low_region_no_cycle");
+}
+
 void test_security_fixes(void) {
+    test_region_no_cycle();
     test_owner_info_no_injection();
     test_rng_pool();
     test_peer_secret_cache();

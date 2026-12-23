@@ -91,10 +91,25 @@ static RegionSlot *rmap_find_prefix(RegionMapState *m, const u8 *name, u32 nlen)
     return NULL;
 }
 
+/* Is `id` the region `anc` itself or somewhere below it? */
+static bool rmap_is_under(const RegionMapState *m, u16 id, u16 anc) {
+    for (u32 depth = 0u; depth <= RMAP_MAX && id != 0u; depth++) {
+        if (id == anc) return true;
+        u16 up = 0u;
+        for (u32 i = 1u; i < RMAP_MAX; i++) {
+            if (m->slots[i].used && m->slots[i].id == id) { up = m->slots[i].parent; break; }
+        }
+        id = up;
+    }
+    return id != 0u;    /* a loop that is already there */
+}
+
 static RegionSlot *rmap_put(RegionMapState *m, const u8 *name, u32 nlen, u16 parent_id, u16 force_id) {
     if (nlen == 0u || nlen > RMAP_NAME_MAX) return NULL;
     RegionSlot *ex = rmap_find_exact(m, name, nlen);
     if (ex) {
+        /* A region below itself could never be listed or removed again */
+        if (ex->id != 0u && rmap_is_under(m, parent_id, ex->id)) return NULL;
         if (ex->id != 0u) ex->parent = parent_id;
         return ex;
     }
@@ -105,7 +120,7 @@ static RegionSlot *rmap_put(RegionMapState *m, const u8 *name, u32 nlen, u16 par
             s->used   = 1u;
             s->id     = force_id ? force_id : m->next_id++;
             if (s->id >= m->next_id) m->next_id = (u16)(s->id + 1u);
-            s->parent = parent_id;
+            s->parent = (parent_id == s->id) ? 0u : parent_id;  /* stored by an older version */
             s->flags  = 0u;
             memcpy(s->name, name, nlen);
             s->name[nlen] = '\0';
