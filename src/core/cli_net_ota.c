@@ -970,6 +970,23 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
 
+    /* get/set fw.floor: oldest release counter accepted over the air */
+    if (mc_str_eq(cmd, len, "get fw.floor")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos, cp->ota_floor);
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "set fw.floor off")) {
+        if (!serial) {
+            mc_buf_puts(resp, cap, &pos, "Error: the version floor can only be lifted on the serial console");
+            return pos;
+        }
+        cp->ota_floor   = 0u;
+        cp->prefs_dirty = 1u;
+        mc_buf_puts(resp, cap, &pos, "OK - older signed releases are accepted after a reboot");
+        return pos;
+    }
+
     /* get/set fw.owner */
     if (mc_str_eq(cmd, len, "get fw.owner")) {
 #if defined(ROLE_COMPANION)

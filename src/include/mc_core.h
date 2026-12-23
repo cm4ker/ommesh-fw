@@ -533,6 +533,7 @@ typedef struct {
     u8  acl_ts_dirty;     /* volatile: an admin's last_ts moved since the last ACL save */
     u32 acl_ts_since_ms;  /* volatile: uptime of the first such unsaved command */
     u8  fw_root_off;      /* 1 = the owner unpinned the root on purpose ("set fw.root off") */
+    u32 ota_floor;        /* highest release counter that ever ran well here; survives a rollback */
 } CliPrefs;
 
 #define MC_COMP_ADV_LOCAL 1u

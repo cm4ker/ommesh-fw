@@ -557,6 +557,9 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
                 cp->fw_root_cnt = 0u;
                 cp->fw_root_off = 1u;
             }
+        } else if ((v = match_pfx(p, "ota_floor=")) != 0) {
+            cp->ota_floor = parse_scaled(v, 1u);
+            if (cp->ota_floor > g_comp_ota_policy.min_build) g_comp_ota_policy.min_build = cp->ota_floor;
         } else if ((v = match_pfx(p, "ota_owner=")) != 0) {
             u32 oc = parse_fps(v, g_comp_ota_owners);
             g_comp_ota_policy.owner_cnt = oc;
@@ -1695,6 +1698,11 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
     } else if (cp->fw_root_off) {
         mc_buf_puts(scratch_4k, cap, &pos, "ota_root=unpinned\n");
+    }
+    if (cp->ota_floor != 0u) {
+        mc_buf_puts(scratch_4k, cap, &pos, "ota_floor=");
+        mc_buf_put_u32(scratch_4k, cap, &pos, cp->ota_floor);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }
     if (g_comp_ota_policy.owner_cnt > 0u) {
         mc_buf_puts(scratch_4k, cap, &pos, "ota_owner=");

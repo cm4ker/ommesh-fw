@@ -389,6 +389,9 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                     cp->fw_root_cnt = 0u;
                     cp->fw_root_off = 1u;
                 }
+            } else if ((v = match_pfx(cur, "ota_floor=")) != NULL) {
+                cp->ota_floor = parse_scaled(v, 1u);
+                if (cp->ota_floor > g_rptr_ota_policy.min_build) g_rptr_ota_policy.min_build = cp->ota_floor;
             } else if ((v = match_pfx(cur, "ota_owner=")) != NULL) {
                 u32 oc = parse_fps(v, g_rptr_ota_owners);
                 g_rptr_ota_policy.owner_cnt = oc;
@@ -788,6 +791,7 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
     } else {
         kv_fps(scratch_4k, cap, &pos, "ota_root", g_rptr_ota_roots, g_rptr_ota_policy.root_cnt);
     }
+    if (cp->ota_floor != 0u) kv_u32(scratch_4k, cap, &pos, "ota_floor", cp->ota_floor);
     kv_fps(scratch_4k, cap, &pos, "ota_owner", g_rptr_ota_owners, g_rptr_ota_policy.owner_cnt);
     kv_u32(scratch_4k, cap, &pos, "fw_mode", cp->fw_mode);
     kv_u32(scratch_4k, cap, &pos, "fw_channel", cp->fw_channel);

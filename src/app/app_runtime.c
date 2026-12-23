@@ -176,6 +176,25 @@ static void app_rt_ble_pair_window_poll(u32 now_ms) {
     }
 }
 
+/* ============================================================================
+ * Release floor: a rollback must not reopen the way to releases older than one
+ * that has already run well on this node.
+ * ============================================================================ */
+#ifndef MCFW_COUNTER
+#define MCFW_COUNTER 0u
+#endif
+#define OTA_FLOOR_AFTER_MS 600000u
+
+static void app_rt_ota_floor_poll(u32 now_ms) {
+    static u8 s_done;
+    if (s_done || now_ms < OTA_FLOOR_AFTER_MS) return;
+    s_done = 1u;
+    if ((u32)(MCFW_COUNTER) > g_cli_prefs.ota_floor) {
+        g_cli_prefs.ota_floor   = (u32)(MCFW_COUNTER);
+        g_cli_prefs.prefs_dirty = 1u;
+    }
+}
+
 static void app_rt_poll_button(u32 now_ms) {
 #if !MC_HAS_DISPLAY
     (void)now_ms;
@@ -623,6 +642,7 @@ void app_main(void) {
 #endif
 
         app_rt_ble_pair_window_poll(now_ms);
+        app_rt_ota_floor_poll(now_ms);
         u32 ble_first = app_plat_ble_poll_before_wifi();
         if (ble_first && role_poll_ble(now_ms) != 0u) active_net = 1u;
 

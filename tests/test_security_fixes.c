@@ -243,6 +243,29 @@ static void test_root_pinning(void) {
     t_pass("sec_h6_root_pinned_from_serial_only");
 }
 
+/* M9: after a rollback the node still refuses releases older than one it already ran. */
+static void test_release_floor(void) {
+    static u8 out[128];
+    u32 n;
+    (void)sec_load_root("ota_floor=50\n");
+    SEC_EQ(g_rptr_ota_policy.min_build, 50u, "m9_floor_above_running_build");
+    SEC_EQ(mc_repeater_save_prefs(&sec_node, &sec_flash, SEC_BASE, sec_scratch), 1u, "m9_save");
+    mc_cli_prefs_reset();
+    mc_cli_prefs_ensure_init();
+    SEC_EQ(mc_repeater_load_mcrs_flash(&sec_node, &sec_flash, SEC_BASE, sec_scratch), 1u, "m9_reload");
+    SEC_EQ(g_rptr_ota_policy.min_build, 50u, "m9_floor_persists");
+    g_rptr_cli_non_serial = 1u;
+    n = mc_repeater_cli(&sec_node, (const u8 *)"set fw.floor off", 16u, out, sizeof(out));
+    SEC_CHECK(n > 5u && memcmp(out, "Error", 5u) == 0, "m9_remote_reset_denied");
+    SEC_EQ(g_cli_prefs.ota_floor, 50u, "m9_remote_reset_no_effect");
+    g_rptr_cli_non_serial = 0u;
+    n = mc_repeater_cli(&sec_node, (const u8 *)"set fw.floor off", 16u, out, sizeof(out));
+    SEC_CHECK(n > 2u && memcmp(out, "OK", 2u) == 0, "m9_serial_reset_ok");
+    SEC_EQ(g_cli_prefs.ota_floor, 0u, "m9_serial_reset_effect");
+    mc_cli_prefs_reset();
+    t_pass("sec_m9_release_floor");
+}
+
 /* H11: the public default password must not admit strangers for the whole uptime. */
 static u32 sec_login(u8 seed_byte, u32 ts, const char *pw) {
     static NodeState who;
@@ -291,6 +314,7 @@ static void test_default_password_window(void) {
 void test_security_fixes(void) {
     test_default_password_window();
     test_root_pinning();
+    test_release_floor();
     test_admin_replay_survives_reboot();
     test_companion_rcli_replay();
 }
