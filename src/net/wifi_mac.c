@@ -1007,6 +1007,9 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
             return 0;
         }
         if (!(kinfo & WPA2_KEY_INFO_MIC)) return 0;
+        /* The handshake is over: a repeated M2 or M4 must not touch the installed key or reset
+         * its packet numbers (key stream reuse). A client starts anew with an association. */
+        if (st->flags & WIFI_FLG_PTK_VALID) return 0;
         u8 saved_mic[16], calc[16];
         if (!(kinfo & WPA2_KEY_INFO_SECURE)) {
             /* AP M2: derive candidate PTK and verify MIC BEFORE mutating state */
@@ -1035,6 +1038,7 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
         memset(st->rx_pn, 0, sizeof(st->rx_pn));
         memset(st->rx_pn_tid, 0, sizeof(st->rx_pn_tid));
         st->flags |= (u8)(WIFI_FLG_PTK_VALID | WIFI_FLG_GTK_VALID | WIFI_FLG_AP_CLI_AUTH);
+        st->flags &= (u8)~WIFI_FLG_AP_M2_OK;
         return 3;
     }
 

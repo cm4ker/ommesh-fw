@@ -583,8 +583,20 @@ static void test_wifi_mac(void) {
     CHECK_MEM(sta + WIFI_OFF_GTK, ap + WIFI_OFF_GTK, 16, "STA unwrapped AP GTK exact!");
 
     /* AP receives M4 -> verifies MIC -> installs PTK! */
-    ev = mc_wifi_handle_rx(ap, frame_b, tx_len, frame_a, &tx_len, eth_buf, &eth_len);
+    u32 m4_len = tx_len;
+    ev = mc_wifi_handle_rx(ap, frame_b, m4_len, frame_a, &tx_len, eth_buf, &eth_len);
     CHECK((ap[WIFI_OFF_FLAGS] & WIFI_FLG_PTK_VALID) != 0, "AP PTK installed");
+    {
+        /* A repeated M4 must not restart the packet numbers of the installed key */
+        const u8 pn_tx[6] = { 0x55u, 1u, 0u, 0u, 0u, 0u }, pn_rx[6] = { 0x77u, 2u, 0u, 0u, 0u, 0u };
+        u8 sv_tx[6], sv_rx[6];
+        memcpy(sv_tx, ap + WIFI_OFF_TX_PN, 6); memcpy(sv_rx, ap + WIFI_OFF_TX_PN + 8u, 6);
+        memcpy(ap + WIFI_OFF_TX_PN, pn_tx, 6); memcpy(ap + WIFI_OFF_TX_PN + 8u, pn_rx, 6);
+        (void)mc_wifi_handle_rx(ap, frame_b, m4_len, frame_a, &tx_len, eth_buf, &eth_len);
+        CHECK_MEM(ap + WIFI_OFF_TX_PN, pn_tx, 6, "M26: replayed M4 keeps TX PN");
+        CHECK_MEM(ap + WIFI_OFF_TX_PN + 8u, pn_rx, 6, "M26: replayed M4 keeps RX PN");
+        memcpy(ap + WIFI_OFF_TX_PN, sv_tx, 6); memcpy(ap + WIFI_OFF_TX_PN + 8u, sv_rx, 6);
+    }
     CHECK((ap[WIFI_OFF_FLAGS] & WIFI_FLG_AP_CLI_AUTH) != 0, "AP client authenticated");
     t_pass("802.11 STA<->AP WPA2-PSK 4-Way Handshake + GTK unwrap");
 
