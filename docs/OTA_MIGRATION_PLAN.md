@@ -68,7 +68,8 @@ python tools/package_release.py `
 
 ### A. ESP32-S3 / ESP32-C6 репитеры (Wi-Fi / LoRa / USB) — с полным автооткатом
 ```powershell
-# 1) Через Wi-Fi (в консоли/удалённо по LoRa выполнить `start ota`, получить 6-значный code):
+# 1) Через Wi-Fi (в консоли/удалённо по LoRa выполнить `start ota`: ответ содержит пароль точки доступа
+#    MeshCore-OTA и 6-значный code, оба новые при каждом запуске; для TCP :5000 сначала выполнить `fw tcp`):
 curl --data-binary @build\release-r300\heltec-v4-repeater-0.9.0-asm.1-r300.mcfw `
   "http://<node-ip-or-192.168.4.1>/update?code=<CODE>"
 
