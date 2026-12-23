@@ -64,6 +64,13 @@ bool mc_rx_delay_offer(McRxDelayQueue *q, NodeState *node, const Packet *pkt,
                                mc_radio_airtime_ms(&node->radio, wire_len));
     if (!delay) return false;
     mc_mesh_note_rx(node, pkt);
+    /* Echoes of a packet that already waits here would only fill the queue */
+    u8 hash[MC_MAX_HASH_SIZE], other[MC_MAX_HASH_SIZE];
+    mc_mesh_dedup_hash(pkt, hash);
+    for (u32 k = 0u; k < q->count; ++k) {
+        mc_mesh_dedup_hash(&q->slots[q->order[k]].pkt, other);
+        if (memcmp(hash, other, 8u) == 0) return true;
+    }
     if (q->count == MC_RX_DELAY_CAP) {
         mc_stats_note_err_event();
         return true; /* never bypass the delay when congested */
