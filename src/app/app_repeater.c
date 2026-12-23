@@ -48,6 +48,11 @@ static u32            g_adv_sent_boot;
 static u32            g_adv_defer_until_ms;
 static u32            g_ble_cur_pin;
 static u32            g_ble_cur_is_ota;
+static u8             g_rep_bonds[RPTR_BONDS_MAX_LEN] __attribute__((aligned(4)));
+static u32            g_rep_bonds_len;
+static u32            g_rep_bonds_retry_ms;
+static u8             g_rep_bonds_loaded;
+static u8             g_rep_bonds_save;
 static u32            g_bridge_en;
 static u8             g_boot_seed[MC_SEED_SIZE];
 
@@ -214,12 +219,59 @@ static void rep_send_advert(u32 force_direct) {
 /* ============================================================================
  * BLE Control & CLI Helpers
  * ============================================================================ */
+/* Bonds must outlive a reboot: new pairings need the PIN on the screen or, without a screen,
+ * the first 15 minutes, and a phone that is already paired must not depend on either. */
+static void rep_bonds_take(void) {
+    const u8 *p = NULL;
+    u32 n = hal_ble_take_bonds_dirty(&p);
+    /* Pairings of an open window ("fw ble open", PIN 0) end with that window */
+    if (n == 0u || n > sizeof(g_rep_bonds) || !p || g_ble_cur_pin == 0u) return;
+    memcpy(g_rep_bonds, p, n);
+    g_rep_bonds_len      = n;
+    g_rep_bonds_loaded   = 1u;
+    g_rep_bonds_save     = 1u;
+    g_rep_bonds_retry_ms = 0u;
+}
+
+static void rep_bonds_flush(u32 force) {
+    rep_bonds_take();
+    u32 base = app_plat_rptr_store_base();
+    if (g_rep_bonds_save == 0u || g_cli_prefs.erase_req != 0u || app_plat_is_sim() || base == 0u) return;
+    if (force == 0u && g_rep_bonds_retry_ms != 0u && (i32)(hal_millis() - g_rep_bonds_retry_ms) < 0) return;
+    if (app_plat_can_bg_flash() == 0u) {
+        if (force == 0u) return;    /* the flash is blocked until the phone disconnects */
+        role_stop_ble();
+    }
+    hal_wdt_feed();
+    if (mc_repeater_save_bonds(app_plat_flash_ops(), base, g_rep_bonds, g_rep_bonds_len) != 0u) {
+        g_rep_bonds_save = 0u;
+    } else {
+        g_rep_bonds_retry_ms = (hal_millis() + 5000u) | 1u;
+        mc_stats_note_err_event();
+    }
+    hal_wdt_feed();
+}
+
+/* The store was erased: nothing kept in RAM may bring the old phones back. */
+static void rep_bonds_drop(void) {
+    g_rep_bonds_len    = 0u;
+    g_rep_bonds_save   = 0u;
+    g_rep_bonds_loaded = 1u;
+    g_ble_cur_pin      = 0u;
+}
+
 static void rep_start_ble(u32 pin, u32 is_ota, u32 until_ms) {
+    rep_bonds_take();
+    if (g_rep_bonds_loaded == 0u && !app_plat_is_sim() && app_plat_rptr_store_base() != 0u) {
+        g_rep_bonds_len    = mc_repeater_load_bonds(app_plat_flash_ops(), app_plat_rptr_store_base(), g_rep_bonds);
+        g_rep_bonds_loaded = 1u;
+    }
     app_plat_ble_pre_start();
     app_rt_ble_pair_window_open(hal_millis());
     g_ble_cur_pin    = pin;
     g_ble_cur_is_ota = is_ota;
-    u32 ok = hal_ble_start(g_node_state.node_name, pin, NULL, 0u, is_ota);
+    u32 ok = hal_ble_start(g_node_state.node_name, pin, g_rep_bonds_len ? g_rep_bonds : NULL,
+                           g_rep_bonds_len, is_ota);
     if (ok != 0u || MC_HAS_SW_BLE) {
         g_app_ble_active = 1u;
         g_ble_ota_until  = until_ms;
@@ -229,6 +281,7 @@ static void rep_start_ble(u32 pin, u32 is_ota, u32 until_ms) {
 void role_stop_ble(void) {
     if (g_app_ble_active == 0u && g_ble_ota_until == 0u) return;
     app_plat_ble_stop_quiesce(8u, 5u);
+    rep_bonds_take();
     hal_ble_stop();
     g_app_ble_active = 0u;
     g_ble_ota_until  = 0u;
@@ -264,6 +317,15 @@ void role_apply_ble_req(u32 now_ms) {
         rep_start_ble(rep_ble_pin(), 0u, 0xFFFFFFFFu);
     } else if (req == 2u) {
         role_stop_ble();
+    } else if (req == 3u) {     /* "ble forget" */
+        u32 was_on = g_app_ble_active;
+        role_stop_ble();
+        rep_bonds_drop();
+        if (!app_plat_is_sim() && app_plat_rptr_store_base() != 0u &&
+            mc_repeater_erase_bonds(app_plat_flash_ops(), app_plat_rptr_store_base()) == 0u) {
+            app_rt_serial_puts("ERR: BLE bonds not erased, repeat 'ble forget'\r\n");
+        }
+        if (was_on) rep_start_ble(rep_ble_pin(), 0u, 0xFFFFFFFFu);
     }
 }
 
@@ -275,7 +337,8 @@ void role_ble_watch(u32 now_ms) {
                   g_ui_ota_state == 0u;
     u32 defer = (g_frm_state != 0u || g_line_len != 0u) ? 1u : 0u;
     app_plat_ble_watch(now_ms, enabled, defer, g_node_state.node_name,
-                       g_ble_cur_pin, g_ble_cur_is_ota, NULL, 0u, NULL, 0u, NULL);
+                       g_ble_cur_pin, g_ble_cur_is_ota,
+                       g_ble_cur_pin ? g_rep_bonds : NULL, (u32)sizeof(g_rep_bonds), NULL, 0u, NULL);
 }
 
 static u32 rep_handle_ble_cli(const u8 *cmd, u32 len, u32 now_ms, u8 *resp, u32 cap) {
@@ -289,6 +352,11 @@ static u32 rep_handle_ble_cli(const u8 *cmd, u32 len, u32 now_ms, u8 *resp, u32 
     if (app_rt_eq_str(cmd, len, "ble off")) {
         g_cli_prefs.ble_apply_req = 2u;
         mc_buf_puts(resp, cap, &pos, "OK BLE OFF");
+        return pos;
+    }
+    if (app_rt_eq_str(cmd, len, "ble forget")) {
+        g_cli_prefs.ble_apply_req = 3u;
+        mc_buf_puts(resp, cap, &pos, "OK all paired phones removed");
         return pos;
     }
     if (app_rt_eq_str(cmd, len, "ble status")) {
@@ -345,6 +413,7 @@ static u32 rep_handle_ble_cli(const u8 *cmd, u32 len, u32 now_ms, u8 *resp, u32 
  * Shutdown / Storage Flush
  * ============================================================================ */
 static void rep_flush_all_before_shutdown(void) {
+    rep_bonds_flush(1u);
     mc_repeater_acl_ts_poll(0u, 1u);
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     u8 pd = ps ? ps->prefs_dirty : 0u;
@@ -363,12 +432,15 @@ static void rep_flush_all_before_shutdown(void) {
     if ((pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty) != 0u) {
         mc_ota_sync_active_policy((const ReleasePolicy *)&g_rptr_ota_policy);
     }
+    u32 erased = g_cli_prefs.erase_req;
     (void)mc_repeater_flush_dirty_force(&g_node_state, ps, fl, mcrs_base, app_plat_scratch_4k(),
                                         hal_millis(), &g_persist_retry, app_rt_serial_log_cb);
+    if (erased != 0u && g_cli_prefs.erase_req == 0u) rep_bonds_drop();
 }
 
 void role_poll_save(u32 now_ms, u32 force) {
     if (force) { rep_flush_all_before_shutdown(); return; }
+    rep_bonds_flush(0u);
     mc_repeater_acl_ts_poll(now_ms, 0u);
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     u8 pd = ps ? ps->prefs_dirty : 0u;
@@ -382,8 +454,10 @@ void role_poll_save(u32 now_ms, u32 force) {
     if ((pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty) != 0u) {
         mc_ota_sync_active_policy((const ReleasePolicy *)&g_rptr_ota_policy);
     }
+    u32 erased = g_cli_prefs.erase_req;
     (void)mc_repeater_flush_dirty(&g_node_state, ps, app_plat_flash_ops(), mcrs_base,
                                   app_plat_scratch_4k(), now_ms, &g_persist_retry, app_rt_serial_log_cb);
+    if (erased != 0u && g_cli_prefs.erase_req == 0u) rep_bonds_drop();
 }
 
 u32  role_force_save(u32 for_reboot)       { (void)for_reboot; return 1u; }

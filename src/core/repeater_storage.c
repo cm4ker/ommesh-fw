@@ -930,6 +930,28 @@ u32 mc_repeater_erase_storage(const FlashOps *fl, u32 data_base) {
     return 1u;
 }
 
+/* BLE bonds (HAL export format, up to 4 x 50 bytes) live at +0xC000/+0xD000 of the store.
+ * +0x8000/+0x9000, where companions keep theirs, holds the OTA trial mark on repeaters. */
+u32 mc_repeater_save_bonds(const FlashOps *fl, u32 data_base, const u8 *bonds, u32 len) {
+    if (!fl || !bonds || len == 0u || len > RPTR_BONDS_MAX_LEN) return 0u;
+    return mc_storage_save_pair_safe(fl, data_base + 0xC000u, data_base + 0xD000u, bonds, len);
+}
+
+u32 mc_repeater_load_bonds(const FlashOps *fl, u32 data_base, u8 *out) {
+    if (!fl || !out) return 0u;
+    i32 n = mc_storage_load_pair_safe(fl, data_base + 0xC000u, data_base + 0xD000u, out, RPTR_BONDS_MAX_LEN);
+    for (u32 len = 50u; len <= RPTR_BONDS_MAX_LEN; len += 50u) {
+        if (n == (i32)len) return len;
+    }
+    return 0u;
+}
+
+u32 mc_repeater_erase_bonds(const FlashOps *fl, u32 data_base) {
+    if (!fl) return 0u;
+    u32 ok = mc_storage_erase_verified(fl, data_base + 0xC000u) ? 1u : 0u;
+    return (mc_storage_erase_verified(fl, data_base + 0xD000u) && ok) ? 1u : 0u;
+}
+
 #define RPTR_CLOCK_MIN_SEC 1715806200u
 
 u32 mc_repeater_save_clock(NodeState *node, const FlashOps *fl, u32 data_base) {

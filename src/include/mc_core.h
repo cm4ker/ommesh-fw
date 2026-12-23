@@ -536,7 +536,7 @@ typedef struct {
     /* Companion-only opt-ins. Never inherit the shared/repeater defaults. */
     u8 comp_local_2m, comp_flood_h;
     u8 comp_advert_rearm; /* volatile bit mask; not serialized */
-    u8 ble_apply_req;     /* volatile: 0=none, 1=start BLE, 2=stop BLE; not serialized */
+    u8 ble_apply_req;     /* volatile: 0=none, 1=start BLE, 2=stop BLE, 3=forget bonds; not serialized */
     u16 screen_timeout_s; /* auto-off screen timeout in seconds (5..300, default 15) */
     u8  screen_home;      /* favorite/home screen page index (0..pages-1, default 0) */
     u8  acl_ts_dirty;     /* volatile: an admin's last_ts moved since the last ACL save */
@@ -818,6 +818,10 @@ i32  mc_log_find_latest_addr(const FlashOps *fl, u32 start_addr, u32 end_addr, u
 u32  mc_storage_load_clock(const FlashOps *fl, u32 addr, u8 *scratch);
 u32  mc_storage_save_clock(const FlashOps *fl, u32 addr, u8 *scratch, u32 epoch);
 u32  mc_storage_save_pair_safe(const FlashOps *fl, u32 sec_a, u32 sec_b, const u8 *data, u32 len);
+#define RPTR_BONDS_MAX_LEN 200u
+u32  mc_repeater_save_bonds(const FlashOps *fl, u32 data_base, const u8 *bonds, u32 len);
+u32  mc_repeater_load_bonds(const FlashOps *fl, u32 data_base, u8 *out);
+u32  mc_repeater_erase_bonds(const FlashOps *fl, u32 data_base);
 i32  mc_storage_load_pair_safe(const FlashOps *fl, u32 sec_a, u32 sec_b, u8 *out, u32 out_cap);
 u32  mc_storage_log_append_stream(const FlashOps *fl, u32 start_addr, u32 end_addr, u32 len,
                                   void (*read_fn)(void *sctx, u32 offset, u8 *dst, u32 len),

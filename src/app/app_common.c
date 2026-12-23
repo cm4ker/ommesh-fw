@@ -1302,7 +1302,7 @@ void app_plat_ble_watch(u32 now_ms, u32 enabled, u32 defer,
     hal_wdt_feed();
     hal_ble_stop();
     u32 dirty = 0u, n = 0u;
-    if (!APP_IS_REPEATER && bonds_buf && bonds_cap) {
+    if (bonds_buf && bonds_cap) {
         u32 (*snap)(const u8 **, u32 *) = (u32 (*)(const u8 **, u32 *))mc_weak_ptr((void *)hal_s3_ble_snapshot_bonds);
         const u8 *pairs = NULL;
         if (snap) {

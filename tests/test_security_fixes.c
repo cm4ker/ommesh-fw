@@ -621,6 +621,29 @@ static void test_future_sender_clock(void) {
     t_pass("sec_future_sender_clock");
 }
 
+/* Bonds of a repeater survive a reboot, leave the OTA trial mark next door alone and go with a
+ * factory reset. */
+static void test_repeater_bonds(void) {
+    static u8 in[RPTR_BONDS_MAX_LEN], out[RPTR_BONDS_MAX_LEN];
+    static const u8 mark[3] = { 1u, 2u, 3u };
+    memset(sec_nor, 0xFF, sizeof(sec_nor));
+    for (u32 i = 0u; i < sizeof(in); i++) in[i] = (u8)(i * 7u + 1u);
+    SEC_EQ(mc_repeater_load_bonds(&sec_flash, SEC_BASE, out), 0u, "bond_blank");
+    SEC_EQ(mc_storage_save_pair_safe(&sec_flash, SEC_BASE + 0x8000u, SEC_BASE + 0x9000u, mark, 3u), 1u, "bond_mark");
+    SEC_EQ(mc_repeater_save_bonds(&sec_flash, SEC_BASE, in, 50u), 1u, "bond_save_1");
+    SEC_EQ(mc_repeater_save_bonds(&sec_flash, SEC_BASE, in, 200u), 1u, "bond_save_4");
+    SEC_EQ(mc_repeater_save_bonds(&sec_flash, SEC_BASE, in, 201u), 0u, "bond_too_long");
+    SEC_EQ(mc_repeater_load_bonds(&sec_flash, SEC_BASE, out), 200u, "bond_load");
+    SEC_CHECK(memcmp(in, out, sizeof(in)) == 0, "bond_content");
+    SEC_EQ((u32)mc_storage_load_pair_safe(&sec_flash, SEC_BASE + 0x8000u, SEC_BASE + 0x9000u, out, 8u), 3u, "bond_mark_kept");
+    SEC_EQ(mc_repeater_erase_bonds(&sec_flash, SEC_BASE), 1u, "bond_forget");
+    SEC_EQ(mc_repeater_load_bonds(&sec_flash, SEC_BASE, out), 0u, "bond_gone");
+    SEC_EQ(mc_repeater_save_bonds(&sec_flash, SEC_BASE, in, 50u), 1u, "bond_save_again");
+    SEC_EQ(mc_repeater_erase_storage(&sec_flash, SEC_BASE), 1u, "bond_factory");
+    SEC_EQ(mc_repeater_load_bonds(&sec_flash, SEC_BASE, out), 0u, "bond_gone_after_factory");
+    t_pass("sec_repeater_bonds");
+}
+
 /* The app can bring back a clock that was set far ahead, but not turn it back a little. */
 static u32 sec_set_time(u32 ts) {
     static u8 in[8], out[64];
@@ -649,6 +672,7 @@ static void test_companion_time(void) {
 void test_security_fixes(void) {
     test_companion_time();
     test_future_sender_clock();
+    test_repeater_bonds();
     test_clock_sync_bounds();
     test_region_load_timeout();
     test_acl_roles();
