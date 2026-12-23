@@ -518,7 +518,24 @@ static void test_acl_roles(void) {
     t_pass("sec_low_acl_roles");
 }
 
+/* A forgotten `region load` must not swallow commands forever. */
+static void test_region_load_timeout(void) {
+    static u8 out[64];
+    sec_init_node(&sec_node, 0x4Bu, MC_ADV_TYPE_REPEATER);
+    sec_node.uptime_ms = 5000u;
+    (void)mc_repeater_cli(&sec_node, (const u8 *)"region load", 11u, out, sizeof(out));
+    sec_node.uptime_ms = 9000u;
+    (void)mc_repeater_cli(&sec_node, (const u8 *)"lost", 4u, out, sizeof(out));
+    SEC_CHECK(mc_cli_region_is_loading(), "low_load_active");
+    sec_node.uptime_ms = 69000u;
+    u32 n = mc_repeater_cli(&sec_node, (const u8 *)"ver", 3u, out, sizeof(out));
+    SEC_CHECK(!mc_cli_region_is_loading(), "low_load_ended");
+    SEC_CHECK(n > 5u && memcmp(out, "ommes", 5u) == 0, "low_load_command_runs");
+    t_pass("sec_low_region_load_timeout");
+}
+
 void test_security_fixes(void) {
+    test_region_load_timeout();
     test_acl_roles();
     test_region_no_cycle();
     test_owner_info_no_injection();

@@ -821,6 +821,7 @@ static void mark_cli_dirty_if_mutated(const u8 *cmd, u32 cmd_len, const u8 *resp
 
 u32 mc_repeater_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap) {
     /* Interactive `region load` preserves leading indentation & accepts blank line */
+    if (node) mc_cli_region_load_tick(node->uptime_ms);
     if (mc_cli_region_is_loading()) {
         return mc_cli_region_load_line(cmd, cmd_len, resp, resp_cap);
     }

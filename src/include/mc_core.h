@@ -763,6 +763,7 @@ u32 mc_companion_flush_prefs(NodeState *node, const FlashOps *fl,
                              void (*log_write)(const u8 *buf, u32 len));
 
 bool mc_cli_region_is_loading(void);
+void mc_cli_region_load_tick(u32 now_ms);
 u32  mc_cli_region_load_line(const u8 *line, u32 len, u8 *resp, u32 cap);
 u32  mc_cli_region_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap);
 u32  mc_cli_region_serialize(u8 *out, u32 cap);

@@ -30,6 +30,7 @@ typedef struct {
 static RegionMapState g_rmap;
 static RegionMapState g_rmap_tmp;
 static u8             g_rmap_loading;
+static u32            g_rmap_loading_ms;   /* uptime of the last loaded line */
 static u16            g_rmap_stack[8];
 static u8             g_rmap_stack_valid[8];
 
@@ -183,6 +184,20 @@ static u32 rmap_export_tree(const RegionMapState *m, u8 *out, u32 cap) {
  * ============================================================================ */
 bool mc_cli_region_is_loading(void) {
     return g_rmap_loading != 0u;
+}
+
+/* `region load` swallows every following command. Without the closing blank line it ends by
+ * itself after a minute; the regions stay as they were. Call it before each command. */
+#define RMAP_LOAD_IDLE_MS 60000u
+void mc_cli_region_load_tick(u32 now_ms) {
+    if (g_rmap_loading == 0u) return;
+    if (g_rmap_loading == 1u) {
+        g_rmap_loading = 2u;                /* first command after `region load` */
+    } else if ((now_ms - g_rmap_loading_ms) >= RMAP_LOAD_IDLE_MS) {
+        g_rmap_loading = 0u;
+        return;
+    }
+    g_rmap_loading_ms = now_ms;
 }
 
 u32 mc_cli_region_load_line(const u8 *line, u32 len, u8 *resp, u32 cap) {
