@@ -210,6 +210,9 @@ hal_flash_read:
     movs    r0, #1
     bx      lr
 
+    .equ FLASH_APP_START,   0x00026000      /* first page after SoftDevice S140 */
+    .equ FLASH_APP_END,     0x000F4000      /* Adafruit bootloader */
+
 /* u32 hal_flash_erase_page / hal_flash_erase_sector(u32 page_addr) -> 0=ok */
     .global hal_flash_erase_sector
     .type hal_flash_erase_sector, %function
@@ -224,7 +227,10 @@ hal_flash_erase_page:
     sub     r0, r0, #0x01000000
     b       hal_qspi_erase_sector
 .Lfe_internal:
-    cmp     r0, #0x00100000
+    /* Only the application area: never the MBR and SoftDevice below or the bootloader above */
+    cmp     r0, #FLASH_APP_START
+    blo     .Lfe_oob
+    cmp     r0, #FLASH_APP_END
     bhs     .Lfe_oob
     push    {r4-r6, lr}
     mov     r4, r0
@@ -252,8 +258,8 @@ hal_flash_erase_page:
     movs    r0, #1
     bx      lr
 
-/* u32 hal_flash_write(u32 addr, const u8 *src, u32 len) (4-byte aligned words)
- * -> 0=ok, non-zero=err */
+/* u32 hal_flash_write(u32 addr, const u8 *src, u32 len) -> 0=ok, non-zero=err
+ * addr must be word aligned; a tail of 1..3 bytes is padded with 0xFF */
     .global hal_flash_write
     .type hal_flash_write, %function
     .thumb_func
@@ -263,10 +269,41 @@ hal_flash_write:
     sub     r0, r0, #0x01000000
     b       hal_qspi_write
 .Lfw_internal:
+    tst     r2, #3
+    beq     .Lfw_words
+    push    {r4-r6, lr}
+    sub     sp, sp, #8
+    mov     r4, r0
+    mov     r5, r1
+    mov     r6, r2
+    bic     r2, r2, #3
+    bl      .Lfw_words              /* whole words; also checks the range */
+    cbnz    r0, 9f
+    mvn     r3, #0
+    str     r3, [sp]
+    bic     r1, r6, #3
+    adds    r0, r4, r1
+    adds    r1, r5, r1
+    and     r2, r6, #3
+    mov     r3, sp
+1:  subs    r2, r2, #1
+    ldrb    r12, [r1, r2]
+    strb    r12, [r3, r2]
+    bne     1b
+    mov     r1, sp
+    movs    r2, #4
+    bl      .Lfw_words
+9:  add     sp, sp, #8
+    pop     {r4-r6, pc}
+
+    .thumb_func
+.Lfw_words:
     push    {r4-r8, lr}
     mov     r4, r0                  /* dst flash addr */
     mov     r5, r1                  /* src */
-    ldr     r3, =0x00100000
+    cmp     r4, #FLASH_APP_START
+    blo     .Lfw_oob
+    ldr     r3, =FLASH_APP_END
     cmp     r4, r3
     bhs     .Lfw_oob
     subs    r3, r3, r4
