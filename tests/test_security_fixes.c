@@ -565,6 +565,14 @@ static void test_clock_sync_bounds(void) {
             SEC_EQ(sec_node.rtc_sec, ok[trusted][i] ? ts[i] + 1u : 1765000000u, "low_clock_sync");
         }
     }
+    mc_timesync_note_set(&sec_node, TIME_CLOCK_TRUSTED);
+    sec_node.rtc_sec = 1765000000u;
+    g_rptr_cli_sender_ts = 1765000000u;
+    (void)mc_repeater_cli(&sec_node, (const u8 *)"time 2100000000", 15u, out, sizeof(out));
+    SEC_EQ(sec_node.rtc_sec, 1765000000u, "low_time_epoch_remote_bounded");
+    g_rptr_cli_sender_ts = 0u;
+    (void)mc_repeater_cli(&sec_node, (const u8 *)"time 2100000000", 15u, out, sizeof(out));
+    SEC_EQ(sec_node.rtc_sec, 2100000000u, "low_time_epoch_serial_free");
     mc_timesync_note_set(&sec_node, TIME_CLOCK_UNKNOWN);
     t_pass("sec_low_clock_sync_bounds");
 }

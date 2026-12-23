@@ -211,10 +211,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         }
         /* Forward steps cannot be undone over the air, so a wrong clock of one admin phone must
          * not carry the node away: no impossible dates, and no big jump from a trusted time. */
-        u32 (*trust_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_timesync_get_clock_state);
-        if (g_rptr_cli_sender_ts >= CLOCK_SET_MAX_SEC ||
-            (trust_fn && trust_fn() == TIME_CLOCK_TRUSTED &&
-             g_rptr_cli_sender_ts - node->rtc_sec > 86400u)) {
+        if (g_rptr_cli_sender_ts >= CLOCK_SET_MAX_SEC || !mc_cli_ts_plausible(node, g_rptr_cli_sender_ts)) {
             mc_buf_puts(resp, cap, &pos, "ERR: time out of range");
             return pos;
         }
@@ -660,6 +657,10 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         u32 secs = (u32)secs_i;
         if (secs <= node->rtc_sec && !(serial && secs > 1715806200u)) {
             mc_buf_puts(resp, cap, &pos, "(ERR: clock cannot go backwards)");
+            return pos;
+        }
+        if (!serial && !mc_cli_ts_plausible(node, secs)) {  /* same limit as "clock sync" */
+            mc_buf_puts(resp, cap, &pos, "ERR: time out of range");
             return pos;
         }
         node->rtc_sec = secs;
