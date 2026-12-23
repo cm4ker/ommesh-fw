@@ -884,7 +884,7 @@ void role_tick_loop(u32 now_ms, u32 *active_net) {
     }
 #if MC_HAS_WIFI
     if (g_spool_server.pend_count != 0u &&
-        ((g_txq.count == 0u && !app_rt_radio_is_rx(now_ms)) || g_spool_server.pend_count >= 12u)) {
+        ((g_txq.count == 0u && !app_rt_radio_is_rx(now_ms)) || g_spool_server.pend_count >= SPOOL_PENDING_RX_CAP - 2u)) {
         mc_spool_poll_flush(&g_spool_server);
     }
 #endif
