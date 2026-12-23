@@ -57,7 +57,7 @@
 .equ C6_CONN_TX_CNT,            8
 .equ C6_CONN_TX_STRIDE,         64          /* 18B hdr + 31B max payload + pad */
 .equ C6_HOST_RXQ_CNT,           8
-.equ C6_HOST_RXQ_STRIDE,        40          /* +0=llid, +1=len, +4..=payload(32B) */
+.equ C6_HOST_RXQ_STRIDE,        40          /* +0=llid, +1=len, +2=rx_enc, +4..=payload(32B) */
 
 /* --- Static HP SRAM Hardware DMA Descriptors & LL State --- */
     .section .bss.ble_c6_ll, "aw", @nobits
@@ -148,6 +148,7 @@ g_c6_conn_tx_in_hw:     .space 4            /* number of TX PDUs handed to HW */
 g_c6_conn_enc_rx:       .space 4            /* 1 when RX encrypted */
 g_c6_conn_enc_tx:       .space 4            /* 1 when TX encrypted */
 g_c6_conn_enc_state:    .space 4            /* 0=clear, 1=wait_start_rsp, 2=enc */
+g_c6_conn_ce_rx_enc:    .space 4            /* enc_rx as armed in HW for the current CE */
 g_c6_conn_tx_pkt_cnt:   .space 8            /* 64-bit TX CCM packet counter */
 g_c6_conn_rx_pkt_cnt:   .space 8            /* 64-bit RX CCM packet counter */
 g_c6_conn_ltk_valid:    .space 4
@@ -326,6 +327,9 @@ _c6_ll_push_host_rx:
     mv      a2, t5
 1:  sb      a0, 0(t4)                       /* llid */
     sb      a2, 1(t4)                       /* len */
+    la      t5, g_c6_conn_ce_rx_enc
+    lw      t5, 0(t5)
+    sb      t5, 2(t4)                       /* 1 = HW decrypted & MIC-checked this PDU */
     addi    t4, t4, 4
     li      t5, 0
 2:  bgeu    t5, a2, 3f
@@ -867,6 +871,8 @@ _c6_ll_arm_conn_event:
     or      t1, t1, t3
 1:  la      t2, g_c6_conn_enc_rx
     lw      t2, 0(t2)
+    la      t3, g_c6_conn_ce_rx_enc
+    sw      t2, 0(t3)                       /* what this CE really decrypts with */
     beqz    t2, 2f
     li      t3, 0x20000000                  /* bit29 = RX enc enable */
     or      t1, t1, t3
@@ -1644,7 +1650,7 @@ c6_ll_tx_l2cap_pdu:
     ret
 
 /* ============================================================================
- * Internal: _c6_ll_handle_llcp(const u8 *pdu, u32 len)
+ * Internal: _c6_ll_handle_llcp(const u8 *pdu, u32 len, u32 rx_encrypted)
  *   Handles received LLCP Control PDUs (LLID=3) in main-loop poll context.
  * ============================================================================ */
     .balign 4
@@ -2006,6 +2012,13 @@ _c6_ll_handle_llcp:
     j       .Lllcp_ret
 
 .Lllcp_start_enc_rsp:
+    /* This PDU unlocks ATT, so it proves nothing unless we asked for it (enc_state == 1 is
+     * only reachable from LL_ENC_REQ with a valid LTK) and HW decrypted it with that LTK. */
+    la      t0, g_c6_conn_enc_state
+    lw      t0, 0(t0)
+    li      t1, 1
+    bne     t0, t1, .Lllcp_ret              /* unsolicited or repeated -> ignore */
+    beqz    a2, .Lllcp_term                 /* plaintext during encryption start -> drop link */
     /* Master sent encrypted LL_START_ENC_RSP -> enable TX encryption & reply LL_START_ENC_RSP! */
     la      t0, g_c6_conn_enc_tx
     li      t1, 1
@@ -2072,6 +2085,7 @@ c6_ll_poll:
 .Llp_do_llcp:
     mv      a0, a1
     mv      a1, a2
+    lbu     a2, 2(s1)                       /* received encrypted? */
     call    _c6_ll_handle_llcp
     j       .Llp_rx_loop
 .Llp_rx_done:

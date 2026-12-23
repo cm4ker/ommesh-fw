@@ -307,6 +307,10 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 *crt, "src/proto/storage_fs.c", "src/app/app_common.c",
                 "arch/arm/hal/nvmc_rng.S", "tests/test_arm_flashops.c",
             ]))
+        if arch == "rv32":
+            arch_suites.append(("ble-ll", "rv32-ble-ll", arch, [
+                *ble_crypto, "tests/ble_ll_rv32_wrap.S", *crt, "tests/test_ble_c6_ll.c",
+            ]))
         if arch in ("rv32", "xtensa"):
             arch_suites.append(("comp-identity", f"{arch}-comp-identity", arch, [
                 *crt, *xt_div, "src/proto/storage_fs.c",

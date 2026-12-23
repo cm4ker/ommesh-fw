@@ -79,7 +79,7 @@ python tools/proto_conformance.py --port auto
 
 Key flags on `tools/verify_all.py`:
 - `--arch arm,rv32,xtensa` — restrict architectures
-- `--suite crypto|protocol|ota|ble|rs-ext|proto-parity|console-api|ui-ota|wifi|sensors|ble-drv` (or `<arch>-<suite>`)
+- `--suite crypto|protocol|ota|ble|rs-ext|proto-parity|console-api|ui-ota|wifi|sensors|ble-drv|ble-ll` (or `<arch>-<suite>`)
 - `--board <name>` — restrict board firmware builds
 - `--only-qemu` / `--only-build` / `--skip-purity` / `--no-cache`
 - `-j N` — parallel worker count (default `min(6, cpu_count)`; use `-j 1` for sequential logs)
