@@ -2995,7 +2995,16 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
         if (g_wifi_tcp_tick_ms == 0u || (u32)(now_ms - g_wifi_tcp_tick_ms) >= 1000u) {
             g_wifi_tcp_tick_ms = now_ms ? now_ms : 1u;
             u32 comp_idle = wrt_tcp_ota_open(now_ms) ? 900000u : 60000u;
+            u32 http = g_wifi_app.ota_sock;
+            u32 http_up = (http < TCPSOCK_MAX &&
+                           g_wifi_net.socks[http].role == TCP_ROLE_HTTP_OTA &&
+                           g_wifi_net.socks[http].state == TCP_ST_ESTABLISHED) ? 1u : 0u;
             u32 tlen = mc_tcp_tick(&g_wifi_net, now_ms, comp_idle, g_wifi_eth_tx);
+            if (http_up && g_wifi_net.socks[http].state != TCP_ST_ESTABLISHED) {
+                /* The upload was abandoned: the next client starts from a clean state */
+                mc_wapp_ota_abort_conn(&g_wifi_app);
+                wrt_ap_ota_abort();
+            }
             if (tlen > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, tlen);
         }
     }

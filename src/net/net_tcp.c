@@ -5,6 +5,8 @@
 #include "mc_net.h"
 
 #define TCP_LOCAL_MSS 1200u
+#define TCP_HTTP_IDLE_MS     60000u
+#define TCP_TAKEOVER_IDLE_MS 15000u  /* another host may take a :5000 session silent this long */
 
 static u32 tcp_build_seg(NetState *net, TcpSock *sk, u8 flags,
                          const u8 *data, u32 data_len, u8 *eth_out) {
@@ -143,12 +145,14 @@ u32 mc_tcp_tick(NetState *net, u32 now_ms, u32 comp_idle_ms, u8 *tx_out) {
                 }
                 tcp_reap_sock(sk);
             }
-        } else if (st == (u8)TCP_ST_ESTABLISHED &&
-                   (sk->flags & 0x02u) &&
-                   sk->role == (u8)TCP_ROLE_COMPANION && comp_idle_ms > 0u) {
+        } else if (st == (u8)TCP_ST_ESTABLISHED && (sk->flags & 0x02u) &&
+                   ((sk->role == (u8)TCP_ROLE_COMPANION && comp_idle_ms > 0u) ||
+                    sk->role == (u8)TCP_ROLE_HTTP_OTA)) {
+            /* A client that vanished without FIN must not hold the port until Wi-Fi restarts */
+            u32 idle_ms = (sk->role == (u8)TCP_ROLE_HTTP_OTA) ? TCP_HTTP_IDLE_MS : comp_idle_ms;
             if (sk->timer_ms == 0u) {
                 sk->timer_ms = ts;
-            } else if ((u32)(now_ms - sk->timer_ms) >= comp_idle_ms) {
+            } else if ((u32)(now_ms - sk->timer_ms) >= idle_ms) {
                 if (tx_out && tx_len == 0u) {
                     tx_len = tcp_build_seg(net, sk, (u8)(TCP_FLG_FIN | TCP_FLG_ACK), 0, 0u, tx_out);
                 }
@@ -210,7 +214,10 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
             match = (i32)i;
             break;
         }
-        if ((sk->role == (u8)TCP_ROLE_COMPANION ||
+        if (((sk->role == (u8)TCP_ROLE_COMPANION &&
+              /* The same host reconnects at once; another one must not cut a live session */
+              (sk->rip == src_ip || sk->state != (u8)TCP_ST_ESTABLISHED ||
+               (u32)(now_ms - sk->timer_ms) >= TCP_TAKEOVER_IDLE_MS)) ||
              (sk->role == (u8)TCP_ROLE_HTTP_OTA &&
               (sk->state == (u8)TCP_ST_SYN_RCVD ||
                sk->state == (u8)TCP_ST_FIN_WAIT1 ||

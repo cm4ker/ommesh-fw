@@ -2776,6 +2776,24 @@ static void test_wifi_liveness_regressions(void) {
         mc_tcp_tick(t_cli, 15500u, 60000u, eth_rep); /* +5.5s -> reaps */
         CHECK_EQ(t_cli[NET_OFF_SOCKS + (u32)c1 * TCPSOCK_SIZE + TCP_OFF_STATE], (u32)TCP_ST_CLOSED,
                  "TCP tick: FIN_WAIT1 reaped to CLOSED after 5s");
+        /* M30: an abandoned upload gives port 80 back; a live :5000 session is not cut by others */
+        u8 *s80 = t_srv + NET_OFF_SOCKS + (u32)l80 * TCPSOCK_SIZE;
+        u8 *s50 = t_srv + NET_OFF_SOCKS + (u32)l5000 * TCPSOCK_SIZE;
+        s80[TCP_OFF_STATE] = TCP_ST_ESTABLISHED; wr_le32(s80 + 24u, 20000u);
+        mc_tcp_tick(t_srv, 79000u, 60000u, eth_rep);
+        CHECK_EQ(s80[TCP_OFF_STATE], (u32)TCP_ST_ESTABLISHED, "M30: active upload kept at 59 s");
+        mc_tcp_tick(t_srv, 80000u, 60000u, eth_rep);
+        CHECK_EQ(s80[TCP_OFF_STATE], (u32)TCP_ST_LISTEN, "M30: abandoned upload reaped after 60 s");
+        s50[TCP_OFF_STATE] = TCP_ST_ESTABLISHED; wr_le32(s50 + 24u, 100000u);
+        wr_le32(s50 + 8u, 0x0904A8C0u); s50[4] = 0x34u; s50[5] = 0x12u; /* session of 192.168.4.9 */
+        i32 c5 = mc_tcp_connect(t_cli, 0x0104A8C0u, TCP_PORT_COMPANION, TCP_ROLE_COMPANION, eth_tmp, &tx_l);
+        CHECK(c5 >= 0, "M30: SYN from another host built");
+        tx_l = 0;
+        mc_net_rx_eth(t_srv, eth_tmp, 58u, 105000u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(s50[TCP_OFF_STATE], (u32)TCP_ST_ESTABLISHED, "M30: live session survives a foreign SYN");
+        CHECK_EQ(tx_l, 0u, "M30: foreign SYN not answered");
+        mc_net_rx_eth(t_srv, eth_tmp, 58u, 116000u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(s50[TCP_OFF_STATE], (u32)TCP_ST_SYN_RCVD, "M30: silent session can be taken over");
         t_pass("TCP mc_tcp_tick Timeout Sweep (SYN_RCVD + FIN_WAIT1) + HTTP_OTA SYN_RCVD Recovery");
     }
 
