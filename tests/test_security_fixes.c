@@ -383,7 +383,22 @@ static void test_discover_resp_solicited(void) {
     t_pass("sec_m17_discover_resp_solicited");
 }
 
+/* M18: ten wrong passwords close the door for strangers, not for the known admin. */
+static void test_login_lockout_spares_admin(void) {
+    sec_init_node(&sec_node, 0x43u, MC_ADV_TYPE_REPEATER);
+    g_rptr_admin_cnt = 0u;
+    memcpy(sec_node.admin_pass, "secret1", 8u);
+    memcpy(sec_node.guest_pass, "guests", 7u);
+    SEC_EQ(sec_login(0x71u, 1700000100u, "secret1"), 1u, "m18_admin_first_login");
+    for (u32 i = 0u; i < 10u; i++) (void)sec_login(0x72u, 1700000200u + i, "wrong");
+    SEC_EQ(sec_login(0x73u, 1700000300u, "secret1"), 0u, "m18_stranger_locked_out");
+    SEC_EQ(sec_login(0x71u, 1700000400u, "secret1"), 1u, "m18_known_admin_gets_in");
+    g_rptr_admin_cnt = 0u;
+    t_pass("sec_m18_login_lockout_spares_admin");
+}
+
 void test_security_fixes(void) {
+    test_login_lockout_spares_admin();
     test_discover_resp_solicited();
     test_discover_limit();
     test_airtime_budget_clock_back();

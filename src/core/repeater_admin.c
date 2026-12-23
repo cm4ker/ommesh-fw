@@ -230,7 +230,11 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
     if (plen < 51u || plen > MC_MAX_PACKET_PAYLOAD || pkt->payload[0] != node->pub_key[0]) {
         return 0u;
     }
-    if (mc_pass_throttle_check && !mc_pass_throttle_check(node, node->uptime_ms, 0u)) {
+    /* Wrong passwords of strangers must not lock out peers that already have access. The key
+     * exchange below proves that the sender owns this public key. */
+    const AdminAclEntry *known = find_acl_slot(&pkt->payload[1]);
+    if ((!known || known->perm == 0u || known->shared_login != 0u) &&
+        mc_pass_throttle_check && !mc_pass_throttle_check(node, node->uptime_ms, 0u)) {
         return 0u;
     }
 
