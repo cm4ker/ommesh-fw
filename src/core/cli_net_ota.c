@@ -32,6 +32,7 @@ extern u32  mc_ui_cli_screen(const NodeState *node, const u8 *arg, u32 arg_len, 
 #if MC_HAS_WIFI
 extern void hal_esp_ota_select_slot(u32 slot, u32 st) __attribute__((weak));
 extern u32  g_esp_booted_slot __attribute__((weak));
+extern u32  mc_ota_slot_bootable(void) __attribute__((weak));
 #endif
 extern void *g_ota_active_sess __attribute__((weak));
 extern void mc_ota_sync_active_policy(const void *pol) __attribute__((weak));
@@ -859,7 +860,8 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
 #if MC_HAS_WIFI
         const u32 *booted = (const u32 *)mc_weak_ptr((void *)&g_esp_booted_slot);
         void (*sel)(u32, u32) = (void (*)(u32, u32))mc_weak_ptr((void *)hal_esp_ota_select_slot);
-        if (booted && sel) {
+        u32 (*slot_ok)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_ota_slot_bootable);
+        if (booted && sel && slot_ok && slot_ok() != 0u) {
             sel((*booted) ^ 1u, 2u);
             node->flags |= NODE_FLAG_REBOOT;
             mc_buf_puts(resp, cap, &pos, "OK - switching to previous fw, rebooting in 2s (~15s offline)");

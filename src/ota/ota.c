@@ -160,6 +160,52 @@ static u32 ota_memeq(const u8 *a, const u8 *b, u32 n) {
     return (diff == 0u) ? 1u : 0u;
 }
 
+/* ============================================================================
+ * Unverified images stay unbootable: the first word of the slot (ESP image magic /
+ * Cortex-M initial SP) is kept in RAM and reaches flash only after the image hash
+ * matched. "fw rollback", the bootloader and a power cut then all see an invalid
+ * image instead of whatever OTA_DATA has put there.
+ * ============================================================================ */
+static u8 g_ota_head[4] __attribute__((aligned(4))); /* flash DMA source */
+static u8 g_ota_head_held;
+
+static u32 ota_img_write(const OtaTargetVtable *vt, void *ctx, u32 off, const u8 *src, u32 len) {
+    if (off == 0u && len >= sizeof(g_ota_head)) {
+        memcpy(g_ota_head, src, sizeof(g_ota_head));
+        g_ota_head_held = 1u;
+        off  = (u32)sizeof(g_ota_head);
+        src += sizeof(g_ota_head);
+        len -= (u32)sizeof(g_ota_head);
+        if (len == 0u) return 1u;
+    }
+    return vt->write(ctx, off, src, len);
+}
+
+static u32 ota_img_read(const OtaTargetVtable *vt, void *ctx, u32 off, u8 *dst, u32 len) {
+    if (!vt->read(ctx, off, dst, len)) return 0u;
+    if (g_ota_head_held) {
+        for (u32 i = off; i < sizeof(g_ota_head) && i - off < len; i++) dst[i - off] = g_ota_head[i];
+    }
+    return 1u;
+}
+
+/* Call only after ota_verify_image() accepted the whole image. */
+static u32 ota_img_release_head(const OtaTargetVtable *vt, void *ctx) {
+    if (!g_ota_head_held) return 1u;
+    if (!vt->write(ctx, 0u, g_ota_head, (u32)sizeof(g_ota_head))) return 0u;
+    g_ota_head_held = 0u;
+    return 1u;
+}
+
+/* 1 = the inactive slot starts with an image that once passed verification. */
+u32 mc_ota_slot_bootable(void) {
+    const OtaSession *s = (const OtaSession *)g_ota_active_sess;
+    u8 w[4];
+    if (!s || !s->vt || !s->vt->read || !s->vt->read(s->ctx, 0u, w, 4u)) return 0u;
+    if (s->vt->format_type == 1u) return ((mc_rd_le32(w) & 0xFFF00000u) == 0x20000000u) ? 1u : 0u;
+    return (w[0] == (u8)OTA_ESP_IMAGE_MAGIC) ? 1u : 0u;
+}
+
 static u32 ota_bsdiff_offtin(const u8 *p, u32 *hi_out, u32 *neg_out) {
     u32 lo = mc_rd_le32(p);
     u32 hi = mc_rd_le32(p + 4u);
@@ -221,7 +267,7 @@ static i32 ota_st_write_raw(void *ctx, const u8 *buf, u32 len) {
     }
     ota_feed_wdt();
     u32 aligned = len & ~3u;
-    if (aligned != 0u && !c->vt->write(c->vctx, c->dst_off, buf, aligned)) {
+    if (aligned != 0u && !ota_img_write(c->vt, c->vctx, c->dst_off, buf, aligned)) {
         c->err = OTA_ERR_FLASH_ERROR;
         return -1;
     }
@@ -255,7 +301,7 @@ static i32 ota_st_wbuf_append(OtaStreamCtx *c, const u8 *src, u32 len) {
                 }
                 ota_feed_wdt();
             }
-            if (!c->vt->write(c->vctx, c->dst_off, c->wbuf, 256u)) {
+            if (!ota_img_write(c->vt, c->vctx, c->dst_off, c->wbuf, 256u)) {
                 c->err = OTA_ERR_FLASH_ERROR;
                 return -1;
             }
@@ -374,7 +420,7 @@ static u32 ota_stage_zlib_stream(OtaSession *s, u8 *ring32k) {
         }
         u32 a4 = (c.wbuf_fill + 3u) & ~3u;
         for (u32 i = c.wbuf_fill; i < a4; i++) c.wbuf[i] = 0xFFu;
-        if (!c.vt->write(c.vctx, c.dst_off, c.wbuf, a4)) return OTA_ERR_FLASH_ERROR;
+        if (!ota_img_write(c.vt, c.vctx, c.dst_off, c.wbuf, a4)) return OTA_ERR_FLASH_ERROR;
         c.dst_off += c.wbuf_fill;
     }
     return (c.dst_off == s->raw_size) ? OTA_ERR_OK : OTA_ERR_BAD_IMAGE;
@@ -489,7 +535,7 @@ static u32 ota_verify_image(OtaSession *s, u32 image_len) {
         if (mc_rd_le32(meta + 12u) != load_addr) return OTA_ERR_BAD_IMAGE;
         if (mc_rd_le32(meta + 16u) != chip_id)   return OTA_ERR_BAD_IMAGE;
     } else {
-        if (!vt->read(ctx, 0u, meta, 24u)) return OTA_ERR_FLASH_ERROR;
+        if (!ota_img_read(vt, ctx, 0u, meta, 24u)) return OTA_ERR_FLASH_ERROR;
         if (meta[0] != (u8)OTA_ESP_IMAGE_MAGIC) return OTA_ERR_BAD_IMAGE;
         if (mc_rd_le16(meta + 12u) != (u16)chip_id) return OTA_ERR_BAD_IMAGE;
         check_inner = (meta[23] == 1u) ? 1u : 0u;
@@ -507,7 +553,7 @@ static u32 ota_verify_image(OtaSession *s, u32 image_len) {
         if ((off & 0x0FFFu) == 0u) ota_feed_wdt();
         u32 chunk = image_len - off;
         if (chunk > sizeof(buf)) chunk = sizeof(buf);
-        if (!vt->read(ctx, off, buf, chunk)) return OTA_ERR_FLASH_ERROR;
+        if (!ota_img_read(vt, ctx, off, buf, chunk)) return OTA_ERR_FLASH_ERROR;
         mc_sha256_update(whole_ctx, buf, chunk);
         if (off < inner_len) {
             u32 in_n = inner_len - off;
@@ -823,6 +869,7 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         }
 
         /* All checks passed — atomically activate new session */
+        g_ota_head_held = 0u;
         s->session_gen++;
         s->flags        = flags;
         s->raw_size     = raw_size;
@@ -907,7 +954,7 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
             wptr = pad_buf;
             wlen = a4;
         }
-        if (!s->vt->write(s->ctx, s->base_offset + off, wptr, wlen)) return 0u;
+        if (!ota_img_write(s->vt, s->ctx, s->base_offset + off, wptr, wlen)) return 0u;
 
         s->rx_bitmap[idx >> 3] |= (u8)(1u << (idx & 7u));
         s->received_cnt++;
@@ -965,6 +1012,7 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         }
         err = ota_verify_image(s, s->raw_size);
         if (err != OTA_ERR_OK) goto cm_err;
+        if (!ota_img_release_head(s->vt, s->ctx)) { err = OTA_ERR_FLASH_ERROR; goto cm_err; }
 
         err = s->vt->activate_with(s->ctx, s->raw_size, allow_no_rb);
         if (err != OTA_ERR_OK) goto cm_err; /* keep session alive on NoRollbackSpace */

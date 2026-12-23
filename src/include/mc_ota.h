@@ -197,6 +197,7 @@ void mc_ota_set_role(void *s, u8 role);
 u32  mc_ota_get_state(const void *s);
 u32  mc_ota_get_received_cnt(const void *s);
 u8   mc_ota_get_board(const void *s);
+u32  mc_ota_slot_bootable(void);
 u32  mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 void mc_ota_prime_running_info(void *session);
 u32  mc_ota_claim_owner(void *s);

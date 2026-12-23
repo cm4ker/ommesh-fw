@@ -36,6 +36,7 @@ extern i32  mc_inplace_reverse_plan(const u8 *old_img, u32 old_len, const u8 *ne
 extern u32  mc_inplace_install_step(u8 *flash_sim, u32 flash_size, u32 app_off, u32 plan_off, u32 req_off);
 extern void mc_ota_init(void *s, const void *vt, void *ctx);
 extern u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+extern u32  mc_ota_slot_bootable(void);
 extern u32  mc_fwstate_boot_trial(void *st);
 extern void mc_fwstate_confirm(void *st);
 extern u32  mc_fwpull_next_backoff_ms(u32 retry_idx, u32 rtt_ms);
@@ -488,11 +489,40 @@ int test_main(void) {
     orlen = mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_STATUS, 0, 0, ota_rsp, sizeof(ota_rsp));
     CHECK(orlen >= 5 && ota_rsp[0] == OTA_ERR_OK, "ota_status_ok");
 
+    /* Received but not verified yet: the slot must not start with a valid image head. */
+    CHECK_EQ(rd_le32(g_stage), 0xFFFFFFFFu, "ota_unverified_head_not_in_flash");
+    CHECK_MEM(g_stage + 4, raw_fw + 4, 124, "ota_rest_in_flash");
+    CHECK_EQ(mc_ota_slot_bootable(), 0u, "ota_unverified_slot_not_bootable");
+
     u8 req_commit[1] = { 0 };
     orlen = mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_COMMIT, req_commit, 1, ota_rsp, sizeof(ota_rsp));
     CHECK(orlen >= 1 && ota_rsp[0] == OTA_ERR_OK, "ota_commit_ok");
     CHECK_EQ(g_activated_size, 128u, "ota_activated_size");
+    CHECK_MEM(g_stage, raw_fw, 128, "ota_committed_image_exact");
+    CHECK_EQ(mc_ota_slot_bootable(), 1u, "ota_committed_slot_bootable");
     t_pass("ota_0xf0_0xf6_ooo_crc32_commit");
+
+    /* 6a. A signed manifest's size/hash with other bytes: COMMIT fails and the slot that
+     *     "fw rollback" would boot stays without a head, for raw and zlib transfers. */
+    {
+        mc_ota_init(g_ota_sess, &g_vt, 0);
+        g_activated_size = 0;
+        orlen = mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_BEGIN, req_begin, 39, ota_rsp, sizeof(ota_rsp));
+        CHECK(orlen >= 3 && ota_rsp[0] == OTA_ERR_OK, "ota_evil_begin");
+        for (u32 ci = 0; ci < 2; ci++) {
+            wr_le16(req_data + 0, (u16)ci);
+            memcpy(req_data + 2, raw_fw + ci * 64, 64);
+            if (ci == 0) req_data[2 + 40] ^= 0x01; /* attacker's code */
+            wr_le32(req_data + 66, mc_crc32(0, req_data, 66));
+            mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_DATA, req_data, 70, ota_rsp, sizeof(ota_rsp));
+        }
+        CHECK_EQ(mc_ota_slot_bootable(), 0u, "ota_evil_not_bootable_before_commit");
+        orlen = mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_COMMIT, req_commit, 1, ota_rsp, sizeof(ota_rsp));
+        CHECK(orlen >= 1 && ota_rsp[0] == OTA_ERR_HASH_MISMATCH, "ota_evil_commit_rejected");
+        CHECK_EQ(mc_ota_slot_bootable(), 0u, "ota_evil_not_bootable_after_commit");
+        CHECK_EQ(g_activated_size, 0u, "ota_evil_not_activated");
+        t_pass("ota_unverified_slot_never_bootable");
+    }
 
     /* 6b. Streaming >32 KiB zlib inflate (ring wrap + 17B read chunks + bad Adler-32)
      *     + Full flash-to-flash streaming ZLIB OTA commit (41,024 B in 32 KiB ring!) */
