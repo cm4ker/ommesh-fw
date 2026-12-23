@@ -102,7 +102,9 @@ u32 mc_telem_handle_sub(NodeState *node, const u8 *acl_slot,
         }
     }
     if (!slot) {
-        slot = &g_telem_subs[0];
+        /* All slots are in use: refuse, do not push out somebody's live subscription */
+        memset(reply_after_ts, 0, 4u);
+        return 4u;
     }
 
     memset(slot, 0, sizeof(*slot));
