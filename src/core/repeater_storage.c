@@ -942,6 +942,15 @@ static void report_flash_fail(void (*log_write)(const u8 *buf, u32 len),
     log_write(line, pos);
 }
 
+/* Turn moved admin timestamps into an ACL save: at once before a reboot or poweroff,
+ * otherwise at most one flash write per RPTR_ACL_TS_SAVE_MS of command traffic. */
+void mc_repeater_acl_ts_poll(u32 now_ms, u32 force) {
+    if (g_cli_prefs.acl_ts_dirty == 0u) return;
+    if (!force && (u32)(now_ms - g_cli_prefs.acl_ts_since_ms) < RPTR_ACL_TS_SAVE_MS) return;
+    g_cli_prefs.acl_ts_dirty = 0u;
+    g_cli_prefs.acl_dirty    = 1u;
+}
+
 u32 mc_repeater_flush_dirty(NodeState *node, PowerSaveState *ps,
                             const FlashOps *fl, u32 data_base, u8 *scratch_4k,
                             u32 now_ms, McPersistRetry *retry,

@@ -530,6 +530,8 @@ typedef struct {
     u8 ble_apply_req;     /* volatile: 0=none, 1=start BLE, 2=stop BLE; not serialized */
     u16 screen_timeout_s; /* auto-off screen timeout in seconds (5..300, default 15) */
     u8  screen_home;      /* favorite/home screen page index (0..pages-1, default 0) */
+    u8  acl_ts_dirty;     /* volatile: an admin's last_ts moved since the last ACL save */
+    u32 acl_ts_since_ms;  /* volatile: uptime of the first such unsaved command */
 } CliPrefs;
 
 #define MC_COMP_ADV_LOCAL 1u
@@ -733,6 +735,8 @@ typedef struct {
     u8  _pad[3];
 } McPersistRetry;
 
+#define RPTR_ACL_TS_SAVE_MS 10000u
+void mc_repeater_acl_ts_poll(u32 now_ms, u32 force);
 u32 mc_repeater_flush_dirty(NodeState *node, PowerSaveState *ps,
                             const FlashOps *fl, u32 data_base, u8 *scratch_4k,
                             u32 now_ms, McPersistRetry *retry,

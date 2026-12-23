@@ -252,6 +252,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             ("proto-parity", f"{arch}-proto-parity", arch, [
                 *crypto, *core, *proto_no_ui, *ota, radio,
                 *crt, "tests/mock_hal.c", "tests/test_proto_parity.c", "tests/test_rs291_prefs.c",
+                "tests/test_security_fixes.c",
             ]),
             ("gps-runtime", f"{arch}-gps-runtime", arch, [
                 *crypto, *core, *proto_no_ui, *ota, *net,

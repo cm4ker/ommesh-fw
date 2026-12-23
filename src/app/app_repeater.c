@@ -321,6 +321,7 @@ static u32 rep_handle_ble_cli(const u8 *cmd, u32 len, u32 now_ms, u8 *resp, u32 
  * Shutdown / Storage Flush
  * ============================================================================ */
 static void rep_flush_all_before_shutdown(void) {
+    mc_repeater_acl_ts_poll(0u, 1u);
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     u8 pd = ps ? ps->prefs_dirty : 0u;
     u8 any_dirty = pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty |
@@ -344,6 +345,7 @@ static void rep_flush_all_before_shutdown(void) {
 
 void role_poll_save(u32 now_ms, u32 force) {
     if (force) { rep_flush_all_before_shutdown(); return; }
+    mc_repeater_acl_ts_poll(now_ms, 0u);
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     u8 pd = ps ? ps->prefs_dirty : 0u;
     u8 any_dirty = pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty |

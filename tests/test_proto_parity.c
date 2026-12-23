@@ -5315,6 +5315,7 @@ static void test_25_multihop_cli_with_caps(void) {
 }
 
 void test_rs291_prefs(void);
+void test_security_fixes(void);
 static u32 make_contact_import(u8 *sender) {
     u8 cmd = CMD_EXPORT_CONTACT;
     u32 n = send_cmd(sender, &cmd, 1u);
@@ -5610,6 +5611,7 @@ int test_main(void) {
     test_rs291_prefs();
     test_26_contact_capacity();
     test_27_companion_remote_cli();
+    test_security_fixes();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

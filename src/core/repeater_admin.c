@@ -443,6 +443,11 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
     u32 is_retry        = (sender_ts == acl->last_ts) ? 1u : 0u;
     acl->last_ts        = sender_ts;
     node->last_admin_ts = sender_ts;
+    /* A replayed command must stay a replay after a reboot, "reboot" itself included. */
+    if (is_retry == 0u && g_cli_prefs.acl_ts_dirty == 0u) {
+        g_cli_prefs.acl_ts_dirty    = 1u;
+        g_cli_prefs.acl_ts_since_ms = node->uptime_ms;
+    }
 
     u32 text_len = 0u;
     u32 max_t = (u32)dec_len - 5u;
