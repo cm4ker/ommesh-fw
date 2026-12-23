@@ -26,6 +26,7 @@
 .equ BLE_HOST_OFF_NAME_LEN,    35   /* u8     name_len */
 .equ BLE_HOST_OFF_SMP_FLAGS,   36   /* u8     smp_flags */
 .equ BLE_HOST_OFF_FAIL_COUNT,  40   /* u32    smp_fail_count */
+.equ BLE_OFF_LTK_FRESH,        90   /* u8     1 = smp_ltk is from a pairing on this link */
 .equ BLE_HOST_OFF_LOCKOUT,     44   /* u32    lockout_until_ms */
 .equ BLE_HOST_OFF_NAME,        48   /* u8[24] device_name */
 .equ BLE_HOST_OFF_SMP_REQ,     72   /* u8[6]  smp_req */

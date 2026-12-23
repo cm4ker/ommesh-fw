@@ -432,7 +432,17 @@ int test_main(void) {
     rev_copy(req + 1, ea_be, 16);
     rlen = mc_ble_handle_smp(g_ble, 2000, req, 17, rsp, sizeof(rsp));
     CHECK(rlen == 17 && rsp[0] == 0x0D, "smp_dhkey_check_rsp");
-    CHECK_EQ(g_ble[BLE_OFF_AUTH], 1, "smp_authenticated");
+    /* The key is agreed, but the link is still in the clear: no access before encryption */
+    CHECK_EQ(g_ble[BLE_OFF_LTK_FRESH], 1, "smp_key_agreed");
+    CHECK_EQ(g_ble[BLE_OFF_AUTH], 0, "smp_no_access_before_encryption");
+    {
+        const u8 early[] = { 0x12, 0x09, 0x00, 'e', 'v', 'i', 'l' };
+        u8 er[8];
+        CHECK(mc_ble_handle_att(g_ble, early, sizeof(early), er, sizeof(er)) == 5u && er[0] == 0x01u &&
+              er[4] == ATT_ERR_INSUFF_ENC, "smp_plaintext_write_refused");
+        CHECK_EQ(ble_rx_len(g_ble), 0u, "smp_plaintext_write_dropped");
+    }
+    g_ble[BLE_OFF_AUTH] = 1; /* the link layer reports encryption */
 
     /* Compare derived LTK (on-air LE) */
     u8 ltk_air[16];

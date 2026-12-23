@@ -783,6 +783,7 @@
 #define BLE_HOST_OFF_NAME_LEN            (35)
 #define BLE_HOST_OFF_SMP_FLAGS           (36)
 #define BLE_HOST_OFF_FAIL_COUNT          (40)
+#define BLE_OFF_LTK_FRESH                (90)
 #define BLE_HOST_OFF_LOCKOUT             (44)
 #define BLE_HOST_OFF_NAME                (48)
 #define BLE_HOST_OFF_SMP_REQ             (72)

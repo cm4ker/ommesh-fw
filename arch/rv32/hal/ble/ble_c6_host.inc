@@ -630,6 +630,7 @@ _c6_reset_link_state:
     sh      t1, BLE_OFF_MTU(t0)
     sh      zero, BLE_OFF_CCCD(t0)
     sb      zero, BLE_OFF_AUTH(t0)
+    sb      zero, BLE_OFF_LTK_FRESH(t0)
     sb      zero, BLE_OFF_KEYED(t0)
     sb      zero, C6_BLE_OFF_SMP_STAGE(t0)
     sb      zero, C6_BLE_OFF_SMP_ROUND(t0)

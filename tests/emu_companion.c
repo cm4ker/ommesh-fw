@@ -110,6 +110,7 @@ static void comp_dispatch_frame(void) {
         }
     } else if (cmd == 0xB1u) {
         u32 n = mc_ble_handle_smp(g_ble_host, emu_now_ms, g_frm_in + 4, plen - 1u, g_frm_out + 3, 128u);
+        if (n > 0 && ((u8 *)g_ble_host)[BLE_OFF_LTK_FRESH]) ((u8 *)g_ble_host)[BLE_OFF_AUTH] = 1; /* no LL here */
         if (n > 0) {
             g_frm_out[0] = COMP_FRAME_OUT;
             g_frm_out[1] = (u8)(n & 0xFFu);

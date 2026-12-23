@@ -539,7 +539,7 @@ void role_on_cli_line(const u8 *line, u32 len, u32 now_ms) {
         return;
     }
     if (g_app_ble_active != 0u && line[0] == 0x06u) {
-        u32 n = mc_ble_handle_smp(&g_ble_host, now_ms, line + 1, len - 1u, g_cli_resp, 256u);
+        u32 n = mc_ble_handle_smp_no_ll(&g_ble_host, now_ms, line + 1, len - 1u, g_cli_resp, 256u);
         if (n > 0u) hal_serial_write(g_cli_resp, n);
         return;
     }

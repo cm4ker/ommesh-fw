@@ -705,7 +705,7 @@ u32 app_plat_ble_tunnel_dispatch(u8 op, const u8 *body, u32 plen, u32 now_ms,
         return 1u;
     }
     if (op == 0xB1u) {
-        *out_len = mc_ble_handle_smp(&g_ble_host, hal_millis(), body + 1, plen - 1u, out, 128u);
+        *out_len = mc_ble_handle_smp_no_ll(&g_ble_host, hal_millis(), body + 1, plen - 1u, out, 128u);
         return 1u;
     }
     return 0u;
@@ -1186,7 +1186,7 @@ u32 app_plat_ble_tunnel_dispatch(u8 op, const u8 *body, u32 plen, u32 now_ms,
         return 1u;
     }
     if (op == 'S') {
-        *out_len = mc_ble_handle_smp(&g_ble_host, now_ms, body + 1, plen - 1u, out, 256u);
+        *out_len = mc_ble_handle_smp_no_ll(&g_ble_host, now_ms, body + 1, plen - 1u, out, 256u);
         return 1u;
     }
 #else /* ARCH_XTENSA */
@@ -1197,7 +1197,7 @@ u32 app_plat_ble_tunnel_dispatch(u8 op, const u8 *body, u32 plen, u32 now_ms,
         return 1u;
     }
     if (op == 0xE6u) {
-        *out_len = mc_ble_handle_smp(&g_ble_host, now_ms, body + 1, plen - 1u, out, 256u);
+        *out_len = mc_ble_handle_smp_no_ll(&g_ble_host, now_ms, body + 1, plen - 1u, out, 256u);
         return 1u;
     }
     if (op == 0xE7u) {

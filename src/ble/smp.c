@@ -307,6 +307,7 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
         if (h->smp_stage != SMP_STAGE_CHECK) {
             return smp_fail_rsp(h, (u8)SMP_ERR_UNSPECIFIED, rsp, rsp_cap);
         }
+        h->ltk_fresh = 0u;
         u8 a1[7], a2[7], mackey[16], ltk_be[16], r16[16], ioc[3], exp_ea[16], rx_ea[16], eb[16];
         a1[0] = h->peer_addr_type;
         ble_flip_copy(a1 + 1u, h->peer_addr, 6u);
@@ -330,8 +331,10 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
         ioc[0] = h->smp_rsp[2]; ioc[1] = h->smp_rsp[1]; ioc[2] = h->smp_rsp[0];
         mc_ble_f6(mackey, h->smp_nonce, h->smp_peer_nonce, r16, ioc, a2, a1, eb);
 
-        h->authenticated    = 1u;
-        h->keyed            = 0u;
+        /* The peer knows the PIN, but the link is still in the clear: access opens when the
+         * link layer reports that encryption with this key is on. */
+        h->ltk_fresh        = 1u;
+        h->keyed            = 1u;
         h->smp_fail_count   = 0u;
         h->lockout_until_ms = 0u;
 

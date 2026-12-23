@@ -638,6 +638,7 @@ s3_hci_on_rx_from_ctrl:
     movi    a5, 0
     s16i    a5, a4, BLE_OFF_CCCD
     s8i     a5, a4, BLE_OFF_AUTH
+    s8i     a5, a4, BLE_OFF_LTK_FRESH
     s8i     a5, a4, BLE_OFF_KEYED
     s8i     a5, a4, S3_BLE_OFF_SMP_STAGE
     s8i     a5, a4, S3_BLE_OFF_SMP_ROUND
@@ -728,8 +729,8 @@ s3_hci_on_rx_from_ctrl:
     beqz    a8, .Lltk_neg
 
 .Lltk_chk_auth:
-    /* Prefer fresh LTK if BLE_OFF_AUTH is already set (just finished LESC DHKey) */
-    l8ui    a8, a6, BLE_OFF_AUTH
+    /* Prefer the LTK of a pairing that was finished on this link */
+    l8ui    a8, a6, BLE_OFF_LTK_FRESH
     beqz    a8, .Lltk_try_bond
     movi    a8, S3_BLE_OFF_LTK
     add     a7, a6, a8
@@ -829,6 +830,7 @@ s3_hci_on_rx_from_ctrl:
 
     movi    a5, g_s3_ble_host
     s8i     a4, a5, BLE_OFF_AUTH
+    s8i     a4, a5, BLE_OFF_LTK_FRESH
     s32i    a4, a5, S3_BLE_OFF_PREP_LEN
     s8i     a4, a5, BLE_OFF_KEYED
     s16i    a4, a5, BLE_OFF_CCCD
@@ -1204,7 +1206,7 @@ s3_hci_on_rx_from_ctrl:
     bnei    a6, 7, 4f               /* SMP_STAGE_ID_ADDR == 7 */
     beqz    a10, 1f                 /* 0-byte reply = valid ID_ADDR stored bond */
 4:  bnei    a6, 4, 2f               /* SMP_STAGE_CHECK == 4 */
-    l8ui    a8, a7, BLE_OFF_AUTH
+    l8ui    a8, a7, BLE_OFF_LTK_FRESH
     beqz    a8, 2f
 1:  movi    a8, 1
     movi    a9, g_s3_bonds_dirty

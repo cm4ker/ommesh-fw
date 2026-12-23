@@ -58,7 +58,8 @@ typedef struct {
     u8      smp_req[6];         /* +72 */
     u8      smp_rsp[6];         /* +78 */
     u8      smp_peer_id_addr[6];/* +84 */
-    u8      _pad[2];            /* +90 */
+    u8      ltk_fresh;          /* +90: smp_ltk was agreed on this very link */
+    u8      _pad[1];            /* +91 */
     u8      smp_priv[32];       /* +92 */
     u8      smp_pub[64];        /* +124 (X-coord at +124..+155) */
     u8      smp_peer_x[32];     /* +188 */
@@ -84,6 +85,7 @@ _Static_assert(offsetof(BleHost, smp_round)        == BLE_HOST_OFF_SMP_ROUND,  "
 _Static_assert(offsetof(BleHost, bond_count)       == BLE_HOST_OFF_BOND_COUNT, "BLE_HOST_OFF_BOND_COUNT");
 _Static_assert(offsetof(BleHost, name_len)         == BLE_HOST_OFF_NAME_LEN,   "BLE_HOST_OFF_NAME_LEN");
 _Static_assert(offsetof(BleHost, smp_fail_count)   == BLE_HOST_OFF_FAIL_COUNT, "BLE_HOST_OFF_FAIL_COUNT");
+_Static_assert(offsetof(BleHost, ltk_fresh)        == BLE_OFF_LTK_FRESH,       "BLE_OFF_LTK_FRESH");
 _Static_assert(offsetof(BleHost, lockout_until_ms) == BLE_HOST_OFF_LOCKOUT,    "BLE_HOST_OFF_LOCKOUT");
 _Static_assert(offsetof(BleHost, device_name)      == BLE_HOST_OFF_NAME,       "BLE_HOST_OFF_NAME");
 _Static_assert(offsetof(BleHost, smp_req)          == BLE_HOST_OFF_SMP_REQ,    "BLE_HOST_OFF_SMP_REQ");
@@ -117,6 +119,13 @@ u32  mc_ble_build_notify(const BleHost *h, const u8 *data, u32 len, u8 *out, u32
 
 /* BLE SMP LESC Pairing & Bond Management (src/ble/smp.c) */
 u32  mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_cap);
+/* For test tunnels without a link layer: nobody else reports the start of encryption */
+static inline u32 mc_ble_handle_smp_no_ll(BleHost *h, u32 now_ms, const u8 *req, u32 req_len,
+                                          u8 *rsp, u32 rsp_cap) {
+    u32 n = mc_ble_handle_smp(h, now_ms, req, req_len, rsp, rsp_cap);
+    if (n != 0u && h->ltk_fresh != 0u) h->authenticated = 1u;
+    return n;
+}
 u32  mc_ble_add_bond(BleHost *h, u8 addr_type, const u8 *addr6_air, const u8 *ltk16, const u8 *irk16);
 void mc_ble_bond_store(BleHost *h, u8 kind, const u8 *addr6_air, const u8 *ltk16, const u8 *irk16);
 void mc_ble_set_peer_addr(BleHost *h, u8 kind, const u8 *addr6_air);
