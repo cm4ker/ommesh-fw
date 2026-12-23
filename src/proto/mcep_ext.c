@@ -837,6 +837,8 @@ typedef struct {
     u32 remainder;               /* refill numerator modulo divisor */
 } DutyState;
 
+#define DUTY_CLOCK_BACK_MS 60000u
+
 /* Also copied by the companion wait estimator; not an on-flash structure. */
 _Static_assert(sizeof(DutyState) == 4u * sizeof(u32), "duty state size");
 
@@ -852,6 +854,12 @@ u32 mc_dutycycle_allow_x1000(void *d_ptr, u32 now_ms, u32 airtime_ms, u32 af_x10
         /* Refill at the OLD rate, preserving sub-ms credit across polls.
          * Divide before scaling so even UINT32_MAX elapsed cannot overflow. */
         u32 elapsed = now_ms - d->updated_at_ms;
+        /* A direct send reads the clock after the main loop did, so the queue may come with
+         * a slightly older time. That is no refill, and the mark must not move back. */
+        if (elapsed > 0u - DUTY_CLOCK_BACK_MS) {
+            elapsed = 0u;
+            now_ms = d->updated_at_ms;
+        }
         u32 rem;
         u32 whole = mc_udivmod32(elapsed, d->divisor, &rem);
         u32 refill = whole * 1000u +

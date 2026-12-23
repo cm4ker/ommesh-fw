@@ -311,7 +311,30 @@ static void test_default_password_window(void) {
     t_pass("sec_h11_default_password_only_after_power_up");
 }
 
+extern u32 mc_dutycycle_allow_x1000(void *d, u32 now_ms, u32 airtime_ms, u32 af_x1000);
+
+/* M15: a slightly older time from the queue must not refill the whole airtime budget. */
+static void test_airtime_budget_clock_back(void) {
+    static u32 duty[8];
+    memset(duty, 0, sizeof(duty));
+    /* 10 % duty cycle: 360 s of airtime per hour; use up all but 1 s */
+    SEC_EQ(mc_dutycycle_allow_x1000(duty, 100000u, 359000u, 9000u), 0u, "m15_spend");
+    i32 left = (i32)duty[0];
+    SEC_EQ(mc_dutycycle_allow_x1000(duty, 99950u, 0u, 9000u), 0u, "m15_older_time_ok");
+    SEC_EQ((u32)(i32)duty[0], (u32)left, "m15_no_refill");
+    SEC_EQ(duty[1], 100000u, "m15_mark_stays");
+    /* The normal refill still works, over the wrap of the ms clock too */
+    SEC_EQ(mc_dutycycle_allow_x1000(duty, 110000u, 0u, 9000u), 0u, "m15_later_ok");
+    SEC_EQ((u32)((i32)duty[0] - left), 1000u, "m15_refill_10pct");
+    duty[1] = 0xFFFFFF00u;
+    left = (i32)duty[0];
+    SEC_EQ(mc_dutycycle_allow_x1000(duty, 9744u, 0u, 9000u), 0u, "m15_wrap_ok");
+    SEC_EQ((u32)((i32)duty[0] - left), 1000u, "m15_refill_over_wrap");
+    t_pass("sec_m15_airtime_budget_clock_back");
+}
+
 void test_security_fixes(void) {
+    test_airtime_budget_clock_back();
     test_default_password_window();
     test_root_pinning();
     test_release_floor();

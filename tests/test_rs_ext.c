@@ -455,11 +455,13 @@ int test_main(void) {
     CHECK_EQ(mc_dutycycle_allow_x1000(duty, 0u, 36000u, 99000u), 0u, "dc_1_capacity");
     CHECK_EQ(mc_dutycycle_allow_x1000(duty, 50u, 0u, 0u), 100u, "switch_no_retroactive_refill");
     CHECK_EQ(mc_dutycycle_allow_x1000(duty, 150u, 100u, 0u), 0u, "dc_100_ready");
-    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 149u, 36000u, 99000u), 0u, "uint_max_idle_clamps_to_new_cap");
-    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 149u, 0u, 99000u), 10000u, "dc_1_wait_after_clamp");
-    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 10149u, 0xffffffffu, 99000u), 0x7fffffffu, "impossible_airtime_refused");
-    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 10149u, 0x7fffffffu, 99000u), 0u, "large_debit");
-    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 10149u, 0u, 99000u), 0x7fffffffu, "large_wait_saturated");
+    /* The longest idle time there is: up to 60 s below the wrap means "clock read earlier" (M15) */
+    u32 idle = 150u - 60001u;
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, idle, 36000u, 99000u), 0u, "longest_idle_clamps_to_new_cap");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, idle, 0u, 99000u), 10000u, "dc_1_wait_after_clamp");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, idle + 10000u, 0xffffffffu, 99000u), 0x7fffffffu, "impossible_airtime_refused");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, idle + 10000u, 0x7fffffffu, 99000u), 0u, "large_debit");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, idle + 10000u, 0u, 99000u), 0x7fffffffu, "large_wait_saturated");
     t_pass("flood_guard_pass_throttle_and_dutycycle");
 
     /* 6. Regions (#Europe=0xA347, #Russia=0x4068) & Room Server */
