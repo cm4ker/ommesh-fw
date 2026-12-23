@@ -534,7 +534,28 @@ static void test_region_load_timeout(void) {
     t_pass("sec_low_region_load_timeout");
 }
 
+/* 'clock sync' takes its time from the sender: bounded, and near a trusted clock. */
+static void test_clock_sync_bounds(void) {
+    static u8 out[64];
+    sec_init_node(&sec_node, 0x4Cu, MC_ADV_TYPE_REPEATER);
+    static const u32 ts[4]   = { 0xFFFFFFFFu, 4102444800u, 1765000000u + 86400u * 3u, 1765000000u + 60u };
+    static const u8  ok[2][4] = { { 0u, 0u, 1u, 1u }, { 0u, 0u, 0u, 1u } };
+    for (u32 trusted = 0u; trusted < 2u; trusted++) {
+        for (u32 i = 0u; i < 4u; i++) {
+            sec_node.rtc_sec = 1765000000u;
+            mc_timesync_note_set(&sec_node, trusted ? TIME_CLOCK_TRUSTED : TIME_CLOCK_APPROX);
+            g_rptr_cli_sender_ts = ts[i];
+            (void)mc_repeater_cli(&sec_node, (const u8 *)"clock sync", 10u, out, sizeof(out));
+            g_rptr_cli_sender_ts = 0u;
+            SEC_EQ(sec_node.rtc_sec, ok[trusted][i] ? ts[i] + 1u : 1765000000u, "low_clock_sync");
+        }
+    }
+    mc_timesync_note_set(&sec_node, TIME_CLOCK_UNKNOWN);
+    t_pass("sec_low_clock_sync_bounds");
+}
+
 void test_security_fixes(void) {
+    test_clock_sync_bounds();
     test_region_load_timeout();
     test_acl_roles();
     test_region_no_cycle();
