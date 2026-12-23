@@ -1271,6 +1271,14 @@ static void test_sec13_wifi_mqtt(void) {
     n = rptr_cmd("get wifi.ssid");
     expect_eq("rptr: get wifi.ssid", t_resp, n, "> MeshNetAP");
 
+    /* An open network needs an empty password: it must be possible to remove the old one */
+    n = rptr_cmd("set wifi.pwd OldSecret");
+    n = rptr_cmd("set wifi.pwd");
+    expect_cond("rptr: bare set wifi.pwd clears it", g_rptr_wifi_pwd[0] == 0u, "cleared");
+    n = rptr_cmd("set wifi.pwd OldSecret");
+    n = rptr_cmd("set wifi.clear");
+    expect_pfx("rptr: set wifi.clear", t_resp, n, "OK");
+    expect_cond("rptr: set wifi.clear clears it", g_rptr_wifi_pwd[0] == 0u, "cleared");
     n = rptr_cmd("set wifi.pwd SuperSecret");
     expect_pfx("rptr: set wifi.pwd", t_resp, n, "OK");
 

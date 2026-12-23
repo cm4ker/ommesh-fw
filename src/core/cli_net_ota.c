@@ -329,7 +329,8 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         return pos;
     }
 #endif
-    if ((pfx = mc_str_starts(cmd, len, "set wifi.pwd ")) != 0u) {
+    if ((pfx = mc_str_starts(cmd, len, "set wifi.pwd ")) != 0u || mc_str_eq(cmd, len, "set wifi.pwd")) {
+        if (pfx == 0u) pfx = len;       /* no argument = no password (open network) */
         u32 n = len - pfx;
         if (n > 64u) n = 64u;
         if (n != 0u && n < 8u) { /* no such WPA password; use wifi.clear or an empty one for open */
@@ -344,11 +345,13 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
                                              : "OK - rebooting to apply");
         return pos;
     }
-    if (is_comp && mc_str_eq(cmd, len, "set wifi.clear")) {
+    if (mc_str_eq(cmd, len, "set wifi.clear")) {
         g_rptr_wifi_ssid[0] = 0u;
         g_rptr_wifi_pwd[0]  = 0u;
         cp->prefs_dirty = 1u;
-        mc_buf_puts(resp, cap, &pos, "> wifi config cleared (reboot to apply)");
+        if (!is_comp) cp->net_reboot_req = 1u;
+        mc_buf_puts(resp, cap, &pos, is_comp ? "> wifi config cleared (reboot to apply)"
+                                             : "OK - wifi config cleared, rebooting to apply");
         return pos;
     }
     if (mc_str_eq(cmd, len, "get wifi.enabled")) {
