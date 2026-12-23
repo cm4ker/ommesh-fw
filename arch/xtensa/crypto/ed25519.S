@@ -1108,47 +1108,40 @@
     /* 260 shift-subtract iterations (shift 259 down to 0) */
     movi    a4, 260
 .Lsc_red_iter:
-    /* Compare X[15..0] >= Ls[15..0] */
-    addi    a5, sp, 60              /* &X[15] */
-    addi    a6, sp, 124             /* &Ls[15] */
-    movi    a7, 16
-.Lsc_red_cmp:
-    l32i    a8, a5, 0
-    l32i    a9, a6, 0
-    bltu    a8, a9, .Lsc_red_nosub  /* X < Ls */
-    bltu    a9, a8, .Lsc_red_sub    /* X > Ls */
-    addi    a5, a5, -4
-    addi    a6, a6, -4
-    addi    a7, a7, -1
-    bnez    a7, .Lsc_red_cmp
-
-.Lsc_red_sub:
-    /* X = X - Ls (16 words with borrow a7 in {0, 1}) */
+    /* X holds secrets, so the subtraction always runs, without a data dependent branch:
+     * pass 1 finds the borrow of X - Ls, pass 2 subtracts Ls or 0. Per word d = x - l - b and
+     * borrow = msb((~x & l) | ((~x | l) & d)). a7 = borrow, a14 = mask. */
+    movi    a14, -1                 /* pass 1 looks at the full Ls */
+    movi    a15, 2                  /* passes left */
+.Lsc_red_pass:
     mov     a5, sp                  /* &X[0] */
     addi    a6, sp, 64              /* &Ls[0] */
-    movi    a7, 0                   /* borrow */
+    movi    a7, 0
     movi    a8, 16
-.Lsc_red_subloop:
-    l32i    a9, a5, 0               /* wx */
-    l32i    a10, a6, 0              /* wl */
-    sub     a11, a9, a10            /* t1 = wx - wl */
-    movi    a12, 0
-    bgeu    a9, a10, .Lsc_red_nb1
-    movi    a12, 1                  /* b1 */
-.Lsc_red_nb1:
-    sub     a13, a11, a7            /* res = t1 - br */
-    movi    a14, 0
-    bgeu    a11, a7, .Lsc_red_nb2
-    movi    a14, 1                  /* b2 */
-.Lsc_red_nb2:
-    s32i    a13, a5, 0
-    or      a7, a12, a14            /* new borrow */
+.Lsc_red_word:
+    l32i    a9, a5, 0               /* x */
+    l32i    a10, a6, 0              /* l */
+    and     a10, a10, a14
+    sub     a11, a9, a10
+    sub     a11, a11, a7            /* d */
+    movi    a12, -1
+    xor     a12, a9, a12            /* ~x */
+    and     a13, a12, a10
+    or      a12, a12, a10
+    and     a12, a12, a11
+    or      a12, a12, a13
+    extui   a7, a12, 31, 1          /* new borrow */
+    beqi    a15, 2, .Lsc_red_dry    /* the pass number is public */
+    s32i    a11, a5, 0
+.Lsc_red_dry:
     addi    a5, a5, 4
     addi    a6, a6, 4
     addi    a8, a8, -1
-    bnez    a8, .Lsc_red_subloop
+    bnez    a8, .Lsc_red_word
+    addi    a14, a7, -1             /* borrow 0 -> all ones (X >= Ls), 1 -> 0 */
+    addi    a15, a15, -1
+    bnez    a15, .Lsc_red_pass
 
-.Lsc_red_nosub:
     /* Shift Ls >>= 1 (from word 15 down to 0) */
     addi    a6, sp, 124             /* &Ls[15] */
     movi    a7, 0                   /* carry bit in bit 31 */
