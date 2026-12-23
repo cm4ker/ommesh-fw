@@ -926,8 +926,9 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
             mc_buf_puts(resp, cap, &pos, "Error: up to 4 fingerprints of 64 hex digits, or off");
             return pos;
         }
-        if (cp->fw_root_cnt > 0u && !serial) {
-            mc_buf_puts(resp, cap, &pos, "Error: a pinned root can only be changed on the serial console");
+        /* The first pin decides who may flash this node, so it needs physical access too. */
+        if (!serial) {
+            mc_buf_puts(resp, cap, &pos, "Error: the root key can only be set on the serial console");
             return pos;
         }
         cp->fw_root_cnt = cnt;
@@ -1001,8 +1002,8 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
             mc_buf_puts(resp, cap, &pos, "Error: pin the root key first (set fw.root)");
             return pos;
         }
-        if (cp->fw_owner_cnt > 0u && !serial) {
-            mc_buf_puts(resp, cap, &pos, "Error: a pinned owner key can only be changed on the serial console");
+        if (!serial) {
+            mc_buf_puts(resp, cap, &pos, "Error: the owner key can only be set on the serial console");
             return pos;
         }
         cp->fw_owner_cnt = cnt;
