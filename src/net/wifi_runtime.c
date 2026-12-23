@@ -91,6 +91,7 @@ static u8  g_wifi_app_tx[1280] __attribute__((aligned(4)));
 
 static u32        g_wifi_active;
 static u32        g_wifi_cli_stopped;
+static u32        g_wifi_ap_was_stopped;  /* Wi-Fi was off on command when the update AP started */
 static i32        g_wifi_init_err;
 static u32        g_wifi_init_fails;
 static u32        g_wifi_eth_cnt;
@@ -649,6 +650,7 @@ i32 mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_le
 
 i32 mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
                             u32 ota_code, u32 now_ms) {
+    if (g_wifi_mac.mode != WIFI_MODE_AP || !g_wifi_active) g_wifi_ap_was_stopped = g_wifi_cli_stopped;
     if (g_wifi_active) mc_wifi_rt_stop();
     void (*read_mac)(u8 *)      = (void (*)(u8 *))mc_weak_ptr(hal_wifi_read_mac);
     i32  (*hw_init)(const u8 *) = (i32 (*)(const u8 *))mc_weak_ptr(hal_wifi_init);
@@ -3052,6 +3054,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
         if (g_wifi_app.ota_start_ms != 0u && !http_busy &&
             (u32)(now_ms - g_wifi_app.ota_start_ms) >= (u32)WAPP_OTA_IDLE_MS_LIMIT) {
             mc_wifi_rt_stop();
+            g_wifi_cli_stopped = g_wifi_ap_was_stopped;     /* "wifi stop" stays in force */
             u32 *auto_st = (u32 *)mc_weak_ptr((void *)&g_wifi_auto);
             if (auto_st) *auto_st = 0u;     /* let the autostart join again */
             return 0;

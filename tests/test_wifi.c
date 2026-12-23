@@ -2448,6 +2448,20 @@ static void test_ap_http_ota_e2e(void) {
         CHECK(t_strfind((const char *)cli_out, cn, "OK OTA AP MeshCore-OTA pwd=") == 0, "AP-OTA CLI prints password");
         CHECK(t_strfind((const char *)cli_out, cn, "123456") < 0, "AP-OTA CLI has no fixed code");
         mc_wifi_rt_stop();
+        /* The access point closes by itself after 15 minutes, but keeps an earlier "wifi stop" */
+        for (u32 stopped = 0u; stopped < 2u; stopped++) {
+            extern u32 mc_wifi_rt_is_active(void);
+            extern u32 mc_wifi_rt_was_stopped(void);
+            if (stopped) (void)mc_wifi_rt_cli((const u8 *)"wifi stop", 9u, now_ms, cli_out, sizeof(cli_out));
+            CHECK_EQ((u32)mc_wifi_rt_start_ap_ota_once(now_ms, pw1, &code1), 0u, "AP-OTA start for timeout");
+            g_hal_rx_len = 0;
+            mc_wifi_rt_poll(now_ms + 899000u);
+            CHECK_EQ(mc_wifi_rt_is_active(), 1u, "AP-OTA still open before 15 min");
+            mc_wifi_rt_poll(now_ms + 900000u);
+            CHECK_EQ(mc_wifi_rt_is_active(), 0u, "AP-OTA closed after 15 min");
+            CHECK_EQ(mc_wifi_rt_was_stopped(), stopped, "AP-OTA keeps the earlier wifi stop");
+            now_ms += 1000000u;
+        }
         t_pass("AP HTTP OTA one-time password and code");
     }
 }

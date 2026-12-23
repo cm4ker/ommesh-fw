@@ -217,7 +217,8 @@ i32 mc_wapp_ota_handle_http(WifiAppState *app, const u8 *rx, u32 rx_len, u32 now
     *rsp_len_out   = 0u;
     *chunk_len_out = 0u;
 
-    if ((u32)(now_ms - app->ota_start_ms) >= WAPP_OTA_IDLE_MS_LIMIT) {
+    /* The 15 minutes limit the start of an upload, not one that is running */
+    if (app->ota_phase == 0u && (u32)(now_ms - app->ota_start_ms) >= WAPP_OTA_IDLE_MS_LIMIT) {
         app->ota_active = 0u;
         wa_ota_reset_parser();
         return -2;
