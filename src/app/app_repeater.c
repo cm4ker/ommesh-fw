@@ -216,6 +216,7 @@ static void rep_send_advert(u32 force_direct) {
  * ============================================================================ */
 static void rep_start_ble(u32 pin, u32 is_ota, u32 until_ms) {
     app_plat_ble_pre_start();
+    app_rt_ble_pair_window_open(hal_millis());
     g_ble_cur_pin    = pin;
     g_ble_cur_is_ota = is_ota;
     u32 ok = hal_ble_start(g_node_state.node_name, pin, NULL, 0u, is_ota);
@@ -242,6 +243,9 @@ static void rep_put_ble_pin(u8 *resp, u32 cap, u32 *pos) {
     u32 pin = rep_ble_pin();
     if (pin == 0u || pin == BLE_PIN_RANDOM) mc_buf_puts(resp, cap, pos, "on screen");
     else                                    mc_buf_put_u32(resp, cap, pos, pin);
+    if (pin == (u32)BLE_PIN_DEFAULT && g_ble_default_pin_closed != 0u) {
+        mc_buf_puts(resp, cap, pos, " (new pairing closed, use 'ble on')");
+    }
 }
 
 /* Returns 1 when the PIN is shown on the screen instead of being the board default. */

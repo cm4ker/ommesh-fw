@@ -450,6 +450,17 @@ sd_ble_poll:
 
 /* --- 0x13 BLE_GAP_EVT_SEC_PARAMS_REQUEST --- */
 .Levt_sec_params:
+    /* The public default PIN pairs new devices only while its window is open */
+    ldr     r0, =ble_fixed_pin
+    ldr     r0, [r0]
+    ldr     r1, =BLE_PIN_DEFAULT
+    cmp     r0, r1
+    bne     5f
+    ldr     r0, =g_ble_default_pin_closed
+    cbz     r0, 5f
+    ldr     r0, [r0]
+    cbnz    r0, .Lsec_params_reject
+5:
     /* Brute-force backoff check (3 free attempts, then 60s..3600s) */
     ldr     r0, =ble_pair_lock_until_ms
     ldr     r1, [r0]
@@ -458,6 +469,7 @@ sd_ble_poll:
     subs    r2, r1, r8
     cmp     r2, #0
     ble     1f
+.Lsec_params_reject:
     mov     r0, r6
     movs    r1, #0x85               /* BLE_GAP_SEC_STATUS_PAIRING_NOT_SUPP */
     movs    r2, #0

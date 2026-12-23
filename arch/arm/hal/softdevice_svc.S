@@ -7,3 +7,4 @@
 #include "sd/sd_ble_init.inc"
 #include "sd/sd_ble_poll.inc"
     .weak g_comp_ble_name
+    .weak g_ble_default_pin_closed

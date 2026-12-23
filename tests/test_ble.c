@@ -199,6 +199,7 @@ static void test_queued_write(const u8 *addr) {
 
 /* Defined by the display HAL on real boards. */
 u32 g_ui_ble_pin;
+u32 g_ble_default_pin_closed;
 
 /* Runs one pairing up to the 20 confirm/random rounds, typing `pin` on the phone.
  * Returns the number of rounds the node accepted. */
@@ -224,6 +225,23 @@ static u32 pair_rounds(const u8 *peer_addr, u32 now, u32 pin, u32 use_shown_pin)
         if (mc_ble_handle_smp(g_ble, now + 3u, req, 17, rsp, sizeof(rsp)) != 17u) return bit;
     }
     return 20u;
+}
+
+/* M2: the public default PIN stops pairing new devices once its window is closed. */
+static void test_default_pin_window(const u8 *loc_addr, const u8 *peer_addr) {
+    static const u8 preq[7] = { 0x01, 0x02, 0x00, 0x0D, 0x10, 0x03, 0x03 };
+    u8 rsp[32];
+    mc_ble_init(g_ble, loc_addr, BLE_PIN_DEFAULT);
+    CHECK_EQ(pair_rounds(peer_addr, 1000u, BLE_PIN_DEFAULT, 0u), 20u, "def_pin_open_pairs");
+    mc_ble_init(g_ble, loc_addr, BLE_PIN_DEFAULT);
+    g_ble_default_pin_closed = 1u;
+    CHECK_EQ(mc_ble_handle_smp(g_ble, 2000u, preq, 7, rsp, sizeof(rsp)), 2u, "def_pin_closed_len");
+    CHECK(rsp[0] == 0x05 && rsp[1] == 0x05, "def_pin_closed_not_supported");
+    CHECK_EQ(ble_fail_cnt(g_ble), 0u, "def_pin_closed_no_lockout");
+    mc_ble_init(g_ble, loc_addr, 482910u);
+    CHECK_EQ(pair_rounds(peer_addr, 3000u, 482910u, 0u), 20u, "own_pin_not_affected");
+    g_ble_default_pin_closed = 0u;
+    t_pass("smp_default_pin_window");
 }
 
 /* M1: with BLE_PIN_RANDOM a PIN recovered from one recorded pairing is useless for the next. */
@@ -503,6 +521,7 @@ int test_main(void) {
     t_pass("smp_lockout_backoff_60s_to_120s");
 
     test_random_pin(loc_addr, peer_addr);
+    test_default_pin_window(loc_addr, peer_addr);
 
     t_puts("=== ALL BLE HOST TESTS PASSED ===\n");
     return 0;

@@ -552,6 +552,22 @@ static u8 contact_request_link(void) {
     return g_comp_active_link ? g_comp_active_link : COMP_LINK_SERIAL;
 }
 
+/* PIN as the app shows it: 0 = a random PIN on the screen for every pairing */
+static u32 cmp_ble_pin(const NodeState *node) {
+    const McBoardDesc *bd = mc_board_desc();
+    if (g_comp_ble_pin != 0u) return g_comp_ble_pin;
+    if (MC_HAS_WIFI && bd && (bd->hw_caps & HW_CAP_SCREEN)) return 0u;
+    if (bd ? (bd->hw_caps & HW_CAP_DEFAULT_PIN_123456) != 0u : node->board_id == BOARD_PROMICRO) {
+        return BLE_PIN_DEFAULT;
+    }
+    return 0u;
+}
+
+/* The private key must not leave (or be replaced) over BLE while the PIN is public. */
+static u32 cmp_key_access_ok(const NodeState *node) {
+    return (g_comp_active_link != COMP_LINK_BLE || cmp_ble_pin(node) != (u32)BLE_PIN_DEFAULT) ? 1u : 0u;
+}
+
 u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
                               u8 *out_frame, u32 out_cap) {
     if (in_len < 4u || out_cap < 4u) return 0u;
@@ -577,12 +593,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         cmp_put8(&w, COMP_FW_VER_CODE);
         cmp_put8(&w, (u8)(COMP_MAX_CONTACTS / 2u));
         cmp_put8(&w, COMP_MAX_CHANNELS);
-        const McBoardDesc *bd = mc_board_desc();
-        u32 pin = g_comp_ble_pin;
-        u32 on_screen = (MC_HAS_WIFI && bd && (bd->hw_caps & HW_CAP_SCREEN)) ? 1u : 0u; /* 0 = random */
-        if (pin == 0u && !on_screen && ((bd && (bd->hw_caps & HW_CAP_DEFAULT_PIN_123456)) ||
-                          (!bd && node->board_id == BOARD_PROMICRO))) pin = 123456u;
-        cmp_put32(&w, pin);
+        cmp_put32(&w, cmp_ble_pin(node));
         cmp_put_str_padded(&w, k_cmp_build, 12u);
         cmp_put_str_padded(&w, comp_mfr_str(), 40u);
         cmp_put_str_padded(&w, k_cmp_fw,    20u);
@@ -995,6 +1006,10 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         return wrap_frame(out_frame, w.pos);
 
     case CMD_EXPORT_PRIVATE_KEY:
+        if (!cmp_key_access_ok(node)) {
+            cmp_put8(&w, RESP_CODE_DISABLED);
+            return wrap_frame(out_frame, w.pos);
+        }
         cmp_put8(&w, RESP_CODE_PRIVATE_KEY);
         cmp_put_bytes(&w, node->prv_key, MC_PRV_KEY_SIZE);
         return wrap_frame(out_frame, w.pos);
@@ -1411,6 +1426,10 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     }
 
     case CMD_IMPORT_PRIVATE_KEY:
+        if (!cmp_key_access_ok(node)) {
+            cmp_put8(&w, RESP_CODE_DISABLED);
+            return wrap_frame(out_frame, w.pos);
+        }
         if (plen < 65u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         if ((in[1] & 7u) != 0u || (in[32] & 0xC0u) != 0x40u) {
             return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);

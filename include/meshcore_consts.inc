@@ -691,6 +691,10 @@
 /* Passkey value "new random PIN for every pairing, shown on the screen". A fixed PIN
  * leaks bit by bit to anyone who records one successful LESC passkey pairing. */
 .equ BLE_PIN_RANDOM,                0xFFFFFFFF
+/* Public default PIN of boards without a screen: accepts new pairings only this long
+ * after power-on or an explicit "ble on". Bonded devices reconnect at any time. */
+.equ BLE_PIN_DEFAULT,               123456
+.equ BLE_PIN_DEFAULT_WINDOW_MS,     900000
 .equ BLE_LOCKOUT_BASE_MS,           60000
 .equ BLE_LOCKOUT_MAX_MS,            3600000
 

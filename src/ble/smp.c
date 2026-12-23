@@ -10,6 +10,7 @@
 #define SMP_STAGE_ID_INFO 6u
 #define SMP_STAGE_ID_ADDR 7u
 
+#define SMP_ERR_PAIRING_NOT_SUPP 0x05u
 #define SMP_ERR_DHKEY_CHECK_FAIL 0x0Bu
 
 static u32 is_all_zero16(const u8 p[16]) {
@@ -191,6 +192,10 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
         }
         if (h->smp_fail_count >= 3u && (i32)(now_ms - h->lockout_until_ms) < 0) {
             return smp_fail_rsp(h, (u8)SMP_ERR_REPEATED_ATTEMPTS, rsp, rsp_cap);
+        }
+        const u32 *closed = (const u32 *)mc_weak_ptr((void *)&g_ble_default_pin_closed);
+        if (h->passkey == (u32)BLE_PIN_DEFAULT && closed && *closed != 0u) {
+            return smp_fail_rsp(h, (u8)SMP_ERR_PAIRING_NOT_SUPP, rsp, rsp_cap);
         }
         u8 io = req[1], oob = req[2], auth = req[3], ksz = req[4];
         if (ksz < 7u || ksz > 16u) return smp_fail_rsp(h, (u8)SMP_ERR_INVALID_PARAMS, rsp, rsp_cap);

@@ -198,6 +198,8 @@ static i32 t_sim_temp_dc = MC_TEMP_INVALID;
 i32 hal_read_temp_dC(void) { return t_sim_temp_dc; }
 
 /* Helpers */
+extern u32 g_comp_ble_pin;
+extern u8  g_comp_active_link; /* 0 = serial, 2 = BLE */
 static u32 send_cmd(u8 *node, const u8 *payload, u32 len) {
     t_in[0] = COMP_FRAME_IN;
     t_in[1] = (u8)(len & 0xFF);
@@ -643,6 +645,23 @@ static void test_4_companion_v14_cmds(void) {
     CHECK_EQ(t_out[3], RESP_CODE_PRIVATE_KEY, "t4_exp_prv_code");
     cmd[0] = CMD_IMPORT_PRIVATE_KEY; memcpy(cmd + 1, t_out + 4, 64);
     send_cmd(t_node_a, cmd, 65); CHECK_EQ(t_out[3], RESP_CODE_OK, "t4_imp_prv_ok");
+    /* Over BLE the key is available only with a PIN that is not the public default */
+    {
+        u8 key[65];
+        u32 saved_pin = g_comp_ble_pin;
+        memcpy(key, cmd, 65);
+        g_comp_active_link = 2u;
+        g_comp_ble_pin = BLE_PIN_DEFAULT;
+        cmd[0] = CMD_EXPORT_PRIVATE_KEY;
+        CHECK_EQ(send_cmd(t_node_a, cmd, 1), 4u, "t4_exp_prv_ble_len");
+        CHECK_EQ(t_out[3], RESP_CODE_DISABLED, "t4_exp_prv_ble_default_pin");
+        send_cmd(t_node_a, key, 65);
+        CHECK_EQ(t_out[3], RESP_CODE_DISABLED, "t4_imp_prv_ble_default_pin");
+        g_comp_ble_pin = 482910u;
+        CHECK_EQ(send_cmd(t_node_a, cmd, 1), 68u, "t4_exp_prv_ble_own_pin");
+        g_comp_ble_pin = saved_pin;
+        g_comp_active_link = 0u;
+    }
 
     /* CMD_RUN_CLI_COMMAND (66): "01|ver" -> "01|ommesh-fw 1" */
     cmd[0] = CMD_RUN_CLI_COMMAND; memcpy(cmd + 1, "01|ver", 6);

@@ -484,6 +484,9 @@ static void arm_test_2_lesc_pair_bond_and_nus_io(void) {
     t_pass("arm_sd_lesc_ecdh_bond_nus_io_backpressure_and_readv");
 }
 
+extern void hal_ble_set_pin(u32 pin);
+u32 g_ble_default_pin_closed;
+
 static void arm_test_3_lockout_and_stop(void) {
     sd_sim_reset();
     CHECK_EQ(sd_ble_start("LockTest", 123456, 0, 0, 0), 1u, "arm_t3_start");
@@ -511,6 +514,24 @@ static void arm_test_3_lockout_and_stop(void) {
     /* sd_ble_stop tears down cleanly */
     sd_ble_stop();
     t_pass("arm_sd_lockout_backoff_and_stop");
+
+    /* The public default PIN pairs new devices only while its window is open */
+    sd_sim_reset();
+    CHECK_EQ(sd_ble_start("WinTest", BLE_PIN_DEFAULT, 0, 0, 0), 1u, "arm_win_start");
+    g_ble_default_pin_closed = 1u;
+    memset(ev, 0, sizeof(ev)); wr_le16(ev + 0, 0x0013); wr_le16(ev + 4, 1);
+    disc_before = g_sd.disconnect_cnt;
+    sd_push_evt(ev, 16);
+    sd_ble_poll(4000000u);
+    CHECK_EQ(g_sd.last_sec_status, 0x85u, "arm_default_pin_closed_rejects");
+    CHECK_EQ(g_sd.disconnect_cnt, disc_before + 1u, "arm_default_pin_closed_disconnects");
+    hal_ble_set_pin(482910u);
+    sd_push_evt(ev, 16);
+    sd_ble_poll(4000100u);
+    CHECK_EQ(g_sd.last_sec_status, 0u, "arm_own_pin_not_affected");
+    sd_ble_stop();
+    g_ble_default_pin_closed = 0u;
+    t_pass("arm_sd_default_pin_window");
 }
 
 /* ============================================================================

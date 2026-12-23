@@ -158,6 +158,24 @@ void app_ui_mark_dirty(void) {
     app_rt_refresh_ui(hal_millis());
 }
 
+/* ============================================================================
+ * Pairing window for the public default BLE PIN (boards without a screen)
+ * ============================================================================ */
+u32 g_ble_default_pin_closed;
+static u32 s_ble_pair_open_ms;
+
+void app_rt_ble_pair_window_open(u32 now_ms) {
+    s_ble_pair_open_ms = now_ms;
+    g_ble_default_pin_closed = 0u;
+}
+
+static void app_rt_ble_pair_window_poll(u32 now_ms) {
+    if (g_ble_default_pin_closed == 0u &&
+        (now_ms - s_ble_pair_open_ms) >= (u32)BLE_PIN_DEFAULT_WINDOW_MS) {
+        g_ble_default_pin_closed = 1u;
+    }
+}
+
 static void app_rt_poll_button(u32 now_ms) {
 #if !MC_HAS_DISPLAY
     (void)now_ms;
@@ -603,6 +621,7 @@ void app_main(void) {
         if (!APP_IS_REPEATER) mc_alert_tick(now_ms);
 #endif
 
+        app_rt_ble_pair_window_poll(now_ms);
         u32 ble_first = app_plat_ble_poll_before_wifi();
         if (ble_first && role_poll_ble(now_ms) != 0u) active_net = 1u;
 
@@ -647,6 +666,7 @@ void app_main(void) {
         app_rt_poll_radio_rx(now_ms);
         app_rt_poll_gps(now_ms);
         app_rt_poll_serial(now_ms);
+        if (g_cli_prefs.ble_apply_req == 1u) app_rt_ble_pair_window_open(now_ms);
         role_apply_ble_req(now_ms);
         role_tick_loop(now_ms, &active_net);
 

@@ -621,6 +621,9 @@ u32 app_ble_format_status(u8 *out, u32 cap) {
         mc_buf_put_3dig(out, cap, &pos, hi);
         mc_buf_put_3dig(out, cap, &pos, lo);
     }
+    if (pin == (u32)BLE_PIN_DEFAULT && g_ble_default_pin_closed != 0u) {
+        mc_buf_puts(out, cap, &pos, " (new pairing closed, use 'ble on')");
+    }
     return pos;
 }
 

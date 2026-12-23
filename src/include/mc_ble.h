@@ -107,6 +107,9 @@ u32  mc_ble_g2(const u8 *u32_p, const u8 *v32_p, const u8 *x16, const u8 *y16);
 void mc_ble_ah(const u8 *irk16, const u8 *prand3, u8 *hash3);
 u32  mc_ble_rpa_resolves(const u8 *irk16_air, const u8 *addr6_air);
 
+/* 1 = BLE_PIN_DEFAULT no longer pairs new devices (app_runtime.c; absent in unit tests) */
+extern u32 g_ble_default_pin_closed __attribute__((weak));
+
 /* BLE ATT/GATT Server & Host Init (src/ble/att.c) */
 void mc_ble_init(BleHost *h, const u8 *addr6, u32 passkey);
 u32  mc_ble_handle_att(BleHost *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_cap);
