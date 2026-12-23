@@ -10,6 +10,7 @@ Produces a single flashable `<board>-<role>-merged.bin` for fresh ESP32 boards:
 from __future__ import annotations
 
 import argparse
+import hashlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -18,9 +19,17 @@ BOOT_PREFIX_LEN = 0x9000
 APP_OFFSET = 0x10000
 ESP_IMAGE_MAGIC = 0xE9
 ESP_PART_MAGIC = b"\xAA\x50"
+# SHA-256 of tools/esp-factory/<board>.bin: a boot loader is code, its magic number proves nothing
+PREFIX_SHA256 = {
+    "heltec-paper": "a8a10acf106a80a137881539744fcb38a451fc27ff52353bfe494ebd88205c6f",
+    "heltec-v3": "a8a10acf106a80a137881539744fcb38a451fc27ff52353bfe494ebd88205c6f",
+    "heltec-v4": "24e54e3ab81db6766047056d48938f54ed243c4e23708e19e7e5e8f4eaa1b0be",
+    "t3s3": "df3d349fcedc7fe08a433f7111d6ebaf22b1cd0a425c6fe26a6d470b32b820d3",
+    "xiao-c6": "09716f4ce2ac4bdd2614f778824d4143fcfb4bf0d3f5413eabba198f48554803",
+}
 
 
-def merge_esp_factory(board_slug: str, app_bin: Path, out_bin: Path) -> Path:
+def load_factory_prefix(board_slug: str) -> bytes:
     prefix_path = FACTORY_DIR / f"{board_slug}.bin"
     if not prefix_path.is_file():
         raise FileNotFoundError(f"ESP factory prefix not found: {prefix_path}")
@@ -32,6 +41,14 @@ def merge_esp_factory(board_slug: str, app_bin: Path, out_bin: Path) -> Path:
         raise ValueError(f"{prefix_path}: invalid bootloader magic 0x{prefix[0]:02X}")
     if prefix[0x8000:0x8002] != ESP_PART_MAGIC:
         raise ValueError(f"{prefix_path}: invalid partition table magic at 0x8000")
+    digest = hashlib.sha256(prefix).hexdigest()
+    if digest != PREFIX_SHA256.get(board_slug):
+        raise ValueError(f"{prefix_path}: SHA-256 {digest} is not the pinned one")
+    return prefix
+
+
+def merge_esp_factory(board_slug: str, app_bin: Path, out_bin: Path) -> Path:
+    prefix = load_factory_prefix(board_slug)
 
     app = app_bin.read_bytes()
     if not app or app[0] != ESP_IMAGE_MAGIC:
