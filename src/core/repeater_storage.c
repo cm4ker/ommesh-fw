@@ -693,7 +693,9 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
     if (g_rptr_owner_info[0]) {
         mc_buf_puts(scratch_4k, cap, &pos, "owner_info=");
         for (u32 i = 0u; i < 120u && g_rptr_owner_info[i] != 0u; i++) {
-            mc_buf_putc(scratch_4k, cap, &pos, (g_rptr_owner_info[i] == '\n') ? '|' : g_rptr_owner_info[i]);
+            /* '\r' ends a line for the loader too: any other control byte could add settings */
+            u8 c = g_rptr_owner_info[i];
+            mc_buf_putc(scratch_4k, cap, &pos, (c == '\n') ? '|' : (c < 0x20u) ? ' ' : c);
         }
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }

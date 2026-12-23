@@ -528,7 +528,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         if (n > 120u) n = 120u;
         for (u32 i = 0u; i < n; i++) {
             u8 c = cmd[pfx + i];
-            g_rptr_owner_info[i] = (c == '|') ? '\n' : c;
+            g_rptr_owner_info[i] = (c == '|') ? '\n' : (c < 0x20u) ? ' ' : c;
         }
         g_rptr_owner_info[n] = 0u;
         mc_buf_puts(resp, cap, &pos, "OK");

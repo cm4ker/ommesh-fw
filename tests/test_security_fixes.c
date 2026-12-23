@@ -464,7 +464,24 @@ static void test_rng_pool(void) {
     t_pass("sec_r2_rng_pool");
 }
 
+/* A '\r' in the owner info must not become a new settings line. */
+static void test_owner_info_no_injection(void) {
+    static u8 out[64];
+    (void)sec_load_root("name=x\n");
+    static const char cmd[] = "set owner.info hi\rguest_password=evil|second";
+    (void)mc_repeater_cli(&sec_node, (const u8 *)cmd, sizeof(cmd) - 1u, out, sizeof(out));
+    SEC_CHECK(memcmp(g_rptr_owner_info, "hi guest_password=evil\nsecond", 30u) == 0, "low_owner_cli_clean");
+    g_rptr_owner_info[2] = '\r';                     /* as stored by an older version */
+    SEC_EQ(mc_repeater_save_prefs(&sec_node, &sec_flash, SEC_BASE, sec_scratch), 1u, "low_owner_save");
+    sec_node.guest_pass[0] = 0u;
+    SEC_EQ(mc_repeater_load_mcrs_flash(&sec_node, &sec_flash, SEC_BASE, sec_scratch), 1u, "low_owner_load");
+    SEC_EQ(sec_node.guest_pass[0], 0u, "low_owner_no_injected_setting");
+    mc_cli_prefs_reset();
+    t_pass("sec_low_owner_info_no_injection");
+}
+
 void test_security_fixes(void) {
+    test_owner_info_no_injection();
     test_rng_pool();
     test_peer_secret_cache();
     test_req_replay();
