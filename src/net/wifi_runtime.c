@@ -2458,14 +2458,11 @@ static void wrt_fwfetch_handle_redirect(const char *loc, u32 now_ms) {
     }
     {
         /* A server on the internet has no business sending us to a device in the home network */
-        u32 to = 0u, from = 0u;
-        char srv[sizeof(g_fwf_host)];
-        u16 sport = 0u;
+        u32 to = 0u;
         u32 local_to = (fwf_parse_ipv4(g_fwf_host, &to) && g_wifi_net.mask != 0u &&
                         (to & g_wifi_net.mask) == (g_wifi_net.ip & g_wifi_net.mask)) ? 1u : 0u;
-        u32 local_from = (fwf_parse_server(g_fwf_job.server, srv, sizeof(srv), &sport) == 1u &&
-                          fwf_parse_ipv4(srv, &from) &&
-                          (from & g_wifi_net.mask) == (g_wifi_net.ip & g_wifi_net.mask)) ? 1u : 0u;
+        /* g_fwf_ip is still the server that sent this answer, whatever its name was */
+        u32 local_from = ((g_fwf_ip & g_wifi_net.mask) == (g_wifi_net.ip & g_wifi_net.mask)) ? 1u : 0u;
         if (local_to && !local_from) {
             wrt_fwfetch_fail(now_ms, "redir");
             return;
