@@ -415,6 +415,25 @@ static void arm_test_2_lesc_pair_bond_and_nus_io(void) {
     sd_ble_poll(1200);
     CHECK_EQ(g_sd.dhkey_reply_cnt, 1u, "arm_dhkey_replied");
     CHECK_MEM(g_sd.dhkey_reply, exp_dh_le, 32, "arm_dhkey_exact_match");
+    /* Off-curve peer key: the reply is a fresh random DHKey, never a known constant */
+    {
+        static u8 bad_pub[64], prev[32];
+        const u8 zero[32] = { 0 };
+        memcpy(bad_pub, peer_pub_le, 64); bad_pub[32] ^= 1u;
+        memset(prev, 0, 32);
+        for (u32 k = 0; k < 2u; k++) {
+            u8 bev[16];
+            memset(bev, 0, sizeof(bev));
+            wr_le16(bev + 0, 0x0018); wr_le16(bev + 4, 1);
+            wr_le32(bev + 8, (u32)(uintptr_t)bad_pub);
+            sd_push_evt(bev, 16);
+            sd_ble_poll(1200);
+            CHECK_EQ(g_sd.dhkey_reply_cnt, 2u + k, "arm_bad_key_replied");
+            CHECK(memcmp(g_sd.dhkey_reply, zero, 32) != 0, "arm_bad_key_dhkey_not_zero");
+            CHECK(memcmp(g_sd.dhkey_reply, prev, 32) != 0, "arm_bad_key_dhkey_not_constant");
+            memcpy(prev, g_sd.dhkey_reply, 32);
+        }
+    }
     CHECK_EQ(g_ui_ble_pin_active, 0u, "arm_pin_cleared_after_auth");
     CHECK_EQ(sd_ble_is_connected(), 1u, "arm_connected_after_auth");
     CHECK_EQ(g_sd.conn_param_upd_cnt, 1u, "arm_fast_conn_params");

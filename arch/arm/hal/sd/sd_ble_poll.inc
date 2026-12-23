@@ -633,9 +633,10 @@ sd_ble_poll:
     movs    r2, #32
     bl      _sd_rev_copy
     b       2f
-1:  add     r0, sp, #44
+1:  /* Bad peer key: a DHKey nobody knows makes the DHKey Check fail. Never reply with a constant. */
+    add     r0, sp, #44
     movs    r1, #32
-    bl      _sd_memzero
+    bl      hal_rng_fill
 2:  mov     r0, r6
     add     r1, sp, #44
     svc     #SVC_SD_GAP_LESC_DHKEY_REPLY
