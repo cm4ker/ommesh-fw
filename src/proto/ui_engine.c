@@ -1985,7 +1985,10 @@ u32 mc_ui_remote_render_band(const NodeState *node, u32 mode, u32 band_y0, u32 b
     }
     u32 now_ms = nd->uptime_ms ? nd->uptime_ms : g_ui_last_ms;
     u32 mab = (mode & 0xFFu) | ((band_y0 & 0xFFFu) << 8) | ((band_h & 0xFFFu) << 20);
-    return ui_render_surface_impl(&snap_st, nd, now_ms, buf, mab, 1u);
+    g_ui_hide_pin = 1u;
+    u32 ok = ui_render_surface_impl(&snap_st, nd, now_ms, buf, mab, 1u);
+    g_ui_hide_pin = 0u;
+    return ok;
 }
 
 void mc_ui_remote_ctl_action(const NodeState *node, u32 action, u32 arg) {

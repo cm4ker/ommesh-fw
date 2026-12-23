@@ -243,6 +243,7 @@ typedef struct {
 } UiScreenSnapshot;
 
 void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out);
+extern u8 g_ui_hide_pin;
 u32  mc_ui_remote_render_band(const NodeState *node, u32 mode, u32 band_y0, u32 band_h, u8 *buf);
 void mc_ui_remote_ctl_action(const NodeState *node, u32 action, u32 arg);
 u32  mc_ui_format_state(const NodeState *node, u8 *out, u32 cap);

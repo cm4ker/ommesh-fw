@@ -9,6 +9,7 @@ u32 g_ui_msg_count;
 ALIGN4 u8  g_ui_msg_ring[UI_MSG_RING_CAP * UI_MSG_STRIDE];
 u8  g_ui_ota_state;
 u8  g_ui_ota_decision;
+u32 g_ui_ble_pin, g_ui_ble_pin_active;
 u8  g_ui_ota_chk;
 u8  g_ui_adv_feedback;
 u32 g_ui_ota_done;
@@ -270,6 +271,25 @@ int test_main(void) {
           t_fb2[6] == 32u && t_fb2[7] == 1u, "paper_last_row_header");
     t_pass("xtensa_native_screen_geometry");
 #endif
+
+    /* 6b. The pairing PIN is drawn on the screen but never in a remote snapshot */
+    {
+        extern u32 mc_ui_remote_render_band(const void *node, u32 mode, u32 y0, u32 h, u8 *buf);
+        g_ui_ota_state = OTA_UI_IDLE;
+        g_ui_ble_pin_active = 1u;
+        g_ui_ble_pin = 482910u;
+        CHECK(ui_call_render(t_ui, t_node, 7100, t_fb1) != 0, "pin_local_1");
+        CHECK(mc_ui_remote_render_band(t_node, 0, 0, 64, t_fb2) != 0, "pin_remote_1");
+        u32 l1 = t_fnv1a(t_fb1, 1024), r1 = t_fnv1a(t_fb2, 1024);
+        g_ui_ble_pin = 137065u;
+        CHECK(ui_call_render(t_ui, t_node, 7100, t_fb1) != 0, "pin_local_2");
+        CHECK(mc_ui_remote_render_band(t_node, 0, 0, 64, t_fb2) != 0, "pin_remote_2");
+        CHECK(t_fnv1a(t_fb1, 1024) != l1, "pin_shown_on_screen");
+        CHECK_EQ(t_fnv1a(t_fb2, 1024), r1, "pin_not_in_snapshot");
+        g_ui_ble_pin_active = 0u;
+        g_ui_ble_pin = 0u;
+        t_pass("ui_pin_hidden_in_remote_snapshot");
+    }
 
     /* 7. Screen Auto 15s Timeout (#86) + Favorite Home Screen (#56) + Timed Manual Mode */
     reset_all();

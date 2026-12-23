@@ -1301,6 +1301,20 @@ static void test_wifi_apps(void) {
                 CHECK_EQ(mc_ota_get_state(g_test_ota_sess), pass == 1u ? 1u : 0u, "TCP OTA session state");
                 u8 ab[8];
                 mc_ota_handle_req(g_test_ota_sess, REQ_TYPE_OTA_ABORT, 0, 0, ab, sizeof(ab));
+
+                /* M31: the remote screen shows messages, so it needs the same window */
+                const u8 scr[6] = { '<', 3, 0, MCEP_OPCODE, MCEP_SUB_SCREEN, 0 };
+                pseg = mc_tcp_send(ap_net, (u32)cli_sk, scr, sizeof(scr), eth_rep);
+                g_hal_tx_qn = 0; g_hal_tx_len = 0;
+                g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, pseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+                mc_wifi_rt_poll(at);
+                last = g_hal_tx_qn ? g_hal_tx_qn - 1u : 0u;
+                el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[last], g_hal_tx_ql[last], eth_tmp, sizeof(eth_tmp));
+                app_l = 0;
+                mc_net_rx_eth(ap_net, eth_tmp, (u32)el, at, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+                u32 closed = (app_l == 5u && app_in[3] == RESP_CODE_ERR &&
+                              app_in[4] == ERR_CODE_BAD_STATE) ? 1u : 0u;
+                CHECK_EQ(closed, pass == 0u ? 1u : 0u, "M31: remote screen only inside the fw tcp window");
             }
             t_pass("Wi-Fi Runtime TCP :5000 OTA closed outside the fw tcp window");
         }

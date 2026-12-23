@@ -518,7 +518,15 @@ char *ui_fmt_bw_khz(char *p, u32 bw_hz) {
     return p;
 }
 
+/* Set while a remote snapshot is rendered: the pairing PIN proves that its reader stands in
+ * front of the screen, so it never leaves the device in a screenshot. */
+u8 g_ui_hide_pin;
+
 char *ui_fmt_ble_pin6(char *p) {
+    if (g_ui_hide_pin) {
+        memcpy(p, "--- ---", 8u);
+        return p + 7;
+    }
     u32 *pin_ptr = (u32 *)mc_weak_ptr((void *)&g_ui_ble_pin);
     u32 pin = pin_ptr ? *pin_ptr : 0u;
     u32 rem = 0;

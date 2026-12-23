@@ -4,7 +4,7 @@
 Examples:
     python tools/screen_grab.py --port COM13
     python tools/screen_grab.py --port COM13 --native --out t096_screen.png
-    python tools/screen_grab.py --tcp 10.10.55.103:5000 --watch
+    python tools/screen_grab.py --tcp 10.10.55.103:5000 --watch   (after 'fw tcp' on the node)
     python tools/screen_grab.py --tcp 10.10.55.103:5000 --clear
     python tools/screen_grab.py --ble C9:A9:11:AF:7F:3C --next
 """
@@ -124,6 +124,8 @@ class TcpLink:
                 del self.buf[: 3 + fl]
                 if fr and fr[0] == MCEP_OPCODE and len(fr) >= 2 and fr[1] == MCEP_SUB_SCREEN:
                     return fr
+                if fr == bytes((1, 4)):  # RESP_CODE_ERR, ERR_CODE_BAD_STATE
+                    raise RuntimeError("The screen is closed over Wi-Fi: run 'fw tcp' on the node first")
             chunk = self.sock.recv(1024)
             if not chunk:
                 raise EOFError("TCP closed")

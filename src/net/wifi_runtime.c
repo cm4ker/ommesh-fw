@@ -1722,6 +1722,14 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem, u32 now_ms) {
                         g_wifi_app_tx[2] = 0u;
                         wrt_comp_tx(sock, g_wifi_app_tx, 85u, now_ms);
                         replied = 1u;
+                    } else if (cmd == MCEP_OPCODE && flen >= 2u && g_wifi_comp_rx[4] == MCEP_SUB_SCREEN &&
+                               !wrt_tcp_ota_open(now_ms)) {
+                        /* No authentication here, and the screen shows messages: owner opens it */
+                        static const u8 closed[] = {
+                            COMP_FRAME_OUT, 2u, 0u, RESP_CODE_ERR, ERR_CODE_BAD_STATE
+                        };
+                        wrt_comp_tx(sock, closed, sizeof(closed), now_ms);
+                        replied = 1u;
                     } else if (cmd == MCEP_OPCODE) {
                         u32 (*mcep_fn)(void *, const u8 *, u32, u8 *, u32) =
                             (u32 (*)(void *, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_mcep_handle_cmd);
