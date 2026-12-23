@@ -386,6 +386,9 @@ typedef struct {
 
 _Static_assert(sizeof(OtaPolicy) == 24, "OtaPolicy size");
 
+/* Shared secret with a known peer, cached (repeater_admin.c; absent on the companion) */
+u32 mc_rptr_peer_secret(const NodeState *node, const u8 *peer_pub32, u8 *secret32) __attribute__((weak));
+
 /* Repeater MCRS storage */
 extern OtaPolicy g_rptr_ota_policy;
 extern u8  g_rptr_ota_roots[128];

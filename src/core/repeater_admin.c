@@ -156,6 +156,39 @@ u32 mc_repeater_acl_upsert_ex(const u8 *pub32, u8 perm, u32 last_ts, u32 shared_
     return 1u;
 }
 
+/* Shared secrets of known peers. Every packet whose one-byte address matches a peer needs the
+ * secret before its MAC can be checked, and the key exchange is by far the slowest step: with
+ * the cache a flood of forged packets costs only the MAC. */
+typedef struct {
+    u8 peer[MC_PUB_KEY_SIZE];
+    u8 secret[32];
+    u8 valid;
+} PeerSecret;
+
+static PeerSecret s_peer_secret[16];
+static u8         s_peer_secret_own[MC_PUB_KEY_SIZE];   /* own key the cache was built with */
+static u8         s_peer_secret_next;
+
+u32 mc_rptr_peer_secret(const NodeState *node, const u8 *peer_pub32, u8 *secret32) {
+    if (memcmp(s_peer_secret_own, node->pub_key, MC_PUB_KEY_SIZE) != 0) {
+        memset(s_peer_secret, 0, sizeof(s_peer_secret));
+        memcpy(s_peer_secret_own, node->pub_key, MC_PUB_KEY_SIZE);
+    }
+    for (u32 i = 0u; i < 16u; i++) {
+        PeerSecret *ps = &s_peer_secret[i];
+        if (ps->valid && memcmp(ps->peer, peer_pub32, MC_PUB_KEY_SIZE) == 0) {
+            memcpy(secret32, ps->secret, 32u);
+            return 1u;
+        }
+    }
+    if (!mc_ed25519_key_exchange(node->prv_key, peer_pub32, secret32)) return 0u;
+    PeerSecret *ps = &s_peer_secret[s_peer_secret_next++ & 15u];
+    memcpy(ps->peer, peer_pub32, MC_PUB_KEY_SIZE);
+    memcpy(ps->secret, secret32, 32u);
+    ps->valid = 1u;
+    return 1u;
+}
+
 static bool pass_eq16(const u8 *a, const u8 *b) {
     for (u32 i = 0u; i < 16u; i++) {
         if (a[i] != b[i]) return false;
@@ -430,7 +463,7 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
     for (u32 i = 0u; i < cnt; i++) {
         AdminAclEntry *e = &g_rptr_admin_acl[i];
         if (e->perm < PERM_ACL_ADMIN || e->pub32[0] != src_hash) continue;
-        if (!mc_ed25519_key_exchange(node->prv_key, e->pub32, secret)) continue;
+        if (!mc_rptr_peer_secret(node, e->pub32, secret)) continue;
         dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
         if (dec_len >= 6) {
             acl = e;
@@ -595,7 +628,7 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
     for (u32 i = 0u; i < admin_cnt; i++) {
         const u8 *cand = g_rptr_admin_acl[i].pub32;
         if (cand[0] != src_hash) continue;
-        if (!mc_ed25519_key_exchange(node->prv_key, cand, secret)) continue;
+        if (!mc_rptr_peer_secret(node, cand, secret)) continue;
         dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
         if (dec_len >= 5) { acl_slot = &g_rptr_admin_acl[i]; break; }
     }
@@ -850,7 +883,7 @@ static u32 handle_path(NodeState *node, const Packet *pkt, Packet *out_reply_pkt
     for (u32 i = 0u; i < cnt; i++) {
         AdminAclEntry *e = &g_rptr_admin_acl[i];
         if (e->perm == 0u || e->pub32[0] != src_hash) continue;
-        if (!mc_ed25519_key_exchange(node->prv_key, e->pub32, secret)) continue;
+        if (!mc_rptr_peer_secret(node, e->pub32, secret)) continue;
         dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
         if (dec_len >= 2) {
             acl = e;

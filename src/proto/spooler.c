@@ -1389,6 +1389,13 @@ u32 mc_spooler_rx_anon_req(NodeState *node, const Packet *pkt, const u8 secret32
                                     req_plain, dec_len, out_reply_pkt);
 }
 
+/* Forged requests reach this point with only a one-byte address match: use the cache */
+static u32 spool_peer_secret(const NodeState *node, const u8 *pub32, u8 *secret32) {
+    u32 (*cached)(const NodeState *, const u8 *, u8 *) =
+        (u32 (*)(const NodeState *, const u8 *, u8 *))mc_weak_ptr((void *)mc_rptr_peer_secret);
+    return cached ? cached(node, pub32, secret32) : mc_ed25519_key_exchange(node->prv_key, pub32, secret32);
+}
+
 u32 mc_spooler_rx_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt) {
     if (!node || !pkt || !out_reply_pkt) return 0u;
     if (!g_spool_server.enabled) return 0u;
@@ -1405,7 +1412,7 @@ u32 mc_spooler_rx_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
          idx < MCSP_ACL_MAX;
          idx = mc_spool_acl_find(&g_spool_server, src_hash, idx + 1u)) {
         const u8 *cand = g_spool_server.acl[idx].pub32;
-        if (!mc_ed25519_key_exchange(node->prv_key, cand, secret)) continue;
+        if (!spool_peer_secret(node, cand, secret)) continue;
         i32 dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
         if (dec_len < 6) continue;
         if (plain[4] != REQ_TYPE_MCSP_PAGE && plain[4] != REQ_TYPE_MCSP_ACK) {
@@ -1419,7 +1426,7 @@ u32 mc_spooler_rx_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
         for (u32 i = 0u; i < SPOOL_SESS_MAX; i++) {
             const SpoolSession *s = &g_spool_server.sessions[i];
             if (!s->used || s->client_pub32[0] != src_hash) continue;
-            if (!mc_ed25519_key_exchange(node->prv_key, s->client_pub32, secret)) continue;
+            if (!spool_peer_secret(node, s->client_pub32, secret)) continue;
             i32 dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
             if (dec_len < 6) continue;
             if (plain[4] != REQ_TYPE_MCSP_PAGE && plain[4] != REQ_TYPE_MCSP_ACK) {

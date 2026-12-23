@@ -431,7 +431,27 @@ static void test_req_replay(void) {
     t_pass("sec_m21_req_replay");
 }
 
+/* M22: the secret cache must follow the peer and a change of the node's own identity. */
+static void test_peer_secret_cache(void) {
+    static NodeState peer;
+    u8 a[32], b[32];
+    sec_init_node(&sec_node, 0x46u, MC_ADV_TYPE_REPEATER);
+    for (u32 round = 0u; round < 2u; round++) {
+        for (u32 i = 0u; i < 20u; i++) {            /* more peers than slots */
+            sec_init_node(&peer, (u8)(0x80u + i), MC_ADV_TYPE_CHAT);
+            for (u32 k = 0u; k < 2u; k++) {
+                SEC_EQ(mc_rptr_peer_secret(&sec_node, peer.pub_key, a), 1u, "m22_secret");
+                SEC_EQ(mc_ed25519_key_exchange(peer.prv_key, sec_node.pub_key, b), 1u, "m22_peer_side");
+                SEC_CHECK(memcmp(a, b, 32u) == 0, "m22_secret_matches_peer");
+            }
+        }
+        sec_init_node(&sec_node, 0x47u, MC_ADV_TYPE_REPEATER);  /* new identity */
+    }
+    t_pass("sec_m22_peer_secret_cache");
+}
+
 void test_security_fixes(void) {
+    test_peer_secret_cache();
     test_req_replay();
     test_login_lockout_spares_admin();
     test_discover_resp_solicited();
