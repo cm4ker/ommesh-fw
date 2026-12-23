@@ -397,7 +397,42 @@ static void test_login_lockout_spares_admin(void) {
     t_pass("sec_m18_login_lockout_spares_admin");
 }
 
+static u32 sec_req(const NodeState *who, u32 ts, u8 type) {
+    u8 secret[32], plain[8];
+    memset(plain, 0, sizeof(plain));
+    mc_wr_le32(plain, ts);
+    plain[4] = type;
+    memset(&sec_pkt, 0, sizeof(sec_pkt));
+    SEC_EQ(mc_ed25519_key_exchange(who->prv_key, sec_node.pub_key, secret), 1u, "m21_ecdh");
+    sec_pkt.header     = (u8)((MC_PT_REQ << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+    sec_pkt.payload[0] = sec_node.pub_key[0];
+    sec_pkt.payload[1] = who->pub_key[0];
+    sec_pkt.payload_len = (u16)(2u + mc_encrypt_then_mac(secret, sec_pkt.payload + 2u, plain, sizeof(plain)));
+    (void)mc_repeater_rx_admin_pkt(&sec_node, &sec_pkt, &sec_reply, &sec_ack);
+    return sec_reply.payload_len != 0u ? 1u : 0u;
+}
+
+/* M21: a recorded admin request must not run again once the seen table forgot it. */
+static void test_req_replay(void) {
+    sec_init_node(&sec_node, 0x44u, MC_ADV_TYPE_REPEATER);
+    sec_init_node(&sec_admin, 0x45u, MC_ADV_TYPE_CHAT);
+    g_rptr_admin_cnt = 0u;
+    g_cli_prefs.acl_ts_dirty = 0u;
+    SEC_EQ(mc_repeater_acl_upsert(sec_admin.pub_key, PERM_ACL_ADMIN, 1700000000u), 1u, "m21_acl");
+    SEC_EQ(sec_req(&sec_admin, 1700000010u, REQ_TYPE_GET_STATUS), 1u, "m21_first_ok");
+    SEC_EQ(g_cli_prefs.acl_ts_dirty, 0u, "m21_read_needs_no_flash_write");
+    SEC_EQ(sec_req(&sec_admin, 1700000010u, REQ_TYPE_GET_STATUS), 0u, "m21_replay_ignored");
+    SEC_EQ(sec_req(&sec_admin, 1700000005u, REQ_TYPE_GET_STATUS), 0u, "m21_older_ignored");
+    SEC_EQ(sec_req(&sec_admin, 1700000011u, REQ_TYPE_GET_STATUS), 1u, "m21_next_ok");
+    (void)sec_req(&sec_admin, 1700000012u, REQ_TYPE_UNSUBSCRIBE);
+    SEC_EQ(g_cli_prefs.acl_ts_dirty, 1u, "m21_change_is_remembered");
+    g_cli_prefs.acl_ts_dirty = 0u;
+    g_rptr_admin_cnt = 0u;
+    t_pass("sec_m21_req_replay");
+}
+
 void test_security_fixes(void) {
+    test_req_replay();
     test_login_lockout_spares_admin();
     test_discover_resp_solicited();
     test_discover_limit();

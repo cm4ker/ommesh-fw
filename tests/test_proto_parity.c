@@ -1437,6 +1437,9 @@ static void test_9_v119_packet1_bugfixes(void) {
     t_pkt3[PKT_OFF_PAYLOAD + 0] = 0xCC;
     mc_mesh_route_rx(t_node_r, t_pkt3);
     mc_mesh_route_rx(t_node_r, t_pkt3); /* flood dup */
+    /* A new request needs a newer time: the same one is a replay */
+    wr_le32(req_plain + 0, 1735690001u);
+    mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_plain, 5);
     CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t9_status_handled2");
     rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
     dlen = mc_mac_then_decrypt(shared, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
@@ -1879,6 +1882,7 @@ static void test_12_v119_packet4_telem_push_and_gps(void) {
     CHECK_EQ(rd_le16(dec + 4), 0u, "t12_ro_gps_sub_denied");
 
     /* Bob subscribes to VOLTAGE only -> granted 600s, GPS stripped from pushed LPP */
+    wr_le32(plain + 0, 1750000031u);
     plain[12] = 4;
     plain[13] = 1; plain[14] = 0x74; plain[15] = 0x00; plain[16] = 10;
     enc_n = mc_encrypt_then_mac(shared_b, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 17);
@@ -2260,6 +2264,7 @@ static void test_13_cmd_parity_and_remote_reqs(void) {
     CHECK_EQ(dec[17], 0xCCu, "t13_req_nbr_second_cc");
 
     /* order_by = 2 (highest signed SNR first: +20=0xCC, +4=0xBB, -12=0xAA) */
+    wr_le32(req_pl, 0x22334456u);
     req_pl[6] = 3;
     req_pl[9] = 2;
     en = mc_encrypt_then_mac(sh_a, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 11u);
@@ -2500,6 +2505,7 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
     CHECK_EQ(dec[5], MCEP_VERSION, "t14_rptr_sub_info_ver");
 
     /* SUB_ACL_PAGE: RO client silently rejected */
+    wr_le32(req_pl, 0x55667789u);
     req_pl[5] = MCEP_SUB_ACL_PAGE;
     req_pl[6] = 0u;
     en = mc_encrypt_then_mac(sh_br, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 7u);
@@ -2521,6 +2527,7 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
     CHECK_EQ(dec[13], PERM_ACL_ADMIN, "t14_rptr_acl_perm0");
 
     /* Unknown MCRS subcmd -> silent drop */
+    wr_le32(req_pl, 0x5566778Au);
     req_pl[5] = 0x7Fu;
     en = mc_encrypt_then_mac(sh_ar, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 6u);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));

@@ -601,6 +601,26 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
     }
     if (!acl_slot) return 0u;
 
+    /* Replay guard, as upstream: the time in a request must grow. OTA_DATA may repeat it, a
+     * chunk that was already written is ignored. */
+    u32 req_ts = mc_rd_le32(plain);
+    if (req_ts < acl_slot->last_ts ||
+        (req_ts == acl_slot->last_ts && plain[4] != REQ_TYPE_OTA_DATA)) {
+        out_reply_pkt->payload_len = 0u;
+        return 1u;
+    }
+    acl_slot->last_ts = req_ts;
+    /* Requests that change something must stay replays after a reboot; plain reads need no
+     * flash write for that. */
+    if (acl_slot->shared_login == 0u && g_cli_prefs.acl_ts_dirty == 0u &&
+        (plain[4] == REQ_TYPE_SUBSCRIBE || plain[4] == REQ_TYPE_UNSUBSCRIBE || plain[4] == MCEP_OPCODE ||
+         (plain[4] >= REQ_TYPE_OTA_BEGIN && plain[4] <= REQ_TYPE_OTA_MANIFEST &&
+          plain[4] != REQ_TYPE_OTA_DATA && plain[4] != REQ_TYPE_OTA_INFO &&
+          plain[4] != REQ_TYPE_OTA_STATUS))) {
+        g_cli_prefs.acl_ts_dirty    = 1u;
+        g_cli_prefs.acl_ts_since_ms = node->uptime_ms;
+    }
+
     u8 reply[160];
     memset(reply, 0, 64u);
     memcpy(reply, plain, 4u); /* echo sender_ts */
