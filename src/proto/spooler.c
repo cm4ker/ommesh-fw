@@ -1914,29 +1914,33 @@ u32 mc_mcsp_client_is_mcsp_resp(McspClient *cli, const u8 peer_pub32[32],
     return 0u;
 }
 
-static u32 store_deferred(McspClient *cli, u32 epoch_id, u32 rec_seq,
-                          u8 ptype, const u8 *raw, u8 raw_len, u8 reason, u32 now_ms) {
+/* Park a record we cannot decrypt yet. The archive also holds traffic of strangers whose
+ * one-byte tag matches ours, so these slots do fill up: drop the longest waiting record
+ * then, never the cursor's progress. */
+static void store_deferred(McspClient *cli, u32 epoch_id, u32 rec_seq,
+                           u8 ptype, const u8 *raw, u8 raw_len, u8 reason, u32 now_ms) {
+    McspDeferredRec *slot = NULL;
     for (u32 i = 0u; i < SPOOL_DEFERRED_MAX; i++) {
         if (cli->deferred[i].used && cli->deferred[i].rec_seq == rec_seq &&
             cli->deferred[i].epoch_id == epoch_id) {
-            return 1u;
+            return;
         }
     }
     for (u32 i = 0u; i < SPOOL_DEFERRED_MAX; i++) {
-        if (!cli->deferred[i].used) {
-            McspDeferredRec *d = &cli->deferred[i];
-            d->used      = 1u;
-            d->ptype     = ptype;
-            d->raw_len   = raw_len;
-            d->reason    = reason;
-            d->rec_seq   = rec_seq;
-            d->epoch_id  = epoch_id;
-            d->stored_ms = now_ms;
-            memcpy(d->raw, raw, raw_len);
-            return 1u;
-        }
+        McspDeferredRec *d = &cli->deferred[i];
+        if (!d->used) { slot = d; break; }
+        if (!slot || (u32)(now_ms - d->stored_ms) > (u32)(now_ms - slot->stored_ms) ||
+            (d->stored_ms == slot->stored_ms && d->rec_seq < slot->rec_seq)) slot = d;
     }
-    return 0u; /* Deferred buffer full -> caller MUST hold cursor before rec_seq! */
+    if (slot->used) cli->history_gap_seen = 1u;
+    slot->used      = 1u;
+    slot->ptype     = ptype;
+    slot->raw_len   = raw_len;
+    slot->reason    = reason;
+    slot->rec_seq   = rec_seq;
+    slot->epoch_id  = epoch_id;
+    slot->stored_ms = now_ms;
+    memcpy(slot->raw, raw, raw_len);
 }
 
 u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
@@ -2052,14 +2056,8 @@ u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
                 return 1u; /* Do NOT advance cursor! */
             }
             if (rc == MCSP_INGEST_NO_KEY) {
-                if (!store_deferred(cli, hdr.epoch_id, rec_seq, ptype,
-                                    cli->frag.buf, total_len, MCSP_INGEST_NO_KEY, now_ms)) {
-                    cli->frag.valid = 0u;
-                    cli->final_ack_flags = MCSP_ACK_FLAG_PAUSED;
-                    cli->final_ack_reason = 2u;
-                    cli->tx_state = MCSP_TX_SEND_FINAL_ACK;
-                    return 1u; /* Hold cursor before rec_seq! */
-                }
+                store_deferred(cli, hdr.epoch_id, rec_seq, ptype,
+                               cli->frag.buf, total_len, MCSP_INGEST_NO_KEY, now_ms);
             }
             if (rc == MCSP_INGEST_ACCEPTED && cli->stat_rx_items < 65535u) {
                 cli->stat_rx_items++;
@@ -2113,11 +2111,8 @@ u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
                 break;
             }
             if (rc == MCSP_INGEST_NO_KEY) {
-                if (!store_deferred(cli, hdr.epoch_id, rec_seq, ptype,
-                                    raw, rlen, MCSP_INGEST_NO_KEY, now_ms)) {
-                    halted = 1u;
-                    break;
-                }
+                store_deferred(cli, hdr.epoch_id, rec_seq, ptype,
+                               raw, rlen, MCSP_INGEST_NO_KEY, now_ms);
             }
             if (rc == MCSP_INGEST_ACCEPTED && cli->stat_rx_items < 65535u) {
                 cli->stat_rx_items++;
