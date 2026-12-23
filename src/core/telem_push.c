@@ -76,6 +76,12 @@ void mc_telem_sub_reset(void) {
     memset(g_telem_subs, 0, sizeof(g_telem_subs));
 }
 
+/* An end further away than any subscription lasts was set before the clock was turned back. */
+static bool telem_sub_live(const TelemSub *s, u32 now_sec) {
+    return s->expiry_sec != 0u && now_sec <= s->expiry_sec &&
+           s->expiry_sec - now_sec <= TELEM_SUBSCRIBE_MAX_SECS;
+}
+
 u32 mc_telem_handle_sub(NodeState *node, const u8 *acl_slot,
                         const u8 *payload, u32 pay_len, u8 *reply_after_ts) {
     if (!acl_slot || (acl_slot[32] & PERM_ACL_ROLE_MASK) < PERM_ACL_RO || pay_len < 8u) {
@@ -97,7 +103,7 @@ u32 mc_telem_handle_sub(NodeState *node, const u8 *acl_slot,
             slot = &g_telem_subs[i];
             break;
         }
-        if (!slot && (g_telem_subs[i].expiry_sec == 0u || now_sec > g_telem_subs[i].expiry_sec)) {
+        if (!slot && !telem_sub_live(&g_telem_subs[i], now_sec)) {
             slot = &g_telem_subs[i];
         }
     }
@@ -198,7 +204,7 @@ u32 mc_telem_push_check(NodeState *node, const u8 *lpp_buf, u32 lpp_len,
 
     for (u32 s = 0u; s < TELEM_SUB_MAX; s++) {
         TelemSub *sub = &g_telem_subs[s];
-        if (sub->expiry_sec == 0u || now_sec > sub->expiry_sec || sub->min_deltas_len < 3u) {
+        if (!telem_sub_live(sub, now_sec) || sub->min_deltas_len < 3u) {
             continue;
         }
 

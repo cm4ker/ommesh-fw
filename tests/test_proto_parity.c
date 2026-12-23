@@ -5001,6 +5001,20 @@ static void test_23_radio_apply_and_telem_push(void) {
     u8 sub_rep[12];
     CHECK_EQ(mc_telem_handle_sub(t_node_r, acl_slot, sub_pl, sizeof(sub_pl), sub_rep), 4u, "t23_telem_sub");
     CHECK_EQ(rd_le16(sub_rep), 600u, "t23_telem_sub_timeout");
+    /* All slots taken while the clock was a year ahead: after its correction they are free */
+    {
+        u8 other[34];
+        u32 good_rtc = rd_le32(t_node_r + NODE_OFF_RTC_SEC);
+        memcpy(other, acl_slot, sizeof(other));
+        wr_le32(t_node_r + NODE_OFF_RTC_SEC, good_rtc + 31536000u);
+        for (u32 i = 0u; i < 4u; i++) {
+            other[0] = (u8)(0xE0u + i);
+            CHECK_EQ(mc_telem_handle_sub(t_node_r, other, sub_pl, sizeof(sub_pl), sub_rep), 4u, "t23_sub_ahead");
+        }
+        wr_le32(t_node_r + NODE_OFF_RTC_SEC, good_rtc);
+        CHECK_EQ(mc_telem_handle_sub(t_node_r, acl_slot, sub_pl, sizeof(sub_pl), sub_rep), 4u, "t23_sub_after_fix");
+        CHECK_EQ(rd_le16(sub_rep), 600u, "t23_sub_after_clock_correction");
+    }
 
     /* LPP sample: ch1 temp = 22.0C (220 = 0x00DC) */
     const u8 lpp1[4] = { 1u, 0x67u, 0x00u, 0xDCu };
