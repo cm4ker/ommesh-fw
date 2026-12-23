@@ -347,6 +347,12 @@ u32 mc_wifi_parse_beacon_ies(const u8 *frame, u32 len, u8 *out_ch, u8 *out_group
     return 1u;
 }
 
+/* With a password configured an open network of the same name is not ours: joining it
+ * would hand all traffic to whoever put it up. */
+u32 mc_wifi_akm_allowed(const WifiMacState *st, u8 akm) {
+    return (st->pwd_len == 0u || akm != (u8)WIFI_AKM_OPEN) ? 1u : 0u;
+}
+
 void mc_wifi_select_ap(WifiMacState *st, const u8 *bssid6, u8 ch, u8 group_cipher,
                        u8 akm, u8 caps, u16 basic_rates, u16 supp_rates, i32 rssi) {
     memcpy(st->bssid, bssid6, 6u);
@@ -864,6 +870,7 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
             u8 ch = 0u, grp = (u8)WIFI_CIPHER_CCMP, akm = (u8)WIFI_AKM_WPA2_PSK, caps = 0u;
             u16 br = 0u, sr = 0u;
             mc_wifi_parse_beacon_ies(frame, len, &ch, &grp, &akm, &caps, &br, &sr);
+            if (!mc_wifi_akm_allowed(st, akm)) return 0;
             mc_wifi_select_ap(st, frame + 16u, ch, grp, akm, caps, br, sr, st->rssi);
             *tx_len_out = mc_wifi_build_mgmt(st, (u32)WLAN_SUB_AUTH, tx_out);
             return 3;

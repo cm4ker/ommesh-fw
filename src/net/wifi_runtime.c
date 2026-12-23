@@ -3474,6 +3474,7 @@ rx_poll:;
             u8 c_ch = 0u, c_grp = (u8)WIFI_CIPHER_CCMP, c_akm = (u8)WIFI_AKM_WPA2_PSK, c_caps = 0u;
             u16 c_br = 0u, c_sr = 0u;
             mc_wifi_parse_beacon_ies(g_wifi_rx802, rx_len, &c_ch, &c_grp, &c_akm, &c_caps, &c_br, &c_sr);
+            if (!mc_wifi_akm_allowed(&g_wifi_mac, c_akm)) return 0;
             if (!g_wifi_cand.valid || rx_rssi > g_wifi_cand.rssi) {
                 g_wifi_cand.valid        = 1u;
                 g_wifi_cand.ch           = c_ch ? c_ch : (u8)g_wifi_scan_ch;

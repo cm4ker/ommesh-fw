@@ -326,6 +326,10 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
     if ((pfx = mc_str_starts(cmd, len, "set wifi.pwd ")) != 0u) {
         u32 n = len - pfx;
         if (n > 64u) n = 64u;
+        if (n != 0u && n < 8u) { /* no such WPA password; use wifi.clear or an empty one for open */
+            mc_buf_puts(resp, cap, &pos, "Error: password needs at least 8 characters");
+            return pos;
+        }
         memcpy(g_rptr_wifi_pwd, cmd + pfx, n);
         g_rptr_wifi_pwd[n] = 0u;
         cp->prefs_dirty = 1u;

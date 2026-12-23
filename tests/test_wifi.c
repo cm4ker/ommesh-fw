@@ -514,10 +514,22 @@ static void test_wifi_mac(void) {
     CHECK_EQ(ap[WIFI_OFF_STATE], WIFI_ST_AP_READY, "AP starts in AP_READY");
     CHECK_MEM(sta + WIFI_OFF_PMK, ap + WIFI_OFF_PMK, 32, "STA/AP PMK match");
 
+    /* Evil twin: same SSID, no encryption. A STA with a password must keep scanning. */
+    u32 tx_len = 0, eth_len = 0;
+    {
+        static u8 twin[WIFI_STATE_SIZE] ALIGN4;
+        const u8 twin_mac[6] = { 0x02, 0xEE, 0xEE, 0xEE, 0xEE, 0x01 };
+        mc_wifi_init(twin, twin_mac, WIFI_MODE_AP, ssid, 12, (const u8 *)"", 0);
+        u32 tl = mc_wifi_build_mgmt(twin, WLAN_SUB_BEACON, frame_a);
+        i32 tev = mc_wifi_handle_rx(sta, frame_a, tl, frame_b, &tx_len, eth_buf, &eth_len);
+        CHECK(tev == 0 && tx_len == 0u, "open evil twin ignored");
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_SCAN, "open evil twin: STA keeps scanning");
+        t_pass("Wi-Fi password never downgrades to an open network");
+    }
+
     /* Step A: AP sends Beacon -> STA discovers AP and produces Auth Req */
     u32 blen = mc_wifi_build_mgmt(ap, WLAN_SUB_BEACON, frame_a);
     CHECK(blen > 50, "AP Beacon built");
-    u32 tx_len = 0, eth_len = 0;
     i32 ev = mc_wifi_handle_rx(sta, frame_a, blen, frame_b, &tx_len, eth_buf, &eth_len);
     CHECK_EQ((u32)ev, 3, "STA scanned AP Beacon");
     CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_AUTH, "STA -> AUTH");
@@ -3933,6 +3945,26 @@ static void test_wifi_realworld_compat(void) {
         CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_AUTH, "RSSI: sweep committed best AP -> AUTH");
         CHECK_MEM(g_wifi_mac + WIFI_OFF_BSSID, bssid_strong, 6, "RSSI: picked stronger BSSID (-71 over -82)");
         CHECK_EQ(g_mock_ch, 6u, "RSSI: tuned to stronger AP channel 6");
+
+        /* Same open APs, but a password is configured: the runtime must not pick any of them */
+        mc_wifi_rt_stop();
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"MeshMulti", 9, (const u8 *)"secret-pass", 11), 0u,
+                 "RSSI: start STA with password");
+        g_mock_rssi = -40;
+        g_hal_rx_len = t_build_custom_beacon(bssid_strong, "MeshMulti", 6, 0x0401,
+                                             rates_b, sizeof(rates_b), NULL, 0, NULL, 0, NULL, 0, g_hal_rx_buf);
+        mc_wifi_rt_poll(300u);
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_SCAN, "RSSI: open AP ignored when a password is set");
+        mc_wifi_rt_stop();
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"MeshMulti", 9, (const u8 *)"", 0), 0u, "RSSI: restart open STA");
+        g_mock_rssi = -71;
+        g_hal_rx_len = t_build_custom_beacon(bssid_strong, "MeshMulti", 6, 0x0401,
+                                             rates_b, sizeof(rates_b), NULL, 0, NULL, 0, NULL, 0, g_hal_rx_buf);
+        mc_wifi_rt_poll(200u);
+        for (u32 step = 1u; step <= 16u; step++) {
+            mc_wifi_rt_poll(200u + step * 400u);
+            if (g_wifi_mac[WIFI_OFF_STATE] == WIFI_ST_AUTH) break;
+        }
 
         /* Test CLI: wifi rate 6 / wifi status */
         u8 cli_out[160];

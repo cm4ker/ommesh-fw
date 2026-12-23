@@ -204,6 +204,7 @@ void mc_wifi_derive_ptk(WifiMacState *st);
 u32  mc_wifi_parse_beacon_ies(const u8 *frame, u32 len, u8 *out_ch, u8 *out_group,
                               u8 *out_akm, u8 *out_caps, u16 *out_basic_rates,
                               u16 *out_supp_rates);
+u32  mc_wifi_akm_allowed(const WifiMacState *st, u8 akm);
 void mc_wifi_select_ap(WifiMacState *st, const u8 *bssid6, u8 ch, u8 group_cipher,
                        u8 akm, u8 caps, u16 basic_rates, u16 supp_rates, i32 rssi);
 u32  mc_wifi_wrap_espnow(const u8 *dst6, const u8 *src6, const u8 *payload, u32 len, u8 *out80211);
