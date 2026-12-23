@@ -83,6 +83,15 @@ void test_rx_delay(void) {
               "rxdelay insertion order on ties");
     CHECK(!mc_rx_delay_take(&q,delay+1,&out) && mc_rx_delay_limit_idle(&q,delay+1,2000) == 2000,
           "rxdelay exactly once and empty restores native sleep");
+    /* A stronger echo replaces the weak copy that waits, a weaker one does not */
+    packet.payload[0] = 99; packet.snr = -80;
+    CHECK(mc_rx_delay_offer(&q,&node,&packet,64,0,10000), "rxdelay weak first");
+    packet.snr = 0;
+    CHECK(mc_rx_delay_offer(&q,&node,&packet,64,10,10000) && q.count == 1, "rxdelay one copy only");
+    packet.snr = -80;
+    CHECK(mc_rx_delay_offer(&q,&node,&packet,64,11,10000) && q.count == 1, "rxdelay weak echo ignored");
+    CHECK(mc_rx_delay_take(&q,10+fast,&out) == 64 && out.snr == 0 && q.count == 0,
+          "rxdelay stronger echo goes first");
     mc_cli_prefs_reset();
     mc_stats_reset(&node);
     t_pass("rxdelay bounded queue, scoped flood and ordering");
