@@ -549,8 +549,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             /* A recorded or retried command must not run twice, not even after a reboot. */
             if (!mc_cli_ts_plausible(node, sender_ts) ||
                 !cmp_rcli_accept(rc.peer_pub32, sender_ts)) return 0u;
-            u32 tag = (cmd_len > 4u && rc.plain[7] == '|') ? 3u : 0u; /* "NN|" app prefix */
-            if (mc_str_starts(rc.plain + 5u + tag, cmd_len - tag, "get ") == 0u) {
+            if (!mc_cli_is_read_only(rc.plain + 5u, cmd_len)) {
                 g_cli_prefs.prefs_dirty = 1u; /* save the new timestamp with the change */
             }
             cmp_conn_upsert(rc.peer_pub32, 1u);

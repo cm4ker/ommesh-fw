@@ -127,6 +127,16 @@ static void test_admin_replay_survives_reboot(void) {
     SEC_CHECK((sec_node.flags & NODE_FLAG_REBOOT) != 0u, "h1_new_reboot_runs");
 
     memset(g_rptr_admin_acl, 0, sizeof(g_rptr_admin_acl));
+    /* A bot that polls values must not wear out the flash */
+    static const struct { const char *cmd; u32 ro; } k_cmd[] = {
+        { "get name", 1u }, { "12|get name", 1u }, { "stats", 1u }, { "clock", 1u }, { " ver \r", 1u },
+        { "clock sync", 0u }, { "statsx", 0u }, { "reboot", 0u }, { "12|set name x", 0u }, { "", 0u },
+    };
+    for (u32 i = 0u; i < sizeof(k_cmd) / sizeof(k_cmd[0]); i++) {
+        u32 n = 0u;
+        while (k_cmd[i].cmd[n] != 0) n++;
+        SEC_EQ(mc_cli_is_read_only((const u8 *)k_cmd[i].cmd, n) ? 1u : 0u, k_cmd[i].ro, "h1_read_only");
+    }
     g_rptr_admin_cnt = 0u;
     g_cli_prefs.acl_dirty = 0u;
     g_cli_prefs.acl_ts_dirty = 0u;
