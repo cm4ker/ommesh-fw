@@ -122,13 +122,34 @@ void mc_mesh_upsert_neighbor(NodeState *node, const u8 *pub32, i8 snr, i8 rssi, 
     slot->flags     = flags;
 }
 
+#define ADV_SYNCED_MIN_SEC 1767225600u     /* 2026-01-01 */
+
 static void update_neighbor(NodeState *node, const Packet *pkt) {
     /* Only directly heard (0-hop) Repeaters belong in direct neighbors */
     if ((pkt->path_len & MC_PATH_HASH_COUNT_MASK) != 0u) return;
     if (pkt->payload_len <= 100u) return;
     u8 adv_flags = pkt->payload[100];
     if ((adv_flags & 0x0Fu) != MC_ADV_TYPE_REPEATER) return;
+    /* A replayed old advert must not make a silent neighbour look alive. Unsynced clocks start
+     * before 2026 and may go back at a reboot; a stored time from the future is not trusted. */
+    u32 ts = mc_rd_le32(&pkt->payload[MC_PUB_KEY_SIZE]);
+    u32 cnt = (node->neighbor_count > NEIGHBOR_MAX) ? NEIGHBOR_MAX : node->neighbor_count;
+    for (u32 i = 0u; i < cnt; i++) {
+        const Neighbor *nb = &node->neighbors[i];
+        if (memcmp(nb->pub_key, &pkt->payload[0], MC_PUB_KEY_SIZE) != 0) continue;
+        u32 last = mc_rd_le32(nb->reserved);
+        if (ts <= last && ts >= ADV_SYNCED_MIN_SEC && last <= node->rtc_sec + 86400u) return;
+        break;
+    }
     mc_mesh_upsert_neighbor(node, &pkt->payload[0], pkt->snr, pkt->rssi, adv_flags);
+    cnt = (node->neighbor_count > NEIGHBOR_MAX) ? NEIGHBOR_MAX : node->neighbor_count;
+    for (u32 i = 0u; i < cnt; i++) {
+        Neighbor *nb = &node->neighbors[i];
+        if (memcmp(nb->pub_key, &pkt->payload[0], MC_PUB_KEY_SIZE) == 0) {
+            mc_wr_le32(nb->reserved, ts);
+            break;
+        }
+    }
 }
 
 void mc_mesh_dedup_hash(const Packet *pkt, u8 *hash8) {
@@ -388,6 +409,11 @@ u32 mc_mesh_route_counted_rx(NodeState *node, Packet *pkt) {
             return ROUTE_DROP;
         }
         if ((node->flags & 1u) == 0u) {
+            return ROUTE_DROP;
+        }
+        /* Flooded adverts are verified before they are repeated; routed ones are no better */
+        if (ptype == MC_PT_ADVERT && !mc_advert_verify_packet(pkt)) {
+            node->err_count++;
             return ROUTE_DROP;
         }
         if (ptype == MC_PT_MULTIPART &&
