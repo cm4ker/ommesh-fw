@@ -30,6 +30,8 @@ import urllib.request
 from pathlib import Path
 
 DEFAULT_REPO = "cm4ker/ommesh-fw"
+# SHA-256 of the public key that signs official releases (same as toolchain.DEFAULT_RELEASE_ROOT)
+RELEASE_ROOT = "7da3cdc4aca52140a5e650646d58df737625536027bd16e78fa50f1b88a012ea"
 UF2_VOLUME_HINTS = ("TECHOBOOT", "PROMICRO", "NICENANO", "HT-N5262", "HT-N5262G", "NRF52BOOT", "FTHR840BOOT")
 
 BOARDS: dict[str, dict] = {
@@ -570,6 +572,11 @@ def cmd_install(args: argparse.Namespace) -> int:
                 f"('{fname}' cannot be integrity-checked)"
             )
 
+        if args.no_signature:
+            print("[WARN] Signature check skipped (--no-signature)", file=sys.stderr)
+        else:
+            _verify_release_signature(fw_path, board, args.role, assets, td_p, args.root)
+
         if args.download_only:
             dst = Path(args.download_only)
             if dst.is_dir():
@@ -611,6 +618,44 @@ def cmd_install(args: argparse.Namespace) -> int:
         shutil.copyfile(fw_path, dst_uf2)
         print("[OK] UF2 copied! The board will reboot automatically.")
         return 0
+
+
+def _check_against_signed(fw_path: Path, board: str, role: str, img: bytes) -> None:
+    """Compare a factory file with the image from the signed .mcfw, byte for byte."""
+    data = fw_path.read_bytes()
+    if fw_path.suffix == ".uf2":
+        import elf2uf2
+        if len(img) < 64 or img[-64:-56] != elf2uf2.TRAILER_MAGIC:
+            raise RuntimeError("The signed image has no MCRS-NRF trailer")
+        (start,) = struct.unpack_from("<I", img, len(img) - 64 + 12)
+        want = elf2uf2.to_uf2([(start, img)], elf2uf2.NRF52840_FAMILY)
+    elif fw_path.name.endswith("-merged.bin"):
+        import esp_factory
+        prefix = esp_factory.load_factory_prefix(board)
+        want = prefix + b"\xFF" * (esp_factory.APP_OFFSET - len(prefix)) + img
+    else:
+        want = img
+    if data != want:
+        raise RuntimeError(f"{fw_path.name} does not match the signed image {board}-{role} - refusing to flash it")
+
+
+def _verify_release_signature(fw_path: Path, board: str, role: str, assets: dict, tmp: Path, root: str) -> None:
+    """SHA256SUMS.txt comes from the same place as the file, so it only finds transfer errors.
+    The Ed25519 signature on the .mcfw proves who made the image."""
+    import ota_sign
+    names = [n for n in assets if n.startswith(f"{board}-{role}-") and n.endswith(".mcfw")]
+    if len(names) != 1:
+        raise RuntimeError(f"Expected one signed {board}-{role} .mcfw in the release, found {len(names)}")
+    mcfw = _download_file(assets[names[0]], tmp / names[0])
+    env, img = ota_sign._open_mcfw(mcfw)
+    if bytes.fromhex(root) not in env.valid_signers():
+        raise RuntimeError(f"{names[0]} is not signed by {root[:16]}...")
+    if (ota_sign.BOARD_ID_TO_NAME[env.manifest.board], ota_sign.ROLE_ID_TO_NAME[env.manifest.role]) != (board, role):
+        raise RuntimeError(f"{names[0]} is signed for another board or role")
+    if hashlib.sha256(img).digest() != env.manifest.image_sha256:
+        raise RuntimeError(f"{names[0]}: image does not match its signed manifest")
+    _check_against_signed(fw_path, board, role, img)
+    print(f"[OK] Signature verified: {names[0]}")
 
 
 def cmd_ota(args: argparse.Namespace) -> int:
@@ -670,6 +715,8 @@ def main() -> int:
     p.add_argument("--erase", action="store_true", help="Erase entire ESP32 flash before writing")
     p.add_argument("--baud", type=int, default=921600, help="ESP32 flash baud rate (default 921600)")
     p.add_argument("--download-only", default=None, help="Save verified firmware to path without flashing")
+    p.add_argument("--root", default=RELEASE_ROOT, help="Fingerprint of the release signing key (64 hex)")
+    p.add_argument("--no-signature", action="store_true", help="Flash without checking the release signature")
 
     p = sub.add_parser("ota", help="Upload signed .mcfw/.mcfd to a node over Wi-Fi HTTP OTA")
     p.add_argument("--wifi", required=True, help="Node IP or URL (e.g. 192.168.4.1)")
