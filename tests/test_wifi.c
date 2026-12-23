@@ -2753,6 +2753,16 @@ static void test_wifi_liveness_regressions(void) {
         mc_net_rx_eth(d_cli, eth_tmp, el, 4100u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
         const u8 *found_mac = mc_net_arp_lookup(d_cli, 0x63370A0Au);
         CHECK(found_mac != 0 && memcmp(found_mac, lan_mac, 6) == 0, "ARP: same-subnet LAN peer cached");
+        /* An announcement to others may not replace the address, only make us ask again */
+        u8 ann[42];
+        const u8 other_mac[6] = { 0x02,0xEE,0xEE,0xEE,0xEE,0x01 };
+        memset(ann, 0, sizeof(ann));
+        memset(ann, 0xFF, 6); memcpy(ann + 6, other_mac, 6); ann[12] = 0x08; ann[13] = 0x06;
+        ann[21] = 1u; memcpy(ann + 22, other_mac, 6);
+        wr_le32(ann + 28, 0x63370A0Au); wr_le32(ann + 38, 0x63370A0Au);
+        CHECK(mc_net_arp_lookup(d_cli, 0x63370A0Au) != 0, "ARP: entry known before the announcement");
+        mc_net_rx_eth(d_cli, ann, sizeof(ann), 4200u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK(mc_net_arp_lookup(d_cli, 0x63370A0Au) == 0, "ARP: changed host is asked again");
         t_pass("DHCP Option 51 T1 Renew + Late OFFER Guard + NAK + On-Subnet ARP Filter");
     }
 

@@ -279,6 +279,13 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
         /* Learn only from ARP addressed to us, not from anybody's broadcast announcements */
         if (arp_sip != 0u && net->ip != 0u && mc_rd_le32(eth + 38u) == net->ip) {
             mc_net_arp_update(net, arp_sip, eth + 22u);
+        } else if (arp_sip != 0u && arp_sip != net->gw) {
+            /* A known host announces another address (new network card, failover): do not believe
+             * it, but forget the old entry, so that the next connection asks again. */
+            for (u32 i = 0u; i < (u32)ARP_TBL_MAX; i++) {
+                if (net->arp[i].valid && net->arp[i].ip == arp_sip &&
+                    memcmp(net->arp[i].mac, eth + 22u, 6u) != 0) net->arp[i].valid = 0u;
+            }
         }
         if (mc_rd_be16(eth + 20u) != (u16)ARP_OP_REQUEST) return 0;
         if (net->ip == 0u || mc_rd_le32(eth + 38u) != net->ip) return 0;
