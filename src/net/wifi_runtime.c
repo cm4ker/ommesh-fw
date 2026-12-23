@@ -259,6 +259,7 @@ static u8  g_apota_hdr[1088];
 static u8  g_apota_cbuf[240];
 
 /* HTTP/1.1 Firmware Fetch Client (TCP_ROLE_FWSTREAM -> FlashFwStore) */
+#define FWF_TOTAL_MS 1800000u   /* a whole download, redirects included */
 #define FWF_IDLE    0u
 #define FWF_DNS     1u
 #define FWF_ARP     2u
@@ -282,6 +283,7 @@ static u32        g_fwf_ip;
 static u32        g_fwf_saved_dns_ip;
 static u32        g_fwf_dns_tries;
 static u32        g_fwf_ts_ms;
+static u32        g_fwf_begin_ms;   /* start of the job, see FWF_TOTAL_MS */
 static u32        g_fwf_tx_ms;
 static u32        g_fwf_flush_ts;
 static u32        g_fwf_chk_rem;
@@ -2452,6 +2454,21 @@ static void wrt_fwfetch_handle_redirect(const char *loc, u32 now_ms) {
         wrt_fwfetch_fail(now_ms, "redir");
         return;
     }
+    {
+        /* A server on the internet has no business sending us to a device in the home network */
+        u32 to = 0u, from = 0u;
+        char srv[sizeof(g_fwf_host)];
+        u16 sport = 0u;
+        u32 local_to = (fwf_parse_ipv4(g_fwf_host, &to) && g_wifi_net.mask != 0u &&
+                        (to & g_wifi_net.mask) == (g_wifi_net.ip & g_wifi_net.mask)) ? 1u : 0u;
+        u32 local_from = (fwf_parse_server(g_fwf_job.server, srv, sizeof(srv), &sport) == 1u &&
+                          fwf_parse_ipv4(srv, &from) &&
+                          (from & g_wifi_net.mask) == (g_wifi_net.ip & g_wifi_net.mask)) ? 1u : 0u;
+        if (local_to && !local_from) {
+            wrt_fwfetch_fail(now_ms, "redir");
+            return;
+        }
+    }
     /* Extract path portion after http://host[:port] */
     const char *p = loc;
     if ((p[0] == 'h' || p[0] == 'H') && p[4] == ':' && p[5] == '/' && p[6] == '/') p += 7u;
@@ -2573,6 +2590,7 @@ static u32 wrt_fwfetch_begin_job(u32 now_ms) {
     g_fwf_redirects = 0u;
     g_fwf_dns_saved = 0u;
     g_fwf_path[0]   = '\0';
+    g_fwf_begin_ms  = now_ms;
     wrt_fwfetch_start_target(now_ms);
     return 1u;
 }
@@ -2625,6 +2643,12 @@ static u32 wrt_fwfetch_poll(u32 now_ms) {
             (u32 (*)(FwFetchJob *))mc_weak_ptr(mc_fwstore_take_pending_fetch);
         if (!take_fn || !take_fn(&g_fwf_job)) return 0u;
         if (!wrt_fwfetch_begin_job(now_ms)) return 0u;
+    }
+
+    /* Each step has its own timeout, but a server sending one byte at a time passes them all */
+    if ((u32)(now_ms - g_fwf_begin_ms) >= FWF_TOTAL_MS) {
+        wrt_fwfetch_fail(now_ms, "slow");
+        return 0u;
     }
 
     if (g_fwf_st == FWF_DNS) {
