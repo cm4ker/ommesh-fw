@@ -1378,8 +1378,28 @@ static void test_t16_catchup_never_stalls(void) {
     t_pass("T16b_presync_records_do_not_hide_newer_ones");
 }
 
+/* M23: replaying one recorded packet must not push the archive out. */
+static void test_m23_replay_does_not_fill_archive(void) {
+    CHECK_EQ(mount_fresh_spooler(0x2300u, 1u), 1u, "m23_mount");
+    Packet p, q;
+    build_dm_pkt(&g_alice, &g_comp, 1765800000u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"first", 5u, &p);
+    build_dm_pkt(&g_alice, &g_comp, 1765800001u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"other", 5u, &q);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765800000u, 2u), 1u, "m23_first");
+    for (u32 i = 0u; i < 100u; i++) {
+        CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765800010u + i, 2u), 0u, "m23_replay_skipped");
+    }
+    CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_DM].live_count, 1u, "m23_one_record");
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &q, 1765800200u, 2u), 2u, "m23_other_same_size_kept");
+    SpoolFlashOps ops = mf_ops();
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u,
+                                   0x2300u, 2u), 1u, "m23_remount");
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765800300u, 2u), 0u, "m23_replay_after_reboot");
+    t_pass("M23_replay_does_not_fill_archive");
+}
+
 int test_main(void) {
     t_puts("=== MCSP v2.2 Spooler Acceptance Suite (T01..T16) ===\n");
+    test_m23_replay_does_not_fill_archive();
     make_node(&g_alice,   0x11u, MC_ADV_TYPE_CHAT);
     make_node(&g_bob,     0x44u, MC_ADV_TYPE_CHAT);
     make_node(&g_spooler, 0x77u, MC_ADV_TYPE_REPEATER);

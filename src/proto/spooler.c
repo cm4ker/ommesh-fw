@@ -697,6 +697,22 @@ static u32 zone_prepare_write(SpoolServer *srv, u32 z_idx, u32 rec_sz, u32 *out_
     return 1u;
 }
 
+/* Is this very packet in the archive already? Otherwise replaying one recorded packet over and
+ * over would push everything else out. Reads flash only for entries that look the same. */
+static u32 spool_is_archived(const SpoolServer *srv, u8 ptype, u8 tag0, u8 payload_len,
+                             const u8 hash8[8]) {
+    for (u32 i = 0u; i < srv->idx_count; i++) {
+        const SpoolIdxEntry *e = &srv->idx[i];
+        if (e->seq_id == 0u || e->ptype != ptype || e->tag0 != tag0 || e->payload_len != payload_len) continue;
+        SpoolFlashHdr h;
+        if (spool_read_hdr(&srv->fl, e->flash_off, &h) && h.magic == MCSP_FLASH_MAGIC &&
+            h.seq_id == e->seq_id && memcmp(h.pkt_hash8, hash8, 8u) == 0) {
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
 u32 mc_spool_archive_pkt(SpoolServer *srv, const Packet *pkt,
                          u32 rx_ts, u8 clock_qual) {
     if (!srv || !pkt || !srv->partition_valid || !srv->enabled) return 0u;
@@ -722,6 +738,7 @@ u32 mc_spool_archive_pkt(SpoolServer *srv, const Packet *pkt,
 
     u8 hash8[8];
     mc_spool_pkt_hash8(ptype, pkt->payload, pkt->payload_len, hash8);
+    if (spool_is_archived(srv, ptype, tag0, (u8)pkt->payload_len, hash8)) return 0u;
 
     u32 rec_sz = mc_spool_record_aligned_size((u8)pkt->payload_len);
     u32 addr = 0u;
