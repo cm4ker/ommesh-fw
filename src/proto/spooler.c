@@ -1661,6 +1661,11 @@ u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 ca
         for (u32 i = 0u; i < n; i++) {
             if (s[i] < '0' || s[i] > '9') { mc_buf_puts(resp, cap, &pos, "ERR"); return pos; }
             hrs = hrs * 10u + (u32)(s[i] - '0');
+            if (hrs > 720u) break;
+        }
+        if (hrs == 0u || hrs > 720u) {      /* the same limits as when settings are loaded */
+            mc_buf_puts(resp, cap, &pos, "ERR: 1-720 hours");
+            return pos;
         }
         g_spool_server.ttl_secs = hrs * 3600u;
         spool_mark_prefs_dirty();
