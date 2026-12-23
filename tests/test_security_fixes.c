@@ -354,7 +354,37 @@ static void test_discover_limit(void) {
     t_pass("sec_m16_discover_limit");
 }
 
+static u32 sec_discover_resp(u32 tag, u8 key, u32 uptime_ms) {
+    memset(&sec_pkt, 0, sizeof(sec_pkt));
+    sec_pkt.header = (u8)((MC_PT_CONTROL << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+    sec_pkt.payload[0] = (u8)(CTL_TYPE_NODE_DISCOVER_RESP | MC_ADV_TYPE_REPEATER);
+    mc_wr_le32(&sec_pkt.payload[2], tag);
+    memset(&sec_pkt.payload[6], key, 32u);
+    sec_pkt.payload_len = 38u;
+    sec_node.uptime_ms = uptime_ms;
+    return mc_repeater_rx_admin_pkt(&sec_node, &sec_pkt, &sec_reply, &sec_ack);
+}
+
+/* M17: unsigned discovery answers count only within a minute of our own question. */
+static void test_discover_resp_solicited(void) {
+    static Packet q;
+    mc_cli_prefs_reset();
+    mc_cli_prefs_ensure_init();
+    sec_init_node(&sec_node, 0x42u, MC_ADV_TYPE_REPEATER);
+    SEC_EQ(sec_discover_resp(0u, 0x51u, 1000u), 0u, "m17_unsolicited_zero_tag");
+    SEC_EQ(sec_discover_resp(77u, 0x52u, 1000u), 0u, "m17_unsolicited");
+    SEC_EQ(sec_node.neighbor_count, 0u, "m17_no_fake_neighbour");
+    SEC_EQ(mc_cli_build_discover_pkt(&sec_node, 77u, &q), 1u, "m17_ask");
+    SEC_EQ(sec_discover_resp(77u, 0x53u, 30000u), 1u, "m17_answer_taken");
+    SEC_EQ(sec_node.neighbor_count, 1u, "m17_neighbour_added");
+    SEC_EQ(sec_discover_resp(77u, 0x54u, 61000u), 0u, "m17_late_answer_ignored");
+    SEC_EQ(sec_node.neighbor_count, 1u, "m17_late_not_added");
+    mc_cli_prefs_reset();
+    t_pass("sec_m17_discover_resp_solicited");
+}
+
 void test_security_fixes(void) {
+    test_discover_resp_solicited();
     test_discover_limit();
     test_airtime_budget_clock_back();
     test_default_password_window();

@@ -523,6 +523,7 @@ typedef struct {
     u8  temp_radio_saved;      /* 1=saved_radio holds original permanent profile */
     u32 temp_radio_deadline_ms;
     u32 discover_tag;          /* last sent discover.neighbors tag */
+    u32 discover_ms;           /* uptime when it was sent */
     RadioParams saved_radio;
     /* Companion-only opt-ins. Never inherit the shared/repeater defaults. */
     u8 comp_local_2m, comp_flood_h;

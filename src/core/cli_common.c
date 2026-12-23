@@ -1247,13 +1247,14 @@ u32 mc_cli_agc_reset_tick(u32 now_ms, u32 *last_ms, void (*set_rx_fn)(void)) {
 
 u32 mc_cli_build_discover_pkt(const NodeState *node, u32 tag, Packet *out_pkt) {
     if (!node || !out_pkt) return 0u;
-    g_cli_prefs.discover_tag = tag;
+    g_cli_prefs.discover_tag = (tag != 0u) ? tag : 1u;
+    g_cli_prefs.discover_ms  = node->uptime_ms;
     memset(out_pkt, 0, sizeof(*out_pkt));
     out_pkt->header      = (u8)((MC_PT_CONTROL << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
     out_pkt->path_len    = 0u;
     out_pkt->payload[0]  = 0x80u; /* CTL_TYPE_NODE_DISCOVER_REQ, prefix_only = 0 */
     out_pkt->payload[1]  = (u8)(1u << MC_ADV_TYPE_REPEATER);
-    mc_wr_le32(&out_pkt->payload[2], tag);
+    mc_wr_le32(&out_pkt->payload[2], g_cli_prefs.discover_tag);
     mc_wr_le32(&out_pkt->payload[6], 0u);
     out_pkt->payload_len = 10u;
     return 1u;

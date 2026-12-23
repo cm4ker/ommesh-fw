@@ -517,6 +517,8 @@ static bool discover_resp_allowed(u32 now_ms) {
     return true;
 }
 
+#define DISCOVER_WAIT_MS 60000u
+
 static u32 handle_control(NodeState *node, const Packet *pkt, Packet *out_reply_pkt) {
     if (pkt->payload_len < 6u) return 0u;
     /* Node discovery request/response are strictly zero-hop */
@@ -545,7 +547,9 @@ static u32 handle_control(NodeState *node, const Packet *pkt, Packet *out_reply_
         if (adv_type != MC_ADV_TYPE_REPEATER) return 0u;
         if (pkt->payload_len < 6u + MC_PUB_KEY_SIZE) return 0u;
         u32 resp_tag = mc_rd_le32(&pkt->payload[2]);
-        if (g_cli_prefs.discover_tag != 0u && resp_tag != g_cli_prefs.discover_tag) {
+        /* The answer is not signed: take it only for our own recent question */
+        if (g_cli_prefs.discover_tag == 0u || resp_tag != g_cli_prefs.discover_tag ||
+            (node->uptime_ms - g_cli_prefs.discover_ms) >= DISCOVER_WAIT_MS) {
             return 0u;
         }
         mc_mesh_upsert_neighbor(node, &pkt->payload[6], pkt->snr, pkt->rssi, adv_type);
