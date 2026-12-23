@@ -164,8 +164,46 @@ static void test_promicro_reset(void) {
     t_pass("promicro_verified_reset_map");
 }
 
+extern u32 hal_flash_write(u32 addr, const u8 *src, u32 len);
+extern u32 hal_flash_erase_sector(u32 addr);
+
+static u32 map_at(u32 addr, u32 len) {
+    register u32 r0 __asm__("r0") = addr;
+    register u32 r1 __asm__("r1") = len;
+    register u32 r2 __asm__("r2") = 3u;     /* PROT_READ | PROT_WRITE */
+    register u32 r3 __asm__("r3") = 0x32u;  /* MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS */
+    register u32 r4 __asm__("r4") = 0xFFFFFFFFu;
+    register u32 r5 __asm__("r5") = 0u;
+    register u32 r7 __asm__("r7") = 192u;   /* __NR_mmap2 */
+    __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7) : "memory");
+    return r0;
+}
+
+/* The bare NVMC path on RAM mapped over the flash page and the NVMC registers */
+static void test_nvmc_tail_and_range(void) {
+    CHECK_EQ(map_at(0x000A0000u, 0x1000u), 0x000A0000u, "nvmc_map_flash");
+    CHECK_EQ(map_at(0x4001E000u, 0x1000u), 0x4001E000u, "nvmc_map_regs");
+    *(volatile u32 *)(uintptr_t)0x4001E400u = 1u;   /* READY */
+    u32 was = sd_enabled;
+    sd_enabled = 0u;
+    u8 *flash = (u8 *)(uintptr_t)0x000A0000u;
+    static const u8 src[8] __attribute__((aligned(4))) = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    for (u32 len = 0u; len <= 8u; len++) {
+        memset(flash, 0xFF, 16);
+        CHECK_EQ(hal_flash_write(0x000A0000u, src, len), 0u, "nvmc_tail_rc");
+        for (u32 i = 0u; i < 16u; i++) CHECK_EQ(flash[i], i < len ? i + 1u : 0xFFu, "nvmc_tail_byte");
+    }
+    CHECK(hal_flash_write(0x00025FFCu, src, 4u) != 0u, "nvmc_softdevice_write_refused");
+    CHECK(hal_flash_write(0x000F3FFCu, src, 8u) != 0u, "nvmc_bootloader_write_refused");
+    CHECK(hal_flash_erase_sector(0x00025000u) != 0u, "nvmc_softdevice_erase_refused");
+    CHECK(hal_flash_erase_sector(0x000F4000u) != 0u, "nvmc_bootloader_erase_refused");
+    sd_enabled = was;
+    t_pass("arm_nvmc_tail_and_protected_ranges");
+}
+
 void test_main(void) {
     test_promicro_reset();
+    test_nvmc_tail_and_range();
     u8 data[32], out[32];
     for (u32 i = 0u; i < sizeof(data); i++) data[i] = (u8)(i * 3u + 1u);
 
