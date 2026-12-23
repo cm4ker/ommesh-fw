@@ -10,3 +10,6 @@
     .globl _c6_host_on_l2cap_frag
 
 #include "../arch/rv32/hal/ble/ble_c6_host.inc"
+
+/* Test-only view of the host state */
+    .globl g_c6_ble_host

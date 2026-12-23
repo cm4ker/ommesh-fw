@@ -396,9 +396,7 @@ _c6_host_on_l2cap_frag:
 
 .Ll2_smp:
     /* Call mc_ble_handle_smp(&g_c6_ble_host, now_ms, rx_buf, s0, sp+0, 256) */
-    la      t0, g_c6_ble_host
-    lbu     s1, C6_BLE_OFF_BOND_COUNT(t0)
-    mv      a0, t0
+    la      a0, g_c6_ble_host
     la      t1, g_c6_ble_now_ms
     lw      a1, 0(t1)
     la      a2, g_c6_l2_rx_buf
@@ -406,26 +404,34 @@ _c6_host_on_l2cap_frag:
     mv      a4, sp
     li      a5, 256
     call    mc_ble_handle_smp
-    beqz    a0, .Ll2_smp_chk_ltk
-    mv      a2, a0
-    li      a0, 0x0006
-    mv      a1, sp
-    call    _c6_host_send_l2cap
+    mv      s1, a0
+    beqz    s1, .Ll2_smp_no_rsp
 
-.Ll2_smp_chk_ltk:
-    /* If SMP reached DHKEY_CHECK+ (stage >= 4), hand derived session LTK to LL! */
+    /* DHKEY_CHECK reply = the PIN is proven: hand the new LTK to the LL before the peer
+     * can start encryption, and save the bond table (the bond may be updated in place). */
+    lbu     t0, 0(sp)
+    li      t1, 0x0D                        /* SMP_OP_DHKEY_CHECK */
+    bne     t0, t1, .Ll2_smp_send
     la      t0, g_c6_ble_host
-    lbu     t1, C6_BLE_OFF_SMP_STAGE(t0)
-    li      t2, 4
-    bltu    t1, t2, .Ll2_smp_chk_bond
     addi    a0, t0, C6_BLE_OFF_SESSION_LTK
     li      a1, 1
     call    c6_ll_set_ltk
+    la      t2, g_c6_bonds_dirty
+    li      t3, 1
+    sw      t3, 0(t2)
+.Ll2_smp_send:
+    li      a0, 0x0006
+    mv      a1, sp
+    mv      a2, s1
+    call    _c6_host_send_l2cap
+    j       .Ll2_ret
 
-.Ll2_smp_chk_bond:
-    la      t0, g_c6_ble_host
-    lbu     t1, C6_BLE_OFF_BOND_COUNT(t0)
-    beq     t1, s1, .Ll2_ret
+.Ll2_smp_no_rsp:
+    /* ID_ADDR accepted without a reply = bond stored with the peer identity */
+    la      t0, g_c6_l2_rx_buf
+    lbu     t0, 0(t0)
+    li      t1, SMP_OP_ID_ADDR
+    bne     t0, t1, .Ll2_ret
     la      t2, g_c6_bonds_dirty
     li      t3, 1
     sw      t3, 0(t2)

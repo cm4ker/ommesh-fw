@@ -790,6 +790,98 @@ static void rv32_test_2_l2cap_frag_att_nus_io_and_readv(void) {
     t_pass("rv32_c6_l2cap_frag_nus_io_backpressure_and_readv");
 }
 
+/* ---- M4: a repeated pairing updates the bond in place; it must be saved and used ---- */
+extern u8   g_c6_ble_host[];
+extern u32  mc_p256_pubkey(const u8 *priv32, u8 *pub64);
+extern u32  mc_p256_ecdh(const u8 *priv32, const u8 *peer_pub64, u8 *dhkey32);
+extern void mc_ble_f4(const u8 *u32_p, const u8 *v32_p, const u8 *x16, u8 z, u8 *out16);
+extern void mc_ble_f5(const u8 *dhkey32, const u8 *n1_16, const u8 *n2_16,
+                      const u8 *a1_7, const u8 *a2_7, u8 *mackey16, u8 *ltk16);
+extern void mc_ble_f6(const u8 *w16, const u8 *n1_16, const u8 *n2_16, const u8 *r16,
+                      const u8 *iocap3, const u8 *a1_7, const u8 *a2_7, u8 *out16);
+
+static void c6_smp(const u8 *pdu, u32 len) {
+    u8 sdu[80];
+    wr_le16(sdu + 0, (u16)len);
+    wr_le16(sdu + 2, 0x0006);
+    memcpy(sdu + 4, pdu, len);
+    g_c6.tx_l2cap_len = 0;
+    _c6_host_on_l2cap_frag(2, sdu, 4 + len);
+}
+static void c6_rev(u8 *dst, const u8 *src, u32 n) {
+    for (u32 i = 0; i < n; i++) dst[i] = src[n - 1u - i];
+}
+
+/* Full pairing with the peer 11:22:33:44:55:66; id_key = the peer distributes its identity */
+static void c6_pair(u32 pin, u32 id_key, u8 *ltk_air) {
+    static const u8 priv[32] = {
+        0x52,0x9A,0xA0,0x67,0x0D,0x72,0xCD,0x64,0x97,0x50,0x2E,0xD4,0x73,0x50,0x2B,0x03,
+        0x7E,0x88,0x03,0xB5,0xC6,0x08,0x29,0xA5,0xA3,0xCA,0xA2,0x19,0x50,0x55,0x30,0xBA
+    };
+    const u8 *rsp = g_c6.tx_l2cap + 4;
+    u8 preq[7] = { 0x01, 0x04, 0x00, 0x0D, 0x10, (u8)(id_key ? 2u : 0u), 0x00 };
+    u8 pdu[65], pub[64], npub[64], dh[32], na[16], nb[16], c[16], mk[16], ltk[16];
+    c6_smp(preq, 7);
+    CHECK_EQ(rsp[0], 0x02u, "c6_pair_rsp");
+    u8 iob[3] = { preq[3], preq[2], preq[1] };
+    CHECK_EQ(mc_p256_pubkey(priv, pub), 1u, "c6_pair_pub");
+    pdu[0] = 0x0C; c6_rev(pdu + 1, pub, 32); c6_rev(pdu + 33, pub + 32, 32);
+    c6_smp(pdu, 65);
+    CHECK_EQ(rsp[0], 0x0Cu, "c6_pair_pub_rsp");
+    c6_rev(npub, rsp + 1, 32); c6_rev(npub + 32, rsp + 33, 32);
+    CHECK_EQ(mc_p256_ecdh(priv, npub, dh), 1u, "c6_pair_ecdh");
+    for (u32 bit = 0; bit < 20u; bit++) {
+        memset(na, (u8)(0x11u + bit), 16);
+        mc_ble_f4(pub, npub, na, (u8)(0x80u | ((pin >> bit) & 1u)), c);
+        pdu[0] = 0x03; c6_rev(pdu + 1, c, 16); c6_smp(pdu, 17);
+        pdu[0] = 0x04; c6_rev(pdu + 1, na, 16); c6_smp(pdu, 17);
+        CHECK_EQ(rsp[0], 0x04u, "c6_pair_round");
+        c6_rev(nb, rsp + 1, 16);
+    }
+    /* The key is not derived yet: the link layer must not have been given anything */
+    CHECK_EQ(g_c6.ltk_set_cnt, 0u, "c6_no_ltk_before_check");
+    u8 a1[7] = { 0, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 }, a2[7], r16[16], ea[16];
+    a2[0] = g_c6_ble_host[BLE_OFF_LOCAL_TYPE];
+    c6_rev(a2 + 1, g_c6_ble_host + BLE_OFF_LOCAL_ADDR, 6);
+    mc_ble_f5(dh, na, nb, a1, a2, mk, ltk);
+    memset(r16, 0, 16); wr_be32(r16 + 12, pin);
+    mc_ble_f6(mk, na, nb, r16, iob, a1, a2, ea);
+    pdu[0] = 0x0D; c6_rev(pdu + 1, ea, 16); c6_smp(pdu, 17);
+    CHECK_EQ(rsp[0], 0x0Du, "c6_pair_check_rsp");
+    if (id_key) {
+        const u8 *none = NULL;
+        (void)hal_ble_take_bonds_dirty(&none);
+        pdu[0] = 0x08; memset(pdu + 1, 0x77, 16); c6_smp(pdu, 17);
+        pdu[0] = 0x09; pdu[1] = 0; c6_rev(pdu + 2, a1 + 1, 6); c6_smp(pdu, 8);
+    }
+    c6_rev(ltk_air, ltk, 16);
+}
+
+static void rv32_test_3_repeated_pairing_saved(void) {
+    u8 bond[50], ltk[16];
+    const u8 *out = NULL;
+    memset(bond, 0, sizeof(bond));
+    bond[1]=0x11; bond[2]=0x22; bond[3]=0x33; bond[4]=0x44; bond[5]=0x55; bond[6]=0x66;
+    memset(bond + 23, 0xB0, 16);
+    for (u32 id_key = 0; id_key < 2u; id_key++) {
+        c6_sim_reset();
+        CHECK_EQ(hal_ble_start("XiaoC6", 482910u, bond, 50, 0), 1u, "c6_m4_start");
+        g_c6.connected = 1;
+        for (u32 i = 0; i < 7u; i++) g_c6_ll_peer_addr[i] = (i < 6u) ? bond[1 + i] : 0u;
+        g_c6_ll_conn_pend_evt = 1;
+        hal_ble_poll(100);
+        g_c6.ltk_set_cnt = 0;
+        CHECK_EQ(hal_ble_take_bonds_dirty(&out), 0u, "c6_m4_clean_before");
+        c6_pair(482910u, id_key, ltk);
+        CHECK_EQ(g_c6.ltk_set_cnt, 1u, "c6_m4_ltk_to_ll");
+        CHECK_MEM(g_c6.ltk, ltk, 16, "c6_m4_ltk_to_ll_value");
+        CHECK_EQ(hal_ble_take_bonds_dirty(&out), 50u, "c6_m4_bond_dirty_same_count");
+        CHECK_MEM(out + 23, ltk, 16, "c6_m4_bond_saved_new_ltk");
+        hal_ble_stop();
+    }
+    t_pass("rv32_c6_repeated_pairing_saved_and_ltk_loaded");
+}
+
 /* ============================================================================
  * ARCH_XTENSA: ESP32-S3 BLE 5.0 HCI/L2CAP Bridge Simulator & Tests
  * ============================================================================ */
@@ -1264,6 +1356,7 @@ void test_main(void) {
 #elif defined(ARCH_RV32)
     rv32_test_1_start_names_and_bonds();
     rv32_test_2_l2cap_frag_att_nus_io_and_readv();
+    rv32_test_3_repeated_pairing_saved();
 #elif defined(ARCH_XTENSA)
     xtensa_test_1_start_conn_ltk_and_enc();
     xtensa_test_2_acl_frag_nus_io_disc_and_stop();
