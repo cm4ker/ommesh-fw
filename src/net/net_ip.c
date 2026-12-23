@@ -78,7 +78,7 @@ void mc_net_init(NetState *net, const u8 *mac6, u32 is_ap) {
     memset(net, 0, sizeof(*net));
     memcpy(net->mac, mac6, 6u);
     net->is_ap    = (u8)is_ap;
-    net->dhcp_xid = mc_rd_le32(mac6 + 2u) ^ 0x4D430001u;
+    net->dhcp_xid = mc_net_rand32();
     if (is_ap) {
         net->ip           = 0x0104A8C0u; /* 192.168.4.1 */
         net->gw           = 0x0104A8C0u;
@@ -276,7 +276,10 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
     if (etype == (u16)ETHERTYPE_ARP) {
         if (len < (u32)(ETH_HDR_LEN + ARP_PKT_LEN)) return 0;
         u32 arp_sip = mc_rd_le32(eth + 28u);
-        if (arp_sip != 0u) mc_net_arp_update(net, arp_sip, eth + 22u);
+        /* Learn only from ARP addressed to us, not from anybody's broadcast announcements */
+        if (arp_sip != 0u && net->ip != 0u && mc_rd_le32(eth + 38u) == net->ip) {
+            mc_net_arp_update(net, arp_sip, eth + 22u);
+        }
         if (mc_rd_be16(eth + 20u) != (u16)ARP_OP_REQUEST) return 0;
         if (net->ip == 0u || mc_rd_le32(eth + 38u) != net->ip) return 0;
 
@@ -301,8 +304,10 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
         /* Only learn ARP for gateway or same-subnet LAN peers (never pollute table with remote Internet IPs) */
         u32 on_subnet = (net->mask == 0u || net->ip == 0u ||
                          (src_ip & net->mask) == (net->ip & net->mask)) ? 1u : 0u;
-        if (src_ip == net->gw ||
-            (on_subnet && (src_ip == net->dns || (net->ip != 0u && dst_ip == net->ip)))) {
+        /* Data packets fill gaps in the table; only an ARP answer may change a known address */
+        if ((src_ip == net->gw ||
+             (on_subnet && (src_ip == net->dns || (net->ip != 0u && dst_ip == net->ip)))) &&
+            !mc_net_arp_lookup(net, src_ip)) {
             mc_net_arp_update(net, src_ip, eth + 6u);
         }
     }

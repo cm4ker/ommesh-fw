@@ -62,7 +62,7 @@ i32 mc_tcp_connect(NetState *net, u32 dst_ip_nbo, u32 dst_port, u32 role,
             memset(sk, 0, sizeof(*sk));
             sk->state = (u8)TCP_ST_SYN_SENT;
             sk->role  = (u8)role;
-            u16 lport = (u16)((((u32)net->ip_id + net->sntp_epoch + i) & 0x3FFFu) | 0xC000u);
+            u16 lport = (u16)((mc_net_rand32() & 0x3FFFu) | 0xC000u);
             for (u32 tries = 0u; tries < (u32)TCPSOCK_MAX; tries++) {
                 u32 dup = 0u;
                 for (u32 j = 0u; j < (u32)TCPSOCK_MAX; j++) {
@@ -78,7 +78,7 @@ i32 mc_tcp_connect(NetState *net, u32 dst_ip_nbo, u32 dst_port, u32 role,
             sk->lport = lport;
             sk->rport = (u16)dst_port;
             sk->rip   = dst_ip_nbo;
-            u32 isn   = 0x10001000u + net->sntp_epoch + ((u32)net->ip_id << 12) + i;
+            u32 isn   = mc_net_rand32();   /* unpredictable: no blind segment injection */
             sk->snd_nxt = isn;
             sk->snd_una = isn;
             *tx_len_out = tcp_build_seg(net, sk, (u8)TCP_FLG_SYN, 0, 0u, tx_out);
@@ -252,7 +252,7 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
         sk->rport    = sport;
         sk->rip      = src_ip;
         sk->rcv_nxt  = rx_seq + 1u;
-        u32 isn      = 0x20002000u ^ now_ms ^ (net->sntp_epoch << 7) ^ ((u32)net->ip_id << 16) ^ rx_seq;
+        u32 isn      = mc_net_rand32();
         sk->snd_nxt  = isn;
         sk->snd_una  = isn;
         sk->flags   &= 0x02u;
