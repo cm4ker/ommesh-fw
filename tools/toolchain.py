@@ -807,6 +807,23 @@ def build_installer(board: str, quiet: bool = False):
             bin_tmp_dist.unlink(missing_ok=True)
 
 
+def nrf_max_app_size(board: str, role: str) -> int | None:
+    """Largest image that does not overlap the OTA staging area in internal flash (None = external)."""
+    if board == "t-echo":
+        return None
+    return (0x60000 if role == "repeater" else 0x57000) - 0x26000
+
+
+def check_nrf_staging_room(board: str, role: str, size: int) -> None:
+    """An update is staged right behind the application: a larger image would erase itself."""
+    limit = nrf_max_app_size(board, role)
+    padded = (size + 255) & ~255
+    if limit is not None and padded > limit:
+        raise RuntimeError(
+            f"{board}-{role}: image of {padded} B overlaps the OTA staging area (limit {limit} B)"
+        )
+
+
 def build_board(board: str, role: str, quiet: bool = False,
                 mcfw_counter: int | None = None, mcfw_root: str | None = None,
                 mcfw_version: str | None = None, dist_dir: Path | None = None):
@@ -856,6 +873,7 @@ def build_board(board: str, role: str, quiet: bool = False,
     if cfg["pkg"] == "uf2":
         zip_path = (dist_dir / f"{board}-{role}.zip") if (board == "promicro" and role == "companion") else None
         package_uf2(elf, dist_dir / f"{board}-{role}.uf2", dist_dir / f"{board}-{role}.bin", dfu_zip_path=zip_path)
+        check_nrf_staging_room(board, role, (dist_dir / f"{board}-{role}.bin").stat().st_size)
     else:
         package_esp_bin(cfg["pkg"], elf, dist_dir / f"{board}-{role}.bin", cfg.get("flash_size", "4MB"))
 

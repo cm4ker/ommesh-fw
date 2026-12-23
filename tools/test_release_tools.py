@@ -21,6 +21,7 @@ import elf2uf2
 import esp_factory
 import ommesh_flash
 import release_ops
+import toolchain
 import verify_all
 
 
@@ -286,6 +287,38 @@ class TestReleaseOpsAndVerifyAll(unittest.TestCase):
             (d / "t-echo-companion.uf2").write_bytes(b"no signed image for me")
             with self.assertRaises(RuntimeError):
                 self._verify(d, images)
+
+    def test_build_refuses_image_that_overlaps_staging(self):
+        toolchain.check_nrf_staging_room("t114", "companion", 0x31000)
+        with self.assertRaises(RuntimeError):
+            toolchain.check_nrf_staging_room("t114", "companion", 0x31001)
+        toolchain.check_nrf_staging_room("t114", "repeater", 0x3A000)
+        toolchain.check_nrf_staging_room("t-echo", "companion", 0x90000)  # staged in QSPI
+
+    def test_esp_factory_prefix_must_match_its_pinned_hash(self):
+        for board in ("heltec-v4", "heltec-v3", "heltec-paper", "t3s3", "xiao-c6"):
+            esp_factory.load_factory_prefix(board)
+        with tempfile.TemporaryDirectory() as td:
+            bad = bytearray((esp_factory.FACTORY_DIR / "xiao-c6.bin").read_bytes())
+            bad[0x100] ^= 1
+            (Path(td) / "xiao-c6.bin").write_bytes(bytes(bad))
+            with mock.patch.object(esp_factory, "FACTORY_DIR", Path(td)):
+                with self.assertRaises(ValueError):
+                    esp_factory.load_factory_prefix("xiao-c6")
+
+    def test_flash_tool_checks_the_signed_image(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            images = self._dev_release(d)
+            for fname, key in (("promicro-companion.uf2", ("promicro", "companion")),
+                               ("xiao-c6-repeater.bin", ("xiao-c6", "repeater")),
+                               ("xiao-c6-repeater-merged.bin", ("xiao-c6", "repeater"))):
+                ommesh_flash._check_against_signed(d / fname, key[0], key[1], images[key])
+                data = bytearray((d / fname).read_bytes())
+                data[-600] ^= 1
+                (d / fname).write_bytes(bytes(data))
+                with self.assertRaises(RuntimeError):
+                    ommesh_flash._check_against_signed(d / fname, key[0], key[1], images[key])
 
     def test_verify_all_count_qemu_pass_checks_excludes_summaries(self):
         sample = "\n".join([
