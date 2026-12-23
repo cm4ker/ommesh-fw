@@ -532,6 +532,7 @@ typedef struct {
     u8  screen_home;      /* favorite/home screen page index (0..pages-1, default 0) */
     u8  acl_ts_dirty;     /* volatile: an admin's last_ts moved since the last ACL save */
     u32 acl_ts_since_ms;  /* volatile: uptime of the first such unsaved command */
+    u8  fw_root_off;      /* 1 = the owner unpinned the root on purpose ("set fw.root off") */
 } CliPrefs;
 
 #define MC_COMP_ADV_LOCAL 1u

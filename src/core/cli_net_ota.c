@@ -932,6 +932,7 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
             return pos;
         }
         cp->fw_root_cnt = cnt;
+        cp->fw_root_off = (cnt == 0u) ? 1u : 0u;
 #if !defined(ROLE_COMPANION)
         if (cnt > 0u) memcpy(g_rptr_ota_roots, tmp, (u32)cnt * 32u);
         g_rptr_ota_policy.roots     = g_rptr_ota_roots;

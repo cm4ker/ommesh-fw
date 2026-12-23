@@ -376,13 +376,18 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 u32 bb = parse_scaled(v, 1u);
                 if (bb >= 9600u && bb <= 115200u) cp->bridge_baud = bb;
             } else if ((v = match_pfx(cur, "ota_root=")) != NULL) {
-                if (*v == 0u || (v[0] == 'o' && v[1] == 'f' && v[2] == 'f' && v[3] == 0u)) {
-                    g_rptr_ota_policy.root_cnt = 0u;
-                    cp->fw_root_cnt = 0u;
-                } else {
-                    u32 rc = parse_fps(v, g_rptr_ota_roots);
+                /* "off" was also written by builds that had no root at all, so it is no proof
+                 * of consent: only "unpinned" drops the built-in root. A damaged list keeps it. */
+                u8  fps[128];
+                u32 rc = parse_fps(v, fps);
+                if (rc != 0u) {
+                    memcpy(g_rptr_ota_roots, fps, rc * 32u);
                     g_rptr_ota_policy.root_cnt = rc;
                     cp->fw_root_cnt = (u8)rc;
+                } else if (match_pfx(v, "unpinned") != NULL) {
+                    g_rptr_ota_policy.root_cnt = 0u;
+                    cp->fw_root_cnt = 0u;
+                    cp->fw_root_off = 1u;
                 }
             } else if ((v = match_pfx(cur, "ota_owner=")) != NULL) {
                 u32 oc = parse_fps(v, g_rptr_ota_owners);
@@ -779,7 +784,7 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
 
     /* OTA / Time */
     if (g_rptr_ota_policy.root_cnt == 0u) {
-        mc_buf_puts(scratch_4k, cap, &pos, "ota_root=off\n");
+        if (cp->fw_root_off) mc_buf_puts(scratch_4k, cap, &pos, "ota_root=unpinned\n");
     } else {
         kv_fps(scratch_4k, cap, &pos, "ota_root", g_rptr_ota_roots, g_rptr_ota_policy.root_cnt);
     }

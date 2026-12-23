@@ -196,7 +196,55 @@ static void test_companion_rcli_replay(void) {
     t_pass("sec_h2_companion_remote_cli_replay");
 }
 
+/* Test builds carry no root of their own; a pinned line ahead of the tested one stands for it. */
+#define SEC_BUILTIN "ota_root=a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n"
+
+/* H5/H6: who may flash this node is decided by the build or by the owner at the console. */
+static u32 sec_load_root(const char *line) {
+    u32 n = 0u;
+    while (line[n] != 0) n++;
+    memset(sec_nor, 0xFF, sizeof(sec_nor));
+    SEC_EQ(mc_repeater_save_identity(&sec_node, &sec_flash, SEC_BASE), 1u, "h5_id");
+    SEC_EQ(mc_storage_save_pair_safe(&sec_flash, SEC_BASE + 0x2000u, SEC_BASE + 0x3000u,
+                                     (const u8 *)line, n), 1u, "h5_prefs");
+    mc_cli_prefs_reset();
+    mc_cli_prefs_ensure_init();
+    SEC_EQ(mc_repeater_load_mcrs_flash(&sec_node, &sec_flash, SEC_BASE, sec_scratch), 1u, "h5_load");
+    return g_rptr_ota_policy.root_cnt;
+}
+
+static void test_root_pinning(void) {
+    static const char set_root[] =
+        "set fw.root 1111111111111111111111111111111111111111111111111111111111111111";
+    static u8 out[256];
+    u32 n;
+    sec_init_node(&sec_node, 0x35u, MC_ADV_TYPE_REPEATER);
+
+    SEC_EQ(sec_load_root(SEC_BUILTIN "ota_root=off\n"), 1u, "h5_legacy_off_keeps_root");
+    SEC_EQ(g_rptr_ota_roots[0], 0xA5u, "h5_legacy_off_root_intact");
+    SEC_EQ(sec_load_root(SEC_BUILTIN "ota_root=12zz\n"), 1u, "h5_damaged_list_keeps_root");
+    SEC_EQ(g_rptr_ota_roots[0], 0xA5u, "h5_damaged_list_root_intact");
+    SEC_EQ(sec_load_root(SEC_BUILTIN "ota_root=unpinned\n"), 0u, "h5_owner_choice_respected");
+    SEC_EQ(g_cli_prefs.fw_root_off, 1u, "h5_owner_choice_kept_for_next_save");
+    t_pass("sec_h5_stored_off_cannot_drop_builtin_root");
+
+    /* H6: no root yet, remote admin tries to be the first to pin one. */
+    g_rptr_cli_non_serial = 1u;
+    n = mc_repeater_cli(&sec_node, (const u8 *)set_root, sizeof(set_root) - 1u, out, sizeof(out));
+    SEC_CHECK(n > 5u && memcmp(out, "Error", 5u) == 0, "h6_remote_first_pin_denied");
+    SEC_EQ(g_rptr_ota_policy.root_cnt, 0u, "h6_remote_first_pin_no_effect");
+    g_rptr_cli_non_serial = 0u;
+    n = mc_repeater_cli(&sec_node, (const u8 *)set_root, sizeof(set_root) - 1u, out, sizeof(out));
+    SEC_CHECK(n > 2u && memcmp(out, "OK", 2u) == 0, "h6_serial_pin_ok");
+    SEC_EQ(g_rptr_ota_policy.root_cnt, 1u, "h6_serial_pin_effect");
+    n = mc_repeater_cli(&sec_node, (const u8 *)"set fw.root off", 15u, out, sizeof(out));
+    SEC_EQ(g_rptr_ota_policy.root_cnt, 0u, "h6_serial_unpin");
+    mc_cli_prefs_reset();
+    t_pass("sec_h6_root_pinned_from_serial_only");
+}
+
 void test_security_fixes(void) {
+    test_root_pinning();
     test_admin_replay_survives_reboot();
     test_companion_rcli_replay();
 }
