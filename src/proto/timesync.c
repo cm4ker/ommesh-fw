@@ -315,10 +315,14 @@ static void ts_upsert_gw_route(const NodeState *node, const Packet *pkt,
     slot->heard_ms = node->uptime_ms;
 }
 
-static u32 ts_commit_trusted(u64 est_ms, NodeState *node) {
-    if (g_ts_ctx.clock_state == TIME_CLOCK_TRUSTED) {
-        u64 cur_ms = g_ts_ctx.unix_ms;
-        u64 diff = (est_ms >= cur_ms) ? (est_ms - cur_ms) : (cur_ms - est_ms);
+/* A signed time can be replayed, but only later than it was signed, so it never runs ahead of
+ * the real time. A jump forward is therefore always right, and it is what repairs a clock that
+ * a replayed old beacon set after a cold start. A jump back is taken beyond the small window
+ * only when `fresh` is set: the token carries the nonce of our own request. */
+static u32 ts_commit_trusted(u64 est_ms, NodeState *node, u32 fresh) {
+    u64 cur_ms = g_ts_ctx.unix_ms;
+    if (g_ts_ctx.clock_state == TIME_CLOCK_TRUSTED && !fresh && est_ms < cur_ms) {
+        u64 diff = cur_ms - est_ms;
         if ((diff >> 32) != 0) return 0;
         u32 elapsed = node->uptime_ms - g_ts_ctx.trusted_at_ms;
         u32 window = 30000u + mc_udiv32(elapsed, 200u);
@@ -416,7 +420,7 @@ u32 mc_timesync_rx_packet(NodeState *node, const Packet *pkt) {
         g_ts_ctx.beacon_ahead_ms = (u32)(cur_ms - est_ms);
 
         if (est_ms >= cur_ms + TIME_MIN_STEP_MS) {
-            if (!ts_commit_trusted(est_ms, node)) return 1;
+            if (!ts_commit_trusted(est_ms, node, 0u)) return 1;
             g_ts_ctx.src_type = 1;
             g_ts_ctx.src_hops = (u8)hops;
             g_ts_ctx.last_rtt_ms = 0;
@@ -476,7 +480,7 @@ u32 mc_timesync_rx_packet(NodeState *node, const Packet *pkt) {
             return 1;
 
         u64 est_ms = tok_ms + (u64)(rtt_ms >> 1);
-        if (!ts_commit_trusted(est_ms, node)) return 1;
+        if (!ts_commit_trusted(est_ms, node, 1u)) return 1;
 
         g_ts_ctx.src_type = 2;
         g_ts_ctx.src_hops = g_ts_pending.hops;

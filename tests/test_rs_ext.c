@@ -632,6 +632,18 @@ int test_main(void) {
         CHECK_EQ(mc_timesync_rx_packet(g_nodeA, gw_pkt), 2u, "tsrv_client_rx_beacon_step");
         CHECK(rd_le32(g_nodeA + NODE_OFF_RTC_SEC) >= 1792670500u, "tsrv_client_rtc_synced");
 
+        /* M20: an old beacon replayed after a cold start left a "trusted" clock two months
+         * behind. The next real beacon must repair it. */
+        wr_le32(g_nodeA + NODE_OFF_RTC_SEC, 1792670500u - 60u * 86400u);
+        mc_timesync_note_set(g_nodeA, TIME_CLOCK_TRUSTED);
+        CHECK_EQ(mc_timesync_rx_packet(g_nodeA, gw_pkt), 2u, "tsrv_repairs_replayed_clock");
+        CHECK(rd_le32(g_nodeA + NODE_OFF_RTC_SEC) >= 1792670500u, "tsrv_repaired_rtc");
+        /* Replaying an older beacon to a trusted clock changes nothing */
+        wr_le32(g_nodeA + NODE_OFF_RTC_SEC, 1792670500u + 86400u);
+        mc_timesync_note_set(g_nodeA, TIME_CLOCK_TRUSTED);
+        CHECK_EQ(mc_timesync_rx_packet(g_nodeA, gw_pkt), 1u, "tsrv_old_beacon_no_step");
+        CHECK_EQ(rd_le32(g_nodeA + NODE_OFF_RTC_SEC), 1792670500u + 86400u, "tsrv_old_beacon_rtc_kept");
+
         /* End-to-end ANON_REQ (0x1E) -> mc_repeater_rx_admin_pkt -> mc_timeserve_poll -> RESPONSE (0x01) -> client! */
         wr_le32(g_nodeA + NODE_OFF_RTC_SEC, 1792670900u); /* ahead by 400s -> needs backward correction */
         wr_le32(g_nodeA + NODE_OFF_UPTIME_MS, 95000u);
