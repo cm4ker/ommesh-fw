@@ -13,7 +13,7 @@ static i32 gps_2dig(const u8 *p) {
     return (i32)(d0 * 10u + d1);
 }
 
-static u32 gps_parse_coord(const u8 *p, u32 len, i32 *out_udeg) {
+static u32 gps_parse_coord(const u8 *p, u32 len, u32 max_deg, i32 *out_udeg) {
     if (len < 4u) return 0u;
     u32 idx = 0, ipart = 0;
     while (idx < len && p[idx] != '.') {
@@ -39,9 +39,11 @@ static u32 gps_parse_coord(const u8 *p, u32 len, i32 *out_udeg) {
     }
     u32 min_int = 0;
     u32 deg = mc_udivmod32(ipart, 100u, &min_int);
-    if (deg > 180u || min_int > 59u) return 0u;
+    if (deg > max_deg || min_int > 59u) return 0u;
     u32 min_u = min_int * 1000000u + frac6;
-    *out_udeg = (i32)(deg * 1000000u + mc_udiv32(min_u, 60u));
+    u32 udeg = deg * 1000000u + mc_udiv32(min_u, 60u);
+    if (udeg > max_deg * 1000000u) return 0u;
+    *out_udeg = (i32)udeg;
     return 1u;
 }
 
@@ -128,7 +130,7 @@ u32 mc_gps_parse_nmea(GpsState *g, const u8 *line, u32 len, u32 now_ms) {
         g->valid = (fl[6] >= 1u && fp[6][0] >= '1' && fp[6][0] <= '5') ? 1u : 0u;
 
         i32 lat = 0, lon = 0;
-        if (gps_parse_coord(fp[2], fl[2], &lat) && gps_parse_coord(fp[4], fl[4], &lon)) {
+        if (gps_parse_coord(fp[2], fl[2], 90u, &lat) && gps_parse_coord(fp[4], fl[4], 180u, &lon)) {
             if (fl[3] == 1u && fp[3][0] == 'S') lat = -lat;
             if (fl[5] == 1u && fp[5][0] == 'W') lon = -lon;
             g->lat_udeg = lat;
@@ -159,7 +161,7 @@ u32 mc_gps_parse_nmea(GpsState *g, const u8 *line, u32 len, u32 now_ms) {
     g->valid = (u8)valid;
 
     i32 lat = 0, lon = 0;
-    if (gps_parse_coord(fp[3], fl[3], &lat) && gps_parse_coord(fp[5], fl[5], &lon)) {
+    if (gps_parse_coord(fp[3], fl[3], 90u, &lat) && gps_parse_coord(fp[5], fl[5], 180u, &lon)) {
         if (fl[4] == 1u && fp[4][0] == 'S') lat = -lat;
         if (fl[6] == 1u && fp[6][0] == 'W') lon = -lon;
         g->lat_udeg = lat;
