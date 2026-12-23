@@ -189,10 +189,12 @@ static void app_rt_ota_floor_poll(u32 now_ms) {
     static u8 s_done;
     if (s_done || now_ms < OTA_FLOOR_AFTER_MS) return;
     s_done = 1u;
+#if (MCFW_COUNTER) > 0      /* local builds have no release counter */
     if ((u32)(MCFW_COUNTER) > g_cli_prefs.ota_floor) {
         g_cli_prefs.ota_floor   = (u32)(MCFW_COUNTER);
         g_cli_prefs.prefs_dirty = 1u;
     }
+#endif
 }
 
 static void app_rt_poll_button(u32 now_ms) {
