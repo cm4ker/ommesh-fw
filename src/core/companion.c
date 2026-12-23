@@ -797,7 +797,16 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     case CMD_SET_DEVICE_TIME:
         if (plen < 5u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         u32 new_ts = mc_rd_le32(in + 1u);
-        if (new_ts < node->rtc_sec) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        if (new_ts >= 4102444800u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG); /* 2100 */
+        if (new_ts < node->rtc_sec) {
+            /* Normally the clock only moves forward. But a wrong phone may have set it far
+             * ahead; then the next correct phone must be able to bring it back. */
+            u32 (*trust_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_timesync_get_clock_state);
+            u32 trusted = (trust_fn && trust_fn() == TIME_CLOCK_TRUSTED) ? 1u : 0u;
+            if (trusted || new_ts < 1767225600u || node->rtc_sec - new_ts < 86400u) {
+                return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+            }
+        }
         node->rtc_sec = new_ts;
         if (mc_timesync_note_set) mc_timesync_note_set(node, TIME_CLOCK_APPROX);
         g_comp_ts_dirty = 1u;

@@ -554,7 +554,33 @@ static void test_clock_sync_bounds(void) {
     t_pass("sec_low_clock_sync_bounds");
 }
 
+/* The app can bring back a clock that was set far ahead, but not turn it back a little. */
+static u32 sec_set_time(u32 ts) {
+    static u8 in[8], out[64];
+    in[0] = COMP_FRAME_IN; in[1] = 5u; in[2] = 0u; in[3] = CMD_SET_DEVICE_TIME;
+    mc_wr_le32(&in[4], ts);
+    SEC_CHECK(mc_companion_handle_frame(&sec_node, in, 8u, out, sizeof(out)) >= 4u, "low_time_reply");
+    return out[3] == RESP_CODE_OK ? 1u : 0u;
+}
+
+static void test_companion_time(void) {
+    sec_init_node(&sec_node, 0x4Du, MC_ADV_TYPE_CHAT);
+    sec_node.rtc_sec = 1790000000u;
+    mc_timesync_note_set(&sec_node, TIME_CLOCK_APPROX);
+    SEC_EQ(sec_set_time(0xFFFFFFF0u), 0u, "low_time_impossible");
+    SEC_EQ(sec_set_time(1790000000u - 100u), 0u, "low_time_small_step_back");
+    SEC_EQ(sec_set_time(1900000000u), 1u, "low_time_far_ahead");
+    SEC_EQ(sec_set_time(1790000100u), 1u, "low_time_brought_back");
+    SEC_EQ(sec_node.rtc_sec, 1790000100u, "low_time_value");
+    sec_node.rtc_sec = 1900000000u;
+    mc_timesync_note_set(&sec_node, TIME_CLOCK_TRUSTED);
+    SEC_EQ(sec_set_time(1790000200u), 0u, "low_time_trusted_kept");
+    mc_timesync_note_set(&sec_node, TIME_CLOCK_UNKNOWN);
+    t_pass("sec_low_companion_time");
+}
+
 void test_security_fixes(void) {
+    test_companion_time();
     test_clock_sync_bounds();
     test_region_load_timeout();
     test_acl_roles();
