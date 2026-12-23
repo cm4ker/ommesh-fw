@@ -91,6 +91,52 @@ static u32 parse_fps(const char *s, u8 *out128) {
     return cnt;
 }
 
+/* rcli_seen=<floor:4B LE>[,<pub6><ts:4B LE>]... (hex) */
+static u32 parse_hex_n(const char *s, u8 *out, u32 n) {
+    for (u32 i = 0u; i < n; i++) {
+        i32 hi = mc_hex_nibble((u8)s[0]);
+        if (hi < 0) return 0u;
+        i32 lo = mc_hex_nibble((u8)s[1]);
+        if (lo < 0) return 0u;
+        out[i] = (u8)((hi << 4) | lo);
+        s += 2;
+    }
+    return 1u;
+}
+
+static void load_rcli_seen(const char *v) {
+    u8 rec[10];
+    memset(g_comp_rcli_seen, 0, sizeof(g_comp_rcli_seen));
+    g_comp_rcli_floor = 0u;
+    if (!parse_hex_n(v, rec, 4u)) return;
+    g_comp_rcli_floor = mc_rd_le32(rec);
+    v += 8;
+    for (u32 i = 0u; i < COMP_RCLI_ADMINS && *v == ','; i++) {
+        if (!parse_hex_n(v + 1, rec, sizeof(rec))) return;
+        memcpy(g_comp_rcli_seen[i].pub6, rec, 6u);
+        g_comp_rcli_seen[i].ts = mc_rd_le32(rec + 6u);
+        v += 21;
+    }
+}
+
+static void save_rcli_seen(u8 *out, u32 cap, u32 *pos) {
+    u8 rec[10];
+    u32 any = g_comp_rcli_floor;
+    for (u32 i = 0u; i < COMP_RCLI_ADMINS; i++) any |= g_comp_rcli_seen[i].ts;
+    if (any == 0u) return;
+    mc_buf_puts(out, cap, pos, "rcli_seen=");
+    mc_wr_le32(rec, g_comp_rcli_floor);
+    mc_buf_put_hex(out, cap, pos, rec, 4u);
+    for (u32 i = 0u; i < COMP_RCLI_ADMINS; i++) {
+        if (g_comp_rcli_seen[i].ts == 0u) continue;
+        memcpy(rec, g_comp_rcli_seen[i].pub6, 6u);
+        mc_wr_le32(rec + 6u, g_comp_rcli_seen[i].ts);
+        mc_buf_putc(out, cap, pos, ',');
+        mc_buf_put_hex(out, cap, pos, rec, sizeof(rec));
+    }
+    mc_buf_putc(out, cap, pos, '\n');
+}
+
 static void apply_id(NodeState *node, const u8 *buf96) {
     memcpy(node->prv_key, buf96, 64u);
     memcpy(node->pub_key, buf96 + 64u, 32u);
@@ -496,6 +542,8 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
                 g_comp_scope_key[i] = (u8)((hi << 4) | lo);
                 v += 2;
             }
+        } else if ((v = match_pfx(p, "rcli_seen=")) != 0) {
+            load_rcli_seen(v);
         } else if ((v = match_pfx(p, "ota_root=")) != 0) {
             if (*v == '\0' || match_pfx(v, "off") != 0) {
                 g_comp_ota_policy.root_cnt = 0u;
@@ -1633,6 +1681,7 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
         mc_buf_put_hex(scratch_4k, cap, &pos, cp->time_key_pub, 32u);
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }
+    save_rcli_seen(scratch_4k, cap, &pos);
     if (g_comp_ota_policy.root_cnt > 0u) {
         mc_buf_puts(scratch_4k, cap, &pos, "ota_root=");
         for (u32 i = 0u; i < g_comp_ota_policy.root_cnt && i < 4u; i++) {

@@ -596,6 +596,27 @@ void cmp_touch_contact(CompContact *c, u32 rtc_sec) {
     if (rtc_sec > c->lastmod) c->lastmod = rtc_sec;
 }
 
+CompRcliSeen g_comp_rcli_seen[COMP_RCLI_ADMINS];
+u32          g_comp_rcli_floor;
+
+u32 cmp_rcli_accept(const u8 *pub32, u32 sender_ts) {
+    CompRcliSeen *slot = &g_comp_rcli_seen[0];
+    for (u32 i = 0u; i < COMP_RCLI_ADMINS; i++) {
+        CompRcliSeen *e = &g_comp_rcli_seen[i];
+        if (e->ts != 0u && memcmp(e->pub6, pub32, 6u) == 0) {
+            if (sender_ts <= e->ts) return 0u;
+            e->ts = sender_ts;
+            return 1u;
+        }
+        if (e->ts < slot->ts) slot = e; /* free (0) or oldest */
+    }
+    if (sender_ts <= g_comp_rcli_floor) return 0u;
+    if (slot->ts > g_comp_rcli_floor) g_comp_rcli_floor = slot->ts;
+    memcpy(slot->pub6, pub32, 6u);
+    slot->ts = sender_ts;
+    return 1u;
+}
+
 i32 cmp_lookup_peer_slot(const NodeState *node, const u8 *pfx, u32 pfx_len,
                          u8 *out_pub32, u8 *out_name32, CompContact **out_slot) {
     if (out_slot) *out_slot = 0;

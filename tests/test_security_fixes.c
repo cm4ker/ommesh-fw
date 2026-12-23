@@ -133,6 +133,70 @@ static void test_admin_replay_survives_reboot(void) {
     t_pass("sec_h1_admin_replay_survives_reboot");
 }
 
+/* H2: a recorded remote CLI command must not run twice on a companion. */
+static void test_companion_rcli_replay(void) {
+    u8 pub[32];
+    memset(sec_nor, 0xFF, sizeof(sec_nor));
+    sec_init_node(&sec_node, 0x33u, MC_ADV_TYPE_CHAT);
+    sec_init_node(&sec_admin, 0x64u, MC_ADV_TYPE_CHAT);
+    mc_cli_prefs_ensure_init();
+    memset(g_comp_rcli_seen, 0, sizeof(g_comp_rcli_seen));
+    g_comp_rcli_floor  = 0u;
+    g_comp_contact_cnt = 1u;
+    memset(&g_comp_contacts[0], 0, sizeof(g_comp_contacts[0]));
+    memcpy(g_comp_contacts[0].pub_key, sec_admin.pub_key, 32u);
+    g_comp_contacts[0].type         = MC_ADV_TYPE_CHAT;
+    g_comp_contacts[0].flags        = MC_CONTACT_FLAG_REMOTE_CLI;
+    g_comp_contacts[0].out_path_len = OUT_PATH_UNKNOWN;
+
+    g_cli_prefs.prefs_dirty = 0u;
+    sec_build_cli(&sec_admin, &sec_node, 5000u, "42|get name", &sec_pkt);
+    (void)mc_companion_rx_packet(&sec_node, &sec_pkt, 0, &sec_ack);
+    SEC_CHECK(sec_ack.payload_len != 0u, "h2_get_runs");
+    SEC_EQ(g_cli_prefs.prefs_dirty, 0u, "h2_get_does_not_write_flash");
+
+    sec_build_cli(&sec_admin, &sec_node, 5001u, "reboot", &sec_pkt);
+    sec_ack.payload_len = 0u;
+    (void)mc_companion_rx_packet(&sec_node, &sec_pkt, 0, &sec_ack);
+    SEC_CHECK((sec_node.flags & NODE_FLAG_REBOOT) != 0u, "h2_reboot_runs_once");
+    SEC_CHECK(sec_ack.payload_len != 0u, "h2_reboot_reply");
+    SEC_EQ(g_cli_prefs.prefs_dirty, 1u, "h2_ts_to_be_saved");
+
+    sec_node.flags = 0u;
+    sec_ack.payload_len = 0u;
+    (void)mc_companion_rx_packet(&sec_node, &sec_pkt, 0, &sec_ack);
+    SEC_EQ(sec_node.flags & NODE_FLAG_REBOOT, 0u, "h2_replay_same_session");
+    SEC_EQ(sec_ack.payload_len, 0u, "h2_replay_no_reply");
+
+    /* Same after a reboot: only flash survives. */
+    SEC_EQ(mc_companion_save_prefs(&sec_node, &sec_flash, SEC_BASE, sec_scratch), 1u, "h2_save");
+    memset(g_comp_rcli_seen, 0, sizeof(g_comp_rcli_seen));
+    SEC_EQ(mc_companion_load_prefs(&sec_node, &sec_flash, SEC_BASE, sec_scratch), 1u, "h2_load");
+    SEC_EQ(g_comp_rcli_seen[0].ts, 5001u, "h2_ts_reloaded");
+    sec_node.flags = 0u;
+    (void)mc_companion_rx_packet(&sec_node, &sec_pkt, 0, &sec_ack);
+    SEC_EQ(sec_node.flags & NODE_FLAG_REBOOT, 0u, "h2_replay_after_reboot");
+
+    /* Table overflow: evicting an admin must not re-open his old commands. */
+    memset(g_comp_rcli_seen, 0, sizeof(g_comp_rcli_seen));
+    g_comp_rcli_floor = 0u;
+    memset(pub, 0, sizeof(pub));
+    for (u32 i = 0u; i <= COMP_RCLI_ADMINS; i++) {
+        pub[0] = (u8)(i + 1u);
+        SEC_EQ(cmp_rcli_accept(pub, 100u + i), 1u, "h2_table_fill");
+    }
+    pub[0] = 1u; /* evicted by the last insert */
+    SEC_EQ(cmp_rcli_accept(pub, 100u), 0u, "h2_evicted_replay_rejected");
+    SEC_EQ(cmp_rcli_accept(pub, 200u), 1u, "h2_evicted_new_command_ok");
+
+    memset(g_comp_rcli_seen, 0, sizeof(g_comp_rcli_seen));
+    g_comp_rcli_floor  = 0u;
+    g_comp_contact_cnt = 0u;
+    g_cli_prefs.prefs_dirty = 0u;
+    t_pass("sec_h2_companion_remote_cli_replay");
+}
+
 void test_security_fixes(void) {
     test_admin_replay_survives_reboot();
+    test_companion_rcli_replay();
 }

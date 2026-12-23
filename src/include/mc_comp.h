@@ -296,6 +296,17 @@ void cmp_mark_own_pkt(NodeState *node, const Packet *pkt);
 void cmp_touch_contact(CompContact *c, u32 rtc_sec);
 i32  cmp_lookup_peer_slot(const NodeState *node, const u8 *pfx, u32 pfx_len,
                           u8 *out_pub32, u8 *out_name32, CompContact **out_slot);
+/* Replay guard for remote CLI: newest accepted sender_ts per admin, kept across reboots.
+ * An evicted admin's timestamp raises the common floor, so eviction never re-opens a replay. */
+#define COMP_RCLI_ADMINS 4u
+typedef struct {
+    u8  pub6[6];
+    u8  _pad[2];
+    u32 ts;     /* 0 = free slot */
+} CompRcliSeen;
+extern CompRcliSeen g_comp_rcli_seen[COMP_RCLI_ADMINS];
+extern u32          g_comp_rcli_floor;
+u32  cmp_rcli_accept(const u8 *pub32, u32 sender_ts);
 u32  cmp_route_to_contact(NodeState *node, Packet *pkt, const CompContact *slot);
 u32  mc_companion_exec_cli(NodeState *node, const u8 *cmd, u32 cmd_len,
                            u8 *out_reply, u32 out_cap, u32 is_remote);
