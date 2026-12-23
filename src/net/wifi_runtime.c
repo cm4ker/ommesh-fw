@@ -29,6 +29,7 @@ extern void hal_rng_fill(u8 *out, u32 len)             __attribute__((weak));
 extern void hal_esp_ota_select_slot(u32 slot, u32 st)  __attribute__((weak));
 extern u32  mc_ota_dispatch_active(u8 req, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
 extern u8   g_ota_req_src __attribute__((weak));
+extern u32  g_wifi_auto __attribute__((weak));
 extern u32  mc_mcep_handle_cmd(void *node, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
 extern void mc_timesync_note_set(void *node, u32 trust) __attribute__((weak));
 extern u32  mc_timesync_verify_token(const u8 *tok85, const u8 *server_pub32,
@@ -3017,8 +3018,20 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
         }
     }
 
+    u32 http_busy = (g_wifi_app.ota_sock < TCPSOCK_MAX &&
+                     g_wifi_net.socks[g_wifi_app.ota_sock].role == TCP_ROLE_HTTP_OTA &&
+                     g_wifi_net.socks[g_wifi_app.ota_sock].state == TCP_ST_ESTABLISHED) ? 1u : 0u;
+
     /* 1. Periodic AP Beacon or STA scan/handshake/DHCP/ARP/DNS/SNTP/TimeFetch/MQTT */
     if (g_wifi_mac.mode == WIFI_MODE_AP) {
+        /* "start ota" promises 15 minutes: then leave AP mode and go back to the home network */
+        if (g_wifi_app.ota_start_ms != 0u && !http_busy &&
+            (u32)(now_ms - g_wifi_app.ota_start_ms) >= (u32)WAPP_OTA_IDLE_MS_LIMIT) {
+            mc_wifi_rt_stop();
+            u32 *auto_st = (u32 *)mc_weak_ptr((void *)&g_wifi_auto);
+            if (auto_st) *auto_st = 0u;     /* let the autostart join again */
+            return 0;
+        }
         if ((u32)(now_ms - g_wifi_mac.beacon_ms) >= 100u) {
             g_wifi_mac.beacon_ms = now_ms;
             u32 blen = mc_wifi_build_mgmt(&g_wifi_mac, WLAN_SUB_BEACON, g_wifi_tx802);
