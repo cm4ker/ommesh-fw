@@ -44,6 +44,10 @@ jobs:
   build-and-sign:
     name: Clean Build, Verify & Sign (${{ inputs.channel }})
     runs-on: ubuntu-24.04
+    # The signing key must be a secret of this environment, not of the repository: then a
+    # workflow edited in some branch cannot read it. Configure required reviewers and
+    # "Deployment branches: main" in Settings -> Environments -> release-signing.
+    environment: release-signing
     container:
       image: ghcr.io/cm4ker/ommesh-fw-ci:llvm22-xtensa15.2
       credentials:
