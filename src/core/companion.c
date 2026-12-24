@@ -237,7 +237,7 @@ u32 mc_companion_exec_cli(NodeState *node, const u8 *cmd, u32 cmd_len,
     if (mc_str_eq(s, n, "ver")) {
         put_cstr(w, k_cmp_fw);
     } else if (mc_str_eq(s, n, "board")) {
-        put_cstr(w, comp_mfr_str());
+        put_cstr(w, mc_cli_board_name(node->board_id, comp_mfr_str()));
     } else if (mc_str_eq(s, n, "mcep") || mc_str_eq(s, n, "mcrs")) {
         w->pos += mc_cli_format_mcep(node, w->buf + w->pos, w->cap - w->pos);
     } else if (mc_str_eq(s, n, "mcep features") || mc_str_eq(s, n, "get features")) {

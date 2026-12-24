@@ -541,6 +541,7 @@ extern CliPrefs g_cli_prefs;
 
 void mc_cli_prefs_ensure_init(void);
 void mc_cli_prefs_reset(void);
+const char *mc_cli_board_name(u8 board_id, const char *fallback);
 bool mc_cli_is_valid_name(const u8 *s, u32 len);
 void mc_cli_fmt_utc(u32 epoch_sec, u8 *out, u32 cap, u32 *pos);
 bool mc_cli_parse_u32(const u8 *s, u32 len, u32 *out);
