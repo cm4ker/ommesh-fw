@@ -292,6 +292,7 @@ static void quiet(void) {
 }
 static u32 rx(u8 type, u8 kind) {
     u8 plain[24]={111,3,1,0,0,'h','i',0,0,'X',0};plain[4]=(u8)(kind<<2);
+    static u16 seq; wr_le16(plain,++seq);   /* the same message again would be a repeat, not a new one */
     u32 len=11;
     if(type==MC_PT_REQ) {const u8 remote[]={0x70,6,1,3};memcpy(plain+4,remote,4);len=8;}
     memset(&pkt,0,sizeof(pkt));pkt.header=(type<<2)|MC_ROUTE_DIRECT;
