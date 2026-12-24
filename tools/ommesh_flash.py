@@ -51,6 +51,7 @@ BOARDS: dict[str, dict] = {
 }
 
 BOARD_ALIASES = {
+    "heltec-v4.3": "heltec-v4",
     "t114": "heltec-t114",
     "t096": "heltec-t096",
     "mesh-pocket": "heltec-mesh-pocket",

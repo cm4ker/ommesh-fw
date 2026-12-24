@@ -5,6 +5,7 @@
 
 extern u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
 extern u8  g_comp_led_en __attribute__((weak));
+extern u32 g_fem_kind __attribute__((weak));
 extern u32 mc_acl_add(const u8 *pub6, u8 perm) __attribute__((weak));
 extern void mc_acl_clear(void) __attribute__((weak));
 
@@ -389,8 +390,13 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
     /* 1. board */
     if (mc_str_eq(cmd, cmd_len, "board")) {
         u8 bid = node->board_id;
-        mc_buf_puts(resp, resp_cap, &pos,
-                    (bid >= 1u && bid <= 10u) ? k_board_names[bid - 1u] : "ommesh-fw");
+        const char *name = (bid >= 1u && bid <= 10u) ? k_board_names[bid - 1u] : "ommesh-fw";
+        /* Report the detected FEM variant without changing the OTA board ID. */
+        if (bid == BOARD_HELTEC_V4) {
+            const u32 *kind = (const u32 *)mc_weak_ptr((void *)&g_fem_kind);
+            if (kind && *kind == 1u) name = "heltec-v4.3"; /* KCT8103L */
+        }
+        mc_buf_puts(resp, resp_cap, &pos, name);
         return pos;
     }
 

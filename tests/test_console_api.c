@@ -539,6 +539,31 @@ static void test_sec03_info_identity_acl(void) {
     n = rptr_cmd("board");
     expect_eq("rptr: board", t_resp, n, "promicro");
 
+    u8 saved_id_r = t_node_r[NODE_OFF_BOARD_ID];
+    u8 saved_id_c = t_node_c[NODE_OFF_BOARD_ID];
+    u32 saved_fem = g_fem_kind;
+    u32 saved_lna = g_fem_lna_en;
+    t_node_r[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
+    t_node_c[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
+    g_fem_kind = 0u; /* GC1109 */
+    n = rptr_cmd("board");
+    expect_eq("rptr: board GC1109", t_resp, n, "heltec-v4");
+    n = comp_cmd("board");
+    expect_eq("comp: board GC1109", t_resp, n, "heltec-v4");
+    g_fem_kind = 1u; /* KCT8103L */
+    g_fem_lna_en = 0u;
+    n = rptr_cmd("board");
+    expect_eq("rptr: board KCT8103L with LNA off", t_resp, n, "heltec-v4.3");
+    n = comp_cmd("board");
+    expect_eq("comp: board KCT8103L with LNA off", t_resp, n, "heltec-v4.3");
+    t_node_r[NODE_OFF_BOARD_ID] = BOARD_T096;
+    n = rptr_cmd("board");
+    expect_eq("rptr: board other target with KCT8103L test flag", t_resp, n, "t096");
+    t_node_r[NODE_OFF_BOARD_ID] = saved_id_r;
+    t_node_c[NODE_OFF_BOARD_ID] = saved_id_c;
+    g_fem_kind = saved_fem;
+    g_fem_lna_en = saved_lna;
+
     n = rptr_cmd("mcrs");
     expect_pfx("rptr: mcrs", t_resp, n, "> MCEP v4");
     n = rptr_cmd("mcep");
