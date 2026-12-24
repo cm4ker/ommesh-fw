@@ -199,11 +199,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
     g_rptr_wifi_en      = 1u;
     g_rptr_wifi_ps      = 1u;
     g_rptr_wifi_wpa3    = 0u;
-#if !MC_HAS_SW_BLE && defined(ROLE_REPEATER)
-    g_rptr_ble_en       = 1u;
-#else
     g_rptr_ble_en       = 0u;
-#endif
     g_rptr_mqtt_brokers = 0x08u;
 
     i32 prefs_len = mc_storage_load_pair_safe(fl, data_base + 0x2000u, data_base + 0x3000u, scratch_4k, 3584u);

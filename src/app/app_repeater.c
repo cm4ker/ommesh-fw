@@ -287,6 +287,11 @@ void role_stop_ble(void) {
     g_ble_ota_until  = 0u;
 }
 
+static u32 rep_ble_deadline(u32 now_ms, u32 dur_ms) {
+    u32 dl = now_ms + dur_ms;
+    return (dl == 0u || dl == 0xFFFFFFFFu) ? 1u : dl;
+}
+
 /* 0 or BLE_PIN_RANDOM: a new PIN per pairing on the screen; otherwise the board default. */
 static u32 rep_ble_pin(void) {
     return app_plat_ble_pin_default(0u);
@@ -304,7 +309,7 @@ static void rep_put_ble_pin(u8 *resp, u32 cap, u32 *pos) {
 /* Returns 1 when the PIN is shown on the screen instead of being the board default. */
 u32 app_start_ble_ota(u32 no_pin, u32 now_ms) {
     u32 pin = no_pin ? 0u : rep_ble_pin();
-    rep_start_ble(pin, 1u, now_ms + 900000u);
+    rep_start_ble(pin, 1u, rep_ble_deadline(now_ms, 900000u));
     return (!no_pin && (pin == 0u || pin == BLE_PIN_RANDOM)) ? 1u : 0u;
 }
 
@@ -371,7 +376,7 @@ static u32 rep_handle_ble_cli(const u8 *cmd, u32 len, u32 now_ms, u8 *resp, u32 
     }
 #if !MC_HAS_SW_BLE
     if (app_rt_eq_str(cmd, len, "fw ble") || app_rt_eq_str(cmd, len, "ble")) {
-        rep_start_ble(rep_ble_pin(), 1u, now_ms + 300000u);
+        rep_start_ble(rep_ble_pin(), 1u, rep_ble_deadline(now_ms, 300000u));
         mc_buf_puts(resp, cap, &pos, "OK BLE 300s PIN: ");
         rep_put_ble_pin(resp, cap, &pos);
         return pos;
@@ -391,7 +396,7 @@ static u32 rep_handle_ble_cli(const u8 *cmd, u32 len, u32 now_ms, u8 *resp, u32 
         return pos;
     }
     if (app_rt_has_pfx(cmd, len, "fw ble open")) {
-        rep_start_ble(0u, 1u, now_ms + 300000u);
+        rep_start_ble(0u, 1u, rep_ble_deadline(now_ms, 300000u));
         mc_buf_puts(resp, cap, &pos, "OK - BLE OTA window active");
         return pos;
     }
@@ -401,7 +406,7 @@ static u32 rep_handle_ble_cli(const u8 *cmd, u32 len, u32 now_ms, u8 *resp, u32 
         return pos;
     }
     if (app_rt_has_pfx(cmd, len, "fw ble")) {
-        rep_start_ble(rep_ble_pin(), 1u, now_ms + 300000u);
+        rep_start_ble(rep_ble_pin(), 1u, rep_ble_deadline(now_ms, 300000u));
         mc_buf_puts(resp, cap, &pos, "OK - BLE OTA window active");
         return pos;
     }
@@ -489,11 +494,11 @@ void role_on_ui_render_pre(u32 now_ms) { (void)now_ms; }
 
 void role_on_ui_action(u32 act, u32 now_ms) {
     if (act == 5u) {
-        rep_start_ble(rep_ble_pin(), 1u, now_ms + 300000u);
+        rep_start_ble(rep_ble_pin(), 1u, rep_ble_deadline(now_ms, 300000u));
     }
 #if MC_HAS_WIFI
     else if (act == 6u && g_spool_server.needs_format != 0u) {
-        rep_start_ble(rep_ble_pin(), 1u, now_ms + 300000u);
+        rep_start_ble(rep_ble_pin(), 1u, rep_ble_deadline(now_ms, 300000u));
     }
 #endif
 }

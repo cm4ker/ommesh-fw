@@ -74,6 +74,16 @@ u32 mc_radio_is_receiving(u32 ms) { (void)ms; return rx; }
 void app_rt_gps_1hz_tick(u32 ms) { (void)ms; }
 void app_rt_refresh_ui(u32 ms) { (void)ms; }
 
+#if !MC_HAS_WIFI
+static u32 s_ble_ota_calls, s_ble_ota_no_pin, s_ble_ota_ms, s_ble_ota_on_screen;
+u32 app_start_ble_ota(u32 no_pin, u32 now_ms) {
+    s_ble_ota_calls++;
+    s_ble_ota_no_pin = no_pin;
+    s_ble_ota_ms     = now_ms;
+    return s_ble_ota_on_screen;
+}
+#endif
+
 static void boot(void) {
     memset(&g_node_state, 0, sizeof(g_node_state));
     g_node_state.board_id = BOARD_T096;
@@ -275,6 +285,57 @@ int test_main(void) {
         CHECK_EQ(mc_advert_build_packet(&rn, &adv), 1u, "no-wifi advert built");
         CHECK_EQ((u32)(adv.payload[100] & MC_ADV_FEAT1_MASK), 0u, "no-wifi advert omits FEAT1_TIME_SERVER");
         t_pass("non-Wi-Fi TimeServe CLI guard and no FEAT1_TIME_SERVER advert");
+
+        /* Non-Wi-Fi repeater BLE default is OFF; bare `start ota` opens 15m BLE OTA,
+         * while explicit `start ota wifi` / `fw wifi` still report no Wi-Fi. */
+        memset(nor, 0xFF, sizeof(nor));
+        g_rptr_ble_en = 1u;
+        (void)mc_repeater_load_mcrs_flash(&rn, &flash, BASE, scratch);
+        CHECK_EQ(g_rptr_ble_en, 0u, "no-wifi repeater default ble_enabled == 0");
+
+        rl = mc_repeater_cli(&rn, (const u8 *)"get ble.enabled", 15u, resp, sizeof(resp));
+        CHECK_EQ(rl, 5u, "no-wifi get ble.enabled default len");
+        CHECK_MEM(resp, "> off", 5u, "no-wifi get ble.enabled default off");
+
+        s_ble_ota_calls = 0u; s_ble_ota_no_pin = 1u; s_ble_ota_ms = 0u;
+        rn.uptime_ms = 43210u;
+        rl = mc_repeater_cli(&rn, (const u8 *)"start ota", 9u, resp, sizeof(resp));
+        CHECK_EQ(s_ble_ota_calls, 1u, "no-wifi start ota triggers BLE OTA");
+        CHECK_EQ(s_ble_ota_no_pin, 0u, "no-wifi start ota requires a PIN");
+        CHECK_EQ(s_ble_ota_ms, 43210u, "no-wifi start ota passes uptime_ms");
+        CHECK_EQ(rl, 42u, "no-wifi start ota reply len");
+        CHECK_MEM(resp, "OK - BLE OTA open 15m: 'NoWiFi' PIN 123456", 42u, "no-wifi start ota reply");
+        s_ble_ota_on_screen = 1u;
+        rl = mc_repeater_cli(&rn, (const u8 *)"start ota", 9u, resp, sizeof(resp));
+        CHECK_MEM(resp, "OK - BLE OTA open 15m: 'NoWiFi' PIN on screen", rl, "no-wifi start ota random PIN reply");
+        s_ble_ota_on_screen = 0u; s_ble_ota_calls = 1u;
+
+        rl = mc_repeater_cli(&rn, (const u8 *)"start ota wifi", 14u, resp, sizeof(resp));
+        CHECK_EQ(s_ble_ota_calls, 1u, "no-wifi start ota wifi does not start BLE");
+        CHECK_MEM(resp, "Error: no Wi-Fi on this board", 29u, "no-wifi start ota wifi err");
+
+        rl = mc_repeater_cli(&rn, (const u8 *)"fw wifi", 7u, resp, sizeof(resp));
+        CHECK_EQ(s_ble_ota_calls, 1u, "no-wifi fw wifi does not start BLE");
+        CHECK_MEM(resp, "Error: no Wi-Fi on this board", 29u, "no-wifi fw wifi err");
+
+        rl = mc_repeater_cli(&rn, (const u8 *)"set ble.enabled on", 18u, resp, sizeof(resp));
+        CHECK_MEM(resp, "OK - ble enabled", 16u, "no-wifi set ble.enabled on");
+        CHECK_EQ(g_rptr_ble_en, 1u, "no-wifi ble_enabled set to 1");
+        CHECK_EQ(g_cli_prefs.ble_apply_req, 1u, "no-wifi ble_apply_req start");
+        CHECK_EQ(mc_repeater_save_prefs(&rn, &flash, BASE, scratch), 1u, "save ble_enabled=1");
+        g_rptr_ble_en = 0u;
+        (void)mc_repeater_load_mcrs_flash(&rn, &flash, BASE, scratch);
+        CHECK_EQ(g_rptr_ble_en, 1u, "reload persisted ble_enabled=1");
+
+        rl = mc_repeater_cli(&rn, (const u8 *)"set ble.enabled off", 19u, resp, sizeof(resp));
+        CHECK_MEM(resp, "OK - ble disabled", 17u, "no-wifi set ble.enabled off");
+        CHECK_EQ(g_rptr_ble_en, 0u, "no-wifi ble_enabled set to 0");
+        CHECK_EQ(g_cli_prefs.ble_apply_req, 2u, "no-wifi ble_apply_req stop");
+        CHECK_EQ(mc_repeater_save_prefs(&rn, &flash, BASE, scratch), 1u, "save ble_enabled=0");
+        g_rptr_ble_en = 1u;
+        (void)mc_repeater_load_mcrs_flash(&rn, &flash, BASE, scratch);
+        CHECK_EQ(g_rptr_ble_en, 0u, "reload persisted ble_enabled=0");
+        t_pass("non-Wi-Fi repeater BLE default off, persistence, and bare start ota BLE OTA");
     }
 #endif
     return 0;

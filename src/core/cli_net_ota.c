@@ -715,9 +715,13 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
     }
 
 #if !defined(ROLE_COMPANION)
-    /* start ota ble / fw ble / fw ble open */
+    /* start ota ble / fw ble / fw ble open (plus bare "start ota" on non-Wi-Fi boards) */
     if (mc_str_eq(cmd, len, "fw ble") || mc_str_eq(cmd, len, "fw ble open")
-        || (!is_comp && mc_str_starts(cmd, len, "start ota ble") != 0u)) {
+        || (!is_comp && mc_str_starts(cmd, len, "start ota ble") != 0u)
+#if !MC_HAS_WIFI
+        || (!is_comp && mc_str_eq(cmd, len, "start ota"))
+#endif
+       ) {
         if (is_comp) {
             mc_buf_puts(resp, cap, &pos, "Error: companion accepts BLE/USB OTA directly (use 'fw check' or app)");
             return pos;

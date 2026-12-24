@@ -13,12 +13,17 @@
 #define SPOOL_IDX_CAP           256u  /* per-instance RAM index slots (12B each = 3 KiB) */
 #define SPOOL_SESS_MAX          8u
 #define SPOOL_RECENT_TAGS       8u
-#define SPOOL_DELIV_PKT_CAP     64u
-#define SPOOL_DELIV_DM_CAP      32u
+#define SPOOL_LIVE_PKT_CAP      512u  /* live RX + own TX hashes (4 KiB, never overwritten by archive) */
+#define SPOOL_LIVE_DM_CAP       64u   /* live DM content dedup (1 KiB, never overwritten by archive) */
+#define SPOOL_DELIV_PKT_CAP     64u   /* archived ingest hashes (with spool_seq for eviction rollback) */
+#define SPOOL_DELIV_DM_CAP      32u   /* archived DM content dedup (with spool_seq for eviction rollback) */
 #define SPOOL_CURSOR_SLOTS      4u
 #define SPOOL_DEFERRED_MAX      4u
 #define SPOOL_PENDING_RX_CAP    8u
 #define MCSP_PAGE_MAX_ITEMS     6u
+#define MCSP_INDEX_MAX_ITEMS    25u
+#define MCSP_FETCH_MAX_SEQS     16u
+#define MCSP_INDEX_HASH_LEN     5u
 
 /* Unified Flash callbacks (4096 B sectors, 4-byte aligned reads/writes) */
 typedef struct {
@@ -157,6 +162,9 @@ typedef struct {
     u8  ch_cnt;
     u16 frag_want;
     u8  ch_hashes[MCSP_MAX_CHANNELS];
+    u8  fetch_cnt;
+    u8  _pad_fetch[3];
+    u32 fetch_seqs[MCSP_FETCH_MAX_SEQS];
 } McspReqPage;
 
 typedef struct {
@@ -193,6 +201,7 @@ typedef struct {
     u32 epoch_id;
     u32 cursor_ram;
     u32 cursor_flash;
+    u32 cursor_saved;
 } McspCursorSlot;
 
 typedef struct {
@@ -206,6 +215,14 @@ typedef struct {
     u32 rec_seq;
     u8  buf[MC_MAX_PACKET_PAYLOAD];
 } McspFragReasm;
+
+typedef struct {
+    u8  used;
+    u8  txt_type;
+    u8  sender_pub6[6];
+    u32 sender_ts;
+    u32 text_hash4;
+} McspLiveDm;
 
 typedef struct {
     u8  used;
@@ -270,11 +287,28 @@ typedef struct {
     u8  peer_path_len;
     u8  peer_path[MC_MAX_PATH_SIZE];
     u8  ch_hashes[MCSP_MAX_CHANNELS];
+    u8  use_index;
+    u8  index_done;
+    u8  in_fetch;
+    u8  idx_fallback_done;
+    u8  idx_pages_seen;
+    u8  want_cnt;
+    u8  last_req_flags;
+    u8  _pad_v22;
+    u32 scan_cursor;
+    u32 last_req_after_seq;
+    u32 want_seqs[MCSP_FETCH_MAX_SEQS];
     u32 recent_tags[SPOOL_RECENT_TAGS];
     u8  recent_peer_pub0[SPOOL_RECENT_TAGS];
     u32 recent_tag_pos;
     McspFragReasm   frag;
     McspCursorSlot  cursors[SPOOL_CURSOR_SLOTS];
+    u8              live_pkts[SPOOL_LIVE_PKT_CAP][8];
+    u32             live_pkt_pos;
+    u16             live_pkt_cnt;
+    u16             _pad_live;
+    McspLiveDm      live_dms[SPOOL_LIVE_DM_CAP];
+    u32             live_dm_pos;
     McspDelivPkt    deliv_pkts[SPOOL_DELIV_PKT_CAP];
     u32             deliv_pkt_pos;
     McspDelivDm     deliv_dms[SPOOL_DELIV_DM_CAP];
@@ -337,6 +371,7 @@ void mc_spool_prefs_save_kv(u8 *buf, u32 cap, u32 *pos);
 void mc_mcsp_client_init(McspClient *cli);
 void mc_mcsp_client_note_delivered_pkt(McspClient *cli, const u8 pkt_hash8[8], u32 spool_seq);
 u32  mc_mcsp_client_is_delivered_pkt(const McspClient *cli, const u8 pkt_hash8[8]);
+u32  mc_mcsp_client_has_hash5(const McspClient *cli, const u8 hash5[MCSP_INDEX_HASH_LEN]);
 void mc_mcsp_client_note_delivered_dm(McspClient *cli, const u8 sender_pub6[6],
                                       u8 txt_type, u32 sender_ts,
                                       const u8 *text, u32 text_len, u32 spool_seq);
@@ -363,6 +398,10 @@ void mc_mcsp_client_note_rx_path(McspClient *cli, u8 rx_hdr, u8 rx_path_len, con
 u32  mc_mcsp_client_retry_deferred(McspClient *cli, NodeState *node);
 u32  mc_mcsp_client_poll_tx(McspClient *cli, NodeState *node, u32 now_ms, Packet *out_pkt);
 u32  mc_mcsp_client_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap);
+void mc_mcsp_client_prefs_load_kv(const u8 *line);
+void mc_mcsp_client_prefs_save_kv(u8 *buf, u32 cap, u32 *pos);
+void mc_mcsp_client_prefs_committed(void);
+__attribute__((weak)) u32 mc_mcsp_client_has_unsaved_cursor(void);
 
 /* MCEP v4 capability discovery helpers */
 u32  mc_spool_mcep_server_active(void);

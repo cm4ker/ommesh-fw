@@ -79,6 +79,7 @@ static void rs_board_profile(u32 board, bool companion, u32 base, u32 expected_a
     REQ(g_cli_prefs.int_thresh == 99u && g_cli_prefs.agc_reset_s == 12u);
     REQ(g_cli_prefs.multi_acks == 1u && node.adc_mult_x1000 == expected_adc);
     REQ(!memcmp(g_rptr_wifi_ssid, "Lab\\mesh", 9u));
+    REQ(g_rptr_ble_en == (companion ? 1u : 0u));
     t_pass(label);
 }
 

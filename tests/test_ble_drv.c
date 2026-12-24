@@ -329,6 +329,13 @@ static void arm_test_1_start_and_names(void) {
     /* OTA name ignores custom override */
     sd_ble_update_name("Box", 1);
     CHECK_MEM(g_sd.dev_name, "MeshCore-OTA-Box", 16, "arm_name_ota");
+
+    /* Re-entering sd_ble_start while already running switches PIN & re-advertises OTA name */
+    u32 adv_before = g_sd.adv_start_cnt;
+    CHECK_EQ(sd_ble_start("OtaNode", 123456, 0, 0, 1), 1u, "arm_sd_restart_ota");
+    CHECK_MEM(g_sd.opt_pin, "123456", 6, "arm_pin_restarted_123456");
+    CHECK_MEM(g_sd.dev_name, "MeshCore-OTA-OtaNode", 20, "arm_name_restarted_ota");
+    CHECK_EQ(g_sd.adv_start_cnt, adv_before + 1u, "arm_adv_restarted_on_ota");
     g_comp_ble_name[0] = 0;
 
     t_pass("arm_sd_start_nus_gatt_names_and_adv");

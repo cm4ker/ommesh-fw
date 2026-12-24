@@ -21,6 +21,9 @@ extern i32 mc_storage_log_find_latest(const FlashOps *fl, u32 start, u32 end,
 extern u32  g_fem_lna_en __attribute__((weak));
 extern GpsCliCfg g_gps_cli_cfg __attribute__((weak));
 extern void mc_stats_note_err_event(void) __attribute__((weak));
+extern void mc_mcsp_client_prefs_load_kv(const u8 *line) __attribute__((weak));
+extern void mc_mcsp_client_prefs_save_kv(u8 *buf, u32 cap, u32 *pos) __attribute__((weak));
+extern void mc_mcsp_client_prefs_committed(void) __attribute__((weak));
 
 OtaPolicy g_comp_ota_policy;
 u8        g_comp_ota_roots[128];
@@ -612,6 +615,8 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
                 cp->time_key_custom = 1u;
                 if (mc_timesync_set_key) mc_timesync_set_key(key32);
             }
+        } else if (match_pfx(p, "mcsp_cur=") != 0) {
+            if (mc_mcsp_client_prefs_load_kv) mc_mcsp_client_prefs_load_kv((const u8 *)p);
         }
         p = next;
     }
@@ -1718,10 +1723,15 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }
 
+    if (mc_mcsp_client_prefs_save_kv) {
+        mc_mcsp_client_prefs_save_kv(scratch_4k, cap, &pos);
+    }
+
 #ifdef MC_ALERT_FEATURE
     if (mc_alert_store_enabled() && !alert_append(scratch_4k, &pos)) return 0u;
 #endif
     u32 ok = mc_storage_save_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, pos);
+    if (ok && mc_mcsp_client_prefs_committed) mc_mcsp_client_prefs_committed();
 #ifdef MC_ALERT_FEATURE
     if (ok && mc_alert_store_enabled()) alert_verify_commit(fl, comp_base, scratch_4k, pos);
 #endif

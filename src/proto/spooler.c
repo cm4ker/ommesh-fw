@@ -217,21 +217,77 @@ static u32 check_zero_pad(const u8 *plain, u32 used_len, u32 dec_len) {
 }
 
 /* RFC v2.1 wire cap (1..26) for backward compatibility with older repeaters;
- * server pages pack at most 3 items per LoRa frame anyway. */
+ * server data pages pack at most 6 items per LoRa frame anyway. */
 #define MCSP_WIRE_MAX_ITEMS     26u
+#define MCSP_FLAGS_VALID_MASK   (MCSP_FLAG_ZONE_DM | MCSP_FLAG_ZONE_GRP | \
+                                 MCSP_FLAG_RESUME_FRAG | MCSP_FLAG_INDEX_ONLY | \
+                                 MCSP_FLAG_FETCH_LIST)
+
+static u32 varint_u32_size(u32 v) {
+    u32 n = 1u;
+    while (v >= 0x80u) { v >>= 7; n++; }
+    return n;
+}
+
+static u32 varint_u32_write(u8 *dst, u32 cap, u32 pos, u32 v) {
+    while (v >= 0x80u) {
+        if (pos >= cap) return 0u;
+        dst[pos++] = (u8)((v & 0x7Fu) | 0x80u);
+        v >>= 7;
+    }
+    if (pos >= cap) return 0u;
+    dst[pos++] = (u8)v;
+    return pos;
+}
+
+static u32 varint_u32_read(const u8 *src, u32 len, u32 *pos_io, u32 *out_v) {
+    u32 pos = *pos_io;
+    u32 val = 0u;
+    u32 shift = 0u;
+    for (u32 i = 0u; i < 5u; i++) {
+        if (pos >= len) return 0u;
+        u8 b = src[pos++];
+        if (i == 4u && (b & 0xF0u) != 0u) return 0u; /* >32-bit overflow */
+        if (i > 0u && b == 0u) return 0u;            /* non-canonical trailing zero */
+        val |= ((u32)(b & 0x7Fu)) << shift;
+        if ((b & 0x80u) == 0u) {
+            *pos_io = pos;
+            *out_v = val;
+            return 1u;
+        }
+        shift += 7u;
+    }
+    return 0u;
+}
+
+static u32 mcsp_req_flags_valid(u8 flags) {
+    if ((flags & (u8)~MCSP_FLAGS_VALID_MASK) != 0u) return 0u;
+    u32 modes = ((flags & MCSP_FLAG_RESUME_FRAG) ? 1u : 0u) +
+                ((flags & MCSP_FLAG_INDEX_ONLY)  ? 1u : 0u) +
+                ((flags & MCSP_FLAG_FETCH_LIST)  ? 1u : 0u);
+    if (modes > 1u) return 0u;
+    return 1u;
+}
 
 u32 mc_mcsp_encode_req(const McspReqPage *req, u8 *out_plain, u32 cap) {
     if (!req || !out_plain) return 0u;
     if (req->ver != MCSP_PROTO_VER) return 0u;
-    if ((req->flags & (u8)~(MCSP_FLAG_ZONE_DM | MCSP_FLAG_ZONE_GRP | MCSP_FLAG_RESUME_FRAG)) != 0u) return 0u;
+    if (!mcsp_req_flags_valid(req->flags)) return 0u;
     if (req->max_items == 0u || req->max_items > (COMP_MSGQ_SLOTS - MCSP_LIVE_RESERVE)) return 0u;
     if (req->ch_cnt > MCSP_MAX_CHANNELS) return 0u;
     if ((req->flags & MCSP_FLAG_RESUME_FRAG) == 0u && req->frag_want != 0u) return 0u;
     if ((req->flags & MCSP_FLAG_RESUME_FRAG) != 0u &&
         (req->frag_want == 0u || req->frag_want >= MC_MAX_PACKET_PAYLOAD)) return 0u;
 
-    u32 need = 24u + (u32)req->ch_cnt;
-    if (need > cap) return 0u;
+    u32 is_fetch = (req->flags & MCSP_FLAG_FETCH_LIST) ? 1u : 0u;
+    if (is_fetch) {
+        if (req->fetch_cnt == 0u || req->fetch_cnt > MCSP_FETCH_MAX_SEQS) return 0u;
+    } else if (req->fetch_cnt != 0u) {
+        return 0u;
+    }
+
+    u32 pos = 24u + (u32)req->ch_cnt;
+    if (pos > cap || pos > MCSP_PLAIN_MAX) return 0u;
 
     mc_wr_le32(out_plain + 0u,  req->req_tag);
     out_plain[4]  = REQ_TYPE_MCSP_PAGE;
@@ -248,7 +304,20 @@ u32 mc_mcsp_encode_req(const McspReqPage *req, u8 *out_plain, u32 cap) {
     if (req->ch_cnt > 0u) {
         memcpy(out_plain + 24u, req->ch_hashes, req->ch_cnt);
     }
-    return need;
+    if (is_fetch) {
+        u32 lim = (cap < MCSP_PLAIN_MAX) ? cap : MCSP_PLAIN_MAX;
+        if (pos >= lim) return 0u;
+        out_plain[pos++] = req->fetch_cnt;
+        u32 prev = req->after_seq;
+        for (u32 i = 0u; i < req->fetch_cnt; i++) {
+            if (req->fetch_seqs[i] <= prev) return 0u;
+            u32 delta = req->fetch_seqs[i] - prev;
+            pos = varint_u32_write(out_plain, lim, pos, delta);
+            if (pos == 0u) return 0u;
+            prev = req->fetch_seqs[i];
+        }
+    }
+    return pos;
 }
 
 u32 mc_mcsp_decode_req(const u8 *plain, u32 dec_len, McspReqPage *out) {
@@ -260,7 +329,7 @@ u32 mc_mcsp_decode_req(const u8 *plain, u32 dec_len, McspReqPage *out) {
     u8 ch_cnt = plain[21];
     u16 frag_want = mc_rd_le16(plain + 22u);
 
-    if ((flags & (u8)~(MCSP_FLAG_ZONE_DM | MCSP_FLAG_ZONE_GRP | MCSP_FLAG_RESUME_FRAG)) != 0u) return 0u;
+    if (!mcsp_req_flags_valid(flags)) return 0u;
     if ((flags & (MCSP_FLAG_ZONE_DM | MCSP_FLAG_ZONE_GRP)) == 0u) return 0u;
     if (max_items == 0u || max_items > (COMP_MSGQ_SLOTS - MCSP_LIVE_RESERVE)) return 0u;
     if (ch_cnt > MCSP_MAX_CHANNELS) return 0u;
@@ -268,7 +337,26 @@ u32 mc_mcsp_decode_req(const u8 *plain, u32 dec_len, McspReqPage *out) {
     if ((flags & MCSP_FLAG_RESUME_FRAG) != 0u &&
         (frag_want == 0u || frag_want >= MC_MAX_PACKET_PAYLOAD)) return 0u;
 
+    u32 after_seq = mc_rd_le32(plain + 16u);
     u32 used = 24u + (u32)ch_cnt;
+    if (used > dec_len) return 0u;
+
+    u8  fcnt = 0u;
+    u32 fseqs[MCSP_FETCH_MAX_SEQS];
+    if (flags & MCSP_FLAG_FETCH_LIST) {
+        if (used >= dec_len) return 0u;
+        fcnt = plain[used++];
+        if (fcnt == 0u || fcnt > MCSP_FETCH_MAX_SEQS) return 0u;
+        u32 prev = after_seq;
+        for (u32 i = 0u; i < fcnt; i++) {
+            u32 delta = 0u;
+            if (!varint_u32_read(plain, dec_len, &used, &delta) || delta == 0u) return 0u;
+            u32 seq = prev + delta;
+            if (seq <= prev) return 0u; /* u32 wrap */
+            fseqs[i] = seq;
+            prev = seq;
+        }
+    }
     if (!check_zero_pad(plain, used, dec_len)) return 0u;
 
     memset(out, 0, sizeof(*out));
@@ -280,11 +368,15 @@ u32 mc_mcsp_decode_req(const u8 *plain, u32 dec_len, McspReqPage *out) {
     out->sess_id   = mc_rd_le16(plain + 8u);
     out->page_seq  = mc_rd_le16(plain + 10u);
     out->epoch_id  = mc_rd_le32(plain + 12u);
-    out->after_seq = mc_rd_le32(plain + 16u);
+    out->after_seq = after_seq;
     out->sub_ver   = plain[20];
     out->ch_cnt    = ch_cnt;
     out->frag_want = frag_want;
     if (ch_cnt > 0u) memcpy(out->ch_hashes, plain + 24u, ch_cnt);
+    if (fcnt > 0u) {
+        out->fetch_cnt = fcnt;
+        memcpy(out->fetch_seqs, fseqs, fcnt * sizeof(u32));
+    }
     return 1u;
 }
 
@@ -325,7 +417,7 @@ u32 mc_mcsp_decode_resp_hdr(const u8 *plain, u32 dec_len, McspRespHdr *out) {
     if (!plain || !out || dec_len < 22u || dec_len > MCSP_PLAIN_MAX) return 0u;
     if (plain[4] != RESP_MCSP_PAGE || plain[5] != MCSP_PROTO_VER) return 0u;
     u8 st_type = plain[6] & MCSP_STATUS_TYPE_MASK;
-    if (st_type > MCSP_STATUS_FORBIDDEN) return 0u;
+    if (st_type > MCSP_STATUS_INDEX_DATA) return 0u;
 
     out->req_tag      = mc_rd_le32(plain + 0u);
     out->op           = plain[4];
@@ -1217,7 +1309,172 @@ u32 mc_spool_handle_req_plain(SpoolServer *srv, const u8 client_pub32[32],
         return pos + 8u + rem;
     }
 
-    /* 2. Normal page scan within (after_seq .. snap_head] (single-pass batch up to MCSP_PAGE_MAX_ITEMS) */
+    /* 2a. MCSP v2.2 compact hash index scan (up to 25 x [varint delta][hash5] per page) */
+    if (req.flags & MCSP_FLAG_INDEX_ONLY) {
+        u32 pos = 22u;
+        u32 item_cnt = 0u;
+        u32 cur_seq = req.after_seq;
+        u32 prev_emitted = req.after_seq;
+        u32 scan_end = req.after_seq;
+        u32 unc_blocked = 0u;
+        u32 max_idx = (req.max_items < MCSP_INDEX_MAX_ITEMS)
+                      ? (u32)req.max_items : (u32)MCSP_INDEX_MAX_ITEMS;
+
+        while (item_cnt < max_idx && cur_seq < snap_head) {
+            SpoolCand cands[MCSP_PAGE_MAX_ITEMS];
+            u32 want = max_idx - item_cnt;
+            if (want > MCSP_PAGE_MAX_ITEMS) want = MCSP_PAGE_MAX_ITEMS;
+            u32 ccnt = spool_collect_candidates(srv, &req, dm_tag, cur_seq, snap_head,
+                                                now_ts, now_clock_qual, cands, want, &unc_blocked);
+            if (ccnt == 0u) {
+                if (unc_blocked == 0u) scan_end = snap_head;
+                break;
+            }
+
+            u32 page_full = 0u;
+            for (u32 ci = 0u; ci < ccnt; ci++) {
+                SpoolFlashHdr h;
+                if (!spool_read_hdr(&srv->fl, cands[ci].addr, &h) ||
+                    h.magic != MCSP_FLASH_MAGIC || h.seq_id != cands[ci].seq_id ||
+                    h.payload_len == 0u || h.payload_len > MC_MAX_PACKET_PAYLOAD) {
+                    cur_seq = cands[ci].seq_id;
+                    continue;
+                }
+                u32 delta = h.seq_id - prev_emitted;
+                u32 dsz = varint_u32_size(delta);
+                if (delta == 0u || pos + dsz + MCSP_INDEX_HASH_LEN > MCSP_PLAIN_MAX) {
+                    page_full = 1u;
+                    break;
+                }
+                pos = varint_u32_write(out_plain, MCSP_PLAIN_MAX, pos, delta);
+                memcpy(out_plain + pos, h.pkt_hash8, MCSP_INDEX_HASH_LEN);
+                pos += MCSP_INDEX_HASH_LEN;
+                item_cnt++;
+                cur_seq = h.seq_id;
+                prev_emitted = h.seq_id;
+                scan_end = h.seq_id;
+            }
+            if (page_full) break;
+            if (ccnt < want) {
+                if (unc_blocked == 0u) scan_end = snap_head;
+                break;
+            }
+        }
+
+        if (item_cnt == 0u && unc_blocked != 0u) {
+            u32 snap_rem = (snap_head > req.after_seq) ? (snap_head - req.after_seq) : 0u;
+            if (snap_rem > 0xFFFFu) snap_rem = 0xFFFFu;
+            sess->last_page_seq = req.page_seq;
+            return write_resp_hdr(out_plain, req.req_tag,
+                                  (u8)(MCSP_STATUS_BUSY | gap_bit), 0u,
+                                  req.sess_id, req.page_seq, srv->epoch_id,
+                                  req.after_seq, (u16)snap_rem);
+        }
+
+        u8 st = (item_cnt > 0u) ? MCSP_STATUS_INDEX_DATA : MCSP_STATUS_EMPTY;
+        u32 snap_rem = (snap_head > scan_end) ? (snap_head - scan_end) : 0u;
+        if (snap_rem > 0xFFFFu) snap_rem = 0xFFFFu;
+        write_resp_hdr(out_plain, req.req_tag, (u8)(st | gap_bit), (u8)item_cnt,
+                       req.sess_id, req.page_seq, srv->epoch_id,
+                       scan_end, (u16)snap_rem);
+        sess->last_page_seq = req.page_seq;
+        sess->last_after_seq = req.after_seq;
+        sess->last_scan_end_seq = scan_end;
+        sess->last_frag_seq = 0u;
+        return pos;
+    }
+
+    /* 2b. MCSP v2.2 selective fetch of client-requested seq_ids (with full ACL/TTL/CRC enforcement) */
+    if (req.flags & MCSP_FLAG_FETCH_LIST) {
+        u32 pos = 22u;
+        u32 item_cnt = 0u;
+        u32 scan_end = req.after_seq;
+        u32 unc_blocked = 0u;
+        u32 max_page_items = (req.max_items < MCSP_PAGE_MAX_ITEMS)
+                             ? (u32)req.max_items : (u32)MCSP_PAGE_MAX_ITEMS;
+
+        for (u32 fi = 0u; fi < req.fetch_cnt; fi++) {
+            u32 tseq = req.fetch_seqs[fi];
+            if (tseq > snap_head) break;
+            if (((req.flags & MCSP_FLAG_ZONE_DM) && tseq <= srv->zones[SPOOL_ZONE_DM].max_evicted_seq) ||
+                ((req.flags & MCSP_FLAG_ZONE_GRP) && tseq <= srv->zones[SPOOL_ZONE_GRP].max_evicted_seq)) {
+                gap_bit = MCSP_STATUS_HISTORY_GAP;
+            }
+            if (item_cnt >= max_page_items) break;
+
+            SpoolFlashHdr h;
+            u8 pay[MC_MAX_PACKET_PAYLOAD];
+            u32 unc = 0u;
+            if (!spool_find_next_record(srv, &req, dm_tag, tseq - 1u, tseq,
+                                        now_ts, now_clock_qual, &h, pay, &unc) ||
+                h.seq_id != tseq) {
+                if (unc != 0u) {
+                    unc_blocked = unc;
+                    break;
+                }
+                /* Record was evicted, TTL-expired, or does not match client's DM tag / channels */
+                scan_end = tseq;
+                continue;
+            }
+
+            if (h.payload_len > MCSP_UNFRAG_RAW_MAX) {
+                if (item_cnt > 0u) break;
+                u32 chunk = MCSP_FRAG_CHUNK_MAX;
+                if (chunk > h.payload_len) chunk = h.payload_len;
+                u32 snap_rem = (snap_head > scan_end) ? (snap_head - scan_end) : 0u;
+                if (snap_rem > 0xFFFFu) snap_rem = 0xFFFFu;
+
+                pos = write_resp_hdr(out_plain, req.req_tag,
+                                     (u8)(MCSP_STATUS_FRAG_DATA | gap_bit), 1u,
+                                     req.sess_id, req.page_seq, srv->epoch_id,
+                                     scan_end, (u16)snap_rem);
+                mc_wr_le32(out_plain + pos, h.seq_id);
+                out_plain[pos + 4u] = h.ptype;
+                out_plain[pos + 5u] = h.payload_len;
+                out_plain[pos + 6u] = 0u;
+                out_plain[pos + 7u] = (u8)chunk;
+                memcpy(out_plain + pos + 8u, pay, chunk);
+                sess->last_frag_seq = h.seq_id;
+                sess->last_page_seq = req.page_seq;
+                sess->last_after_seq = scan_end;
+                return pos + 8u + chunk;
+            }
+
+            if (pos + 6u + h.payload_len > MCSP_PLAIN_MAX) break;
+            mc_wr_le32(out_plain + pos, h.seq_id);
+            out_plain[pos + 4u] = h.ptype;
+            out_plain[pos + 5u] = h.payload_len;
+            memcpy(out_plain + pos + 6u, pay, h.payload_len);
+            pos += 6u + h.payload_len;
+            item_cnt++;
+            scan_end = h.seq_id;
+            srv->stat_served++;
+        }
+
+        if (item_cnt == 0u && unc_blocked != 0u) {
+            u32 snap_rem = (snap_head > scan_end) ? (snap_head - scan_end) : 0u;
+            if (snap_rem > 0xFFFFu) snap_rem = 0xFFFFu;
+            sess->last_page_seq = req.page_seq;
+            return write_resp_hdr(out_plain, req.req_tag,
+                                  (u8)(MCSP_STATUS_BUSY | gap_bit), 0u,
+                                  req.sess_id, req.page_seq, srv->epoch_id,
+                                  scan_end, (u16)snap_rem);
+        }
+
+        u8 st = (item_cnt > 0u) ? MCSP_STATUS_OK_DATA : MCSP_STATUS_EMPTY;
+        u32 snap_rem = (snap_head > scan_end) ? (snap_head - scan_end) : 0u;
+        if (snap_rem > 0xFFFFu) snap_rem = 0xFFFFu;
+        write_resp_hdr(out_plain, req.req_tag, (u8)(st | gap_bit), (u8)item_cnt,
+                       req.sess_id, req.page_seq, srv->epoch_id,
+                       scan_end, (u16)snap_rem);
+        sess->last_page_seq = req.page_seq;
+        sess->last_after_seq = req.after_seq;
+        sess->last_scan_end_seq = scan_end;
+        sess->last_frag_seq = 0u;
+        return pos;
+    }
+
+    /* 2c. Normal page scan within (after_seq .. snap_head] (single-pass batch up to MCSP_PAGE_MAX_ITEMS) */
     u32 pos = 22u;
     u32 item_cnt = 0u;
     u32 cur_seq = req.after_seq;
@@ -1791,6 +2048,14 @@ void mc_mcsp_client_init(McspClient *cli) {
 
 void mc_mcsp_client_note_delivered_pkt(McspClient *cli, const u8 pkt_hash8[8], u32 spool_seq) {
     if (!cli || !pkt_hash8) return;
+    if (spool_seq == 0u) {
+        /* Live RX / own TX goes into dedicated live ring (never overwritten by archive ingest!) */
+        u32 pos = cli->live_pkt_pos & (SPOOL_LIVE_PKT_CAP - 1u);
+        cli->live_pkt_pos++;
+        memcpy(cli->live_pkts[pos], pkt_hash8, 8u);
+        if (cli->live_pkt_cnt < SPOOL_LIVE_PKT_CAP) cli->live_pkt_cnt++;
+        return;
+    }
     u32 pos = cli->deliv_pkt_pos & (SPOOL_DELIV_PKT_CAP - 1u);
     cli->deliv_pkt_pos++;
     cli->deliv_pkts[pos].used = 1u;
@@ -1800,9 +2065,30 @@ void mc_mcsp_client_note_delivered_pkt(McspClient *cli, const u8 pkt_hash8[8], u
 
 u32 mc_mcsp_client_is_delivered_pkt(const McspClient *cli, const u8 pkt_hash8[8]) {
     if (!cli || !pkt_hash8) return 0u;
+    u32 lcnt = cli->live_pkt_cnt;
+    if (lcnt > SPOOL_LIVE_PKT_CAP) lcnt = SPOOL_LIVE_PKT_CAP;
+    for (u32 i = 0u; i < lcnt; i++) {
+        if (memcmp(cli->live_pkts[i], pkt_hash8, 8u) == 0) return 1u;
+    }
     for (u32 i = 0u; i < SPOOL_DELIV_PKT_CAP; i++) {
         if (cli->deliv_pkts[i].used &&
             memcmp(cli->deliv_pkts[i].pkt_hash8, pkt_hash8, 8u) == 0) {
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+u32 mc_mcsp_client_has_hash5(const McspClient *cli, const u8 hash5[MCSP_INDEX_HASH_LEN]) {
+    if (!cli || !hash5) return 0u;
+    u32 lcnt = cli->live_pkt_cnt;
+    if (lcnt > SPOOL_LIVE_PKT_CAP) lcnt = SPOOL_LIVE_PKT_CAP;
+    for (u32 i = 0u; i < lcnt; i++) {
+        if (memcmp(cli->live_pkts[i], hash5, MCSP_INDEX_HASH_LEN) == 0) return 1u;
+    }
+    for (u32 i = 0u; i < SPOOL_DELIV_PKT_CAP; i++) {
+        if (cli->deliv_pkts[i].used &&
+            memcmp(cli->deliv_pkts[i].pkt_hash8, hash5, MCSP_INDEX_HASH_LEN) == 0) {
             return 1u;
         }
     }
@@ -1813,6 +2099,18 @@ void mc_mcsp_client_note_delivered_dm(McspClient *cli, const u8 sender_pub6[6],
                                       u8 txt_type, u32 sender_ts,
                                       const u8 *text, u32 text_len, u32 spool_seq) {
     if (!cli || !sender_pub6) return;
+    u32 th = dm_text_hash4(text, text_len);
+    if (spool_seq == 0u) {
+        u32 pos = cli->live_dm_pos & (SPOOL_LIVE_DM_CAP - 1u);
+        cli->live_dm_pos++;
+        McspLiveDm *d = &cli->live_dms[pos];
+        d->used       = 1u;
+        d->txt_type   = txt_type;
+        memcpy(d->sender_pub6, sender_pub6, 6u);
+        d->sender_ts  = sender_ts;
+        d->text_hash4 = th;
+        return;
+    }
     u32 pos = cli->deliv_dm_pos & (SPOOL_DELIV_DM_CAP - 1u);
     cli->deliv_dm_pos++;
     McspDelivDm *d = &cli->deliv_dms[pos];
@@ -1820,7 +2118,7 @@ void mc_mcsp_client_note_delivered_dm(McspClient *cli, const u8 sender_pub6[6],
     d->txt_type   = txt_type;
     memcpy(d->sender_pub6, sender_pub6, 6u);
     d->sender_ts  = sender_ts;
-    d->text_hash4 = dm_text_hash4(text, text_len);
+    d->text_hash4 = th;
     d->spool_seq  = spool_seq;
 }
 
@@ -1829,6 +2127,13 @@ u32 mc_mcsp_client_is_delivered_dm(const McspClient *cli, const u8 sender_pub6[6
                                    const u8 *text, u32 text_len) {
     if (!cli || !sender_pub6) return 0u;
     u32 th = dm_text_hash4(text, text_len);
+    for (u32 i = 0u; i < SPOOL_LIVE_DM_CAP; i++) {
+        const McspLiveDm *d = &cli->live_dms[i];
+        if (d->used && d->txt_type == txt_type && d->sender_ts == sender_ts &&
+            d->text_hash4 == th && memcmp(d->sender_pub6, sender_pub6, 6u) == 0) {
+            return 1u;
+        }
+    }
     for (u32 i = 0u; i < SPOOL_DELIV_DM_CAP; i++) {
         const McspDelivDm *d = &cli->deliv_dms[i];
         if (d->used && d->txt_type == txt_type && d->sender_ts == sender_ts &&
@@ -1867,7 +2172,13 @@ void mc_mcsp_client_on_evicted(McspClient *cli, u32 spool_seq, const u8 pkt_hash
 
 static void mcsp_maybe_commit_flash_cursor(McspClient *cli, McspCursorSlot *cs) {
     if (!cli || !cs || !cs->used) return;
-    if (cs->cursor_ram <= cs->cursor_flash) return;
+    if (cs->cursor_ram <= cs->cursor_flash) {
+        if (cs->cursor_flash > cs->cursor_saved &&
+            (!mc_companion_msgq_archive_count || mc_companion_msgq_archive_count() == 0u)) {
+            spool_mark_prefs_dirty();
+        }
+        return;
+    }
     if (mc_companion_msgq_archive_count && mc_companion_msgq_archive_count() != 0u) return;
     u32 cap_seq = cs->cursor_ram;
     for (u32 i = 0u; i < SPOOL_DEFERRED_MAX; i++) {
@@ -1876,7 +2187,12 @@ static void mcsp_maybe_commit_flash_cursor(McspClient *cli, McspCursorSlot *cs) 
             if (lim < cap_seq) cap_seq = lim;
         }
     }
-    if (cap_seq > cs->cursor_flash) cs->cursor_flash = cap_seq;
+    if (cap_seq > cs->cursor_flash) {
+        cs->cursor_flash = cap_seq;
+        if (cs->cursor_flash > cs->cursor_saved) {
+            spool_mark_prefs_dirty();
+        }
+    }
 }
 
 void mc_mcsp_client_on_drained(McspClient *cli, u32 spool_seq) {
@@ -1949,14 +2265,27 @@ u32 mc_mcsp_client_start_session(McspClient *cli, const u8 peer_pub32[32],
 
     /* Find existing cursor for this (peer, zone_mask, sub_ver) if any */
     cli->active_epoch_id = 0u;
+    u32 start_cursor = 0u;
     for (u32 i = 0u; i < SPOOL_CURSOR_SLOTS; i++) {
         McspCursorSlot *c = &cli->cursors[i];
         if (c->used && c->zone_mask == zone_mask && c->sub_ver == sub_ver &&
             memcmp(c->spooler_pub32, peer_pub32, 32u) == 0) {
             cli->active_epoch_id = c->epoch_id;
+            start_cursor = c->cursor_ram;
             break;
         }
     }
+    /* MCSP v2.2: use compact INDEX_ONLY scan whenever we have live packets to skip;
+     * cold start (live_pkt_cnt == 0) goes straight to OK_DATA with 0% overhead. */
+    cli->use_index         = (cli->live_pkt_cnt > 0u) ? 1u : 0u;
+    cli->index_done        = 0u;
+    cli->in_fetch          = 0u;
+    cli->idx_fallback_done = 0u;
+    cli->idx_pages_seen    = 0u;
+    cli->want_cnt          = 0u;
+    cli->last_req_flags    = 0u;
+    cli->scan_cursor       = start_cursor;
+    cli->last_req_after_seq = start_cursor;
     return 1u;
 }
 
@@ -2004,10 +2333,24 @@ u32 mc_mcsp_client_build_next_req(McspClient *cli, u32 new_req_tag,
     req.sub_ver   = cli->sub_ver;
     req.ch_cnt    = cli->ch_cnt;
     if (cli->ch_cnt > 0u) memcpy(req.ch_hashes, cli->ch_hashes, cli->ch_cnt);
+
     if (cli->frag.valid) {
         req.flags |= MCSP_FLAG_RESUME_FRAG;
         req.frag_want = cli->frag.have_len;
+    } else if (cli->in_fetch && cli->want_cnt > 0u) {
+        req.flags |= MCSP_FLAG_FETCH_LIST;
+        req.after_seq = (cli->want_seqs[0] > 0u) ? (cli->want_seqs[0] - 1u) : 0u;
+        req.fetch_cnt = cli->want_cnt;
+        if (req.fetch_cnt > MCSP_FETCH_MAX_SEQS) req.fetch_cnt = MCSP_FETCH_MAX_SEQS;
+        memcpy(req.fetch_seqs, cli->want_seqs, req.fetch_cnt * sizeof(u32));
+    } else if (cli->use_index && !cli->index_done) {
+        req.flags |= MCSP_FLAG_INDEX_ONLY;
+        req.after_seq = (cli->scan_cursor > after_seq) ? cli->scan_cursor : after_seq;
+        req.max_items = MCSP_INDEX_MAX_ITEMS;
     }
+
+    cli->last_req_flags     = req.flags;
+    cli->last_req_after_seq = req.after_seq;
     return mc_mcsp_encode_req(&req, out_plain, cap);
 }
 
@@ -2053,6 +2396,52 @@ static void store_deferred(McspClient *cli, u32 epoch_id, u32 rec_seq,
     memcpy(slot->raw, raw, raw_len);
 }
 
+static void mcsp_client_drop_want_upto(McspClient *cli, u32 seq_upto) {
+    u32 keep = 0u;
+    for (u32 i = 0u; i < cli->want_cnt && i < MCSP_FETCH_MAX_SEQS; i++) {
+        if (cli->want_seqs[i] > seq_upto) {
+            cli->want_seqs[keep++] = cli->want_seqs[i];
+        }
+    }
+    cli->want_cnt = (u8)keep;
+}
+
+static void mcsp_client_finish_fetch_step(McspClient *cli, McspCursorSlot *cur,
+                                          u32 delivered_upto, u32 halted) {
+    mcsp_client_drop_want_upto(cli, delivered_upto);
+    if (halted) {
+        if (delivered_upto > cur->cursor_ram) cur->cursor_ram = delivered_upto;
+        cli->want_cnt   = 0u;
+        cli->in_fetch   = 0u;
+        cli->index_done = 0u;
+        cli->final_ack_flags  = MCSP_ACK_FLAG_PAUSED;
+        cli->final_ack_reason = cli->paused_queue ? 1u : 2u;
+        cli->tx_state = MCSP_TX_SEND_FINAL_ACK;
+        return;
+    }
+    if (cli->want_cnt > 0u) {
+        u32 safe_cur = (cli->want_seqs[0] > 0u) ? (cli->want_seqs[0] - 1u) : 0u;
+        if (safe_cur > cur->cursor_ram) cur->cursor_ram = safe_cur;
+        mcsp_maybe_commit_flash_cursor(cli, cur);
+        cli->tx_state  = MCSP_TX_SEND_REQ;
+        cli->retry_cnt = 0u;
+        return;
+    }
+    /* All queued misses up to scan_cursor are now delivered */
+    cli->in_fetch = 0u;
+    if (cli->scan_cursor > cur->cursor_ram) cur->cursor_ram = cli->scan_cursor;
+    mcsp_maybe_commit_flash_cursor(cli, cur);
+    if (cli->index_done) {
+        cli->active = 0u;
+        cli->final_ack_flags  = MCSP_ACK_FLAG_DONE;
+        cli->final_ack_reason = 0u;
+        cli->tx_state = MCSP_TX_SEND_FINAL_ACK;
+    } else {
+        cli->tx_state  = MCSP_TX_SEND_REQ;
+        cli->retry_cnt = 0u;
+    }
+}
+
 u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
                                const u8 peer_pub32[32],
                                const u8 *plain, u32 dec_len, u32 now_ms) {
@@ -2074,11 +2463,30 @@ u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
 
     if (st == MCSP_STATUS_STALE_EPOCH) {
         /* Drop partial fragment & switch to new epoch cursor starting at 0 */
-        cli->frag.valid = 0u;
+        cli->frag.valid     = 0u;
+        cli->in_fetch       = 0u;
+        cli->index_done     = 0u;
+        cli->want_cnt       = 0u;
+        cli->scan_cursor    = 0u;
+        cli->idx_pages_seen = 0u;
         cli->active_epoch_id = hdr.epoch_id;
         mc_mcsp_client_get_cursor(cli, peer_pub32, hdr.epoch_id, cli->zone_mask, cli->sub_ver, 1u);
         cli->tx_state = MCSP_TX_SEND_REQ;
         cli->retry_cnt = 0u;
+        return 1u;
+    }
+    if (st == MCSP_STATUS_BAD_REQ &&
+        (cli->last_req_flags & (MCSP_FLAG_INDEX_ONLY | MCSP_FLAG_FETCH_LIST)) != 0u &&
+        cli->idx_fallback_done == 0u) {
+        /* Backward-compat: older v2.1 Spooler rejected v2.2 flags -> fall back to v2.1 DATA */
+        cli->use_index         = 0u;
+        cli->in_fetch          = 0u;
+        cli->index_done        = 0u;
+        cli->want_cnt          = 0u;
+        cli->idx_fallback_done = 1u;
+        cli->frag.valid        = 0u;
+        cli->tx_state          = MCSP_TX_SEND_REQ;
+        cli->retry_cnt         = 0u;
         return 1u;
     }
     if (st == MCSP_STATUS_BUSY || st == MCSP_STATUS_BAD_REQ || st == MCSP_STATUS_FORBIDDEN) {
@@ -2103,7 +2511,124 @@ u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
                                                     cli->zone_mask, cli->sub_ver, 1u);
     if (!cur) return 1u;
 
+    if (st == MCSP_STATUS_INDEX_DATA) {
+        u32 pos = 22u;
+        u32 prev_seq = cli->last_req_after_seq;
+        u32 page_misses = 0u;
+        u32 overflowed = 0u;
+        u32 last_tracked = prev_seq;
+        u32 bad_idx = 0u;
+
+        for (u32 i = 0u; i < hdr.item_cnt; i++) {
+            u32 delta = 0u;
+            if (!varint_u32_read(plain, dec_len, &pos, &delta) || delta == 0u ||
+                pos + MCSP_INDEX_HASH_LEN > dec_len) {
+                bad_idx = 1u;
+                break;
+            }
+            u32 rec_seq = prev_seq + delta;
+            if (rec_seq <= prev_seq) { bad_idx = 1u; break; }
+            prev_seq = rec_seq;
+            const u8 *h5 = plain + pos;
+            pos += MCSP_INDEX_HASH_LEN;
+
+            if (!mc_mcsp_client_has_hash5(cli, h5)) {
+                page_misses++;
+                if (cli->want_cnt < MCSP_FETCH_MAX_SEQS) {
+                    cli->want_seqs[cli->want_cnt++] = rec_seq;
+                    last_tracked = rec_seq;
+                } else {
+                    overflowed = 1u;
+                }
+            } else if (!overflowed) {
+                last_tracked = rec_seq;
+            }
+        }
+
+        if (bad_idx) {
+            cli->use_index         = 0u;
+            cli->in_fetch          = 0u;
+            cli->index_done        = 0u;
+            cli->want_cnt          = 0u;
+            cli->idx_fallback_done = 1u;
+            cli->tx_state          = MCSP_TX_SEND_REQ;
+            cli->retry_cnt         = 0u;
+            return 1u;
+        }
+
+        /* Adaptive switch: if 1st full index page has >=90% misses (offline burst),
+         * switch remaining catchup directly to classic OK_DATA with <2% overhead. */
+        if (cli->idx_pages_seen == 0u && hdr.item_cnt >= 20u &&
+            page_misses * 10u >= (u32)hdr.item_cnt * 9u) {
+            cli->idx_pages_seen = 1u;
+            cli->use_index      = 0u;
+            cli->in_fetch       = 0u;
+            cli->index_done     = 0u;
+            cli->want_cnt       = 0u;
+            cli->tx_state       = MCSP_TX_SEND_REQ;
+            cli->retry_cnt      = 0u;
+            return 1u;
+        }
+        cli->idx_pages_seen++;
+
+        u32 eff_end = overflowed ? last_tracked : hdr.scan_end_seq;
+        u32 reached_end = (!overflowed && hdr.snap_rem == 0u) ? 1u : 0u;
+        if (eff_end > cli->scan_cursor) cli->scan_cursor = eff_end;
+
+        if (cli->want_cnt == 0u) {
+            if (cli->scan_cursor > cur->cursor_ram) cur->cursor_ram = cli->scan_cursor;
+            mcsp_maybe_commit_flash_cursor(cli, cur);
+            if (reached_end) {
+                cli->active = 0u;
+                cli->final_ack_flags  = MCSP_ACK_FLAG_DONE;
+                cli->final_ack_reason = 0u;
+                cli->tx_state = MCSP_TX_SEND_FINAL_ACK;
+            } else {
+                cli->tx_state  = MCSP_TX_SEND_REQ;
+                cli->retry_cnt = 0u;
+            }
+        } else {
+            u32 safe_cur = (cli->want_seqs[0] > 0u) ? (cli->want_seqs[0] - 1u) : 0u;
+            if (safe_cur > cur->cursor_ram) cur->cursor_ram = safe_cur;
+            if (reached_end) cli->index_done = 1u;
+            if (cli->index_done || overflowed || cli->want_cnt >= 12u) {
+                cli->in_fetch = 1u;
+            }
+            cli->tx_state  = MCSP_TX_SEND_REQ;
+            cli->retry_cnt = 0u;
+        }
+        return 1u;
+    }
+
     if (st == MCSP_STATUS_EMPTY) {
+        if (cli->in_fetch) {
+            mcsp_client_finish_fetch_step(cli, cur, hdr.scan_end_seq, 0u);
+            return 1u;
+        }
+        if (cli->use_index) {
+            if (hdr.scan_end_seq > cli->scan_cursor) cli->scan_cursor = hdr.scan_end_seq;
+            if (cli->want_cnt > 0u) {
+                if (hdr.snap_rem == 0u) {
+                    cli->index_done = 1u;
+                    cli->in_fetch   = 1u;
+                }
+                cli->tx_state  = MCSP_TX_SEND_REQ;
+                cli->retry_cnt = 0u;
+                return 1u;
+            }
+            if (cli->scan_cursor > cur->cursor_ram) cur->cursor_ram = cli->scan_cursor;
+            mcsp_maybe_commit_flash_cursor(cli, cur);
+            if (hdr.snap_rem == 0u) {
+                cli->active = 0u;
+                cli->final_ack_flags  = MCSP_ACK_FLAG_DONE;
+                cli->final_ack_reason = 0u;
+                cli->tx_state = MCSP_TX_SEND_FINAL_ACK;
+            } else {
+                cli->tx_state  = MCSP_TX_SEND_REQ;
+                cli->retry_cnt = 0u;
+            }
+            return 1u;
+        }
         if (hdr.scan_end_seq > cur->cursor_ram) cur->cursor_ram = hdr.scan_end_seq;
         mcsp_maybe_commit_flash_cursor(cli, cur);
         if (hdr.snap_rem == 0u) {
@@ -2160,6 +2685,9 @@ u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
             if (rc == MCSP_INGEST_QUEUE_FULL) {
                 cli->paused_queue = 1u;
                 cli->frag.valid = 0u;
+                cli->want_cnt   = 0u;
+                cli->in_fetch   = 0u;
+                cli->index_done = 0u;
                 cli->final_ack_flags = MCSP_ACK_FLAG_PAUSED;
                 cli->final_ack_reason = 1u;
                 cli->tx_state = MCSP_TX_SEND_FINAL_ACK;
@@ -2177,6 +2705,10 @@ u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
                 }
             }
             cli->frag.valid = 0u;
+            if (cli->in_fetch) {
+                mcsp_client_finish_fetch_step(cli, cur, hdr.scan_end_seq, 0u);
+                return 1u;
+            }
             if (hdr.scan_end_seq > cur->cursor_ram) cur->cursor_ram = hdr.scan_end_seq;
             mcsp_maybe_commit_flash_cursor(cli, cur);
             if (hdr.snap_rem == 0u) {
@@ -2234,6 +2766,10 @@ u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
             if (est > (u32)cli->snap_total) {
                 cli->snap_total = (u16)(est > 65535u ? 65535u : est);
             }
+        }
+        if (cli->in_fetch) {
+            mcsp_client_finish_fetch_step(cli, cur, halted ? last_ok_seq : hdr.scan_end_seq, halted);
+            return 1u;
         }
         if (!halted) {
             if (hdr.scan_end_seq > cur->cursor_ram) cur->cursor_ram = hdr.scan_end_seq;
@@ -2337,8 +2873,8 @@ static u32 build_encrypted_mcsp_tx(const McspClient *cli, NodeState *node,
     }
 
     out_pkt->path_len = out_plen;
-    if (use_anon && plain_len >= 5u && plain_len <= 64u) {
-        u8 aplain[64];
+    if (use_anon && plain_len >= 5u && plain_len <= 144u) {
+        u8 aplain[144];
         memcpy(aplain, plain, plain_len);
         aplain[4] = (u8)ANON_REQ_TYPE_MCSP;
         out_pkt->header = (u8)((MC_PT_ANON_REQ << MC_PH_TYPE_SHIFT) | out_route);
@@ -2380,7 +2916,7 @@ u32 mc_mcsp_client_poll_tx(McspClient *cli, NodeState *node, u32 now_ms, Packet 
         u32 tag = (++cli->tag_seq * 2654435761u) ^ now_ms ^ (node->rtc_sec << 8);
         if (tag == 0u) tag = 1u;
         u32 free_slots = mc_companion_msgq_free_slots ? mc_companion_msgq_free_slots() : COMP_MSGQ_SLOTS;
-        u8 plain[64];
+        u8 plain[128];
         u32 plen = mc_mcsp_client_build_next_req(cli, tag, free_slots, 1u, plain, sizeof(plain));
         if (plen == 0u) {
             cli->final_ack_flags = MCSP_ACK_FLAG_PAUSED;
@@ -2398,7 +2934,7 @@ u32 mc_mcsp_client_poll_tx(McspClient *cli, NodeState *node, u32 now_ms, Packet 
         u32 tag = (++cli->tag_seq * 2654435761u) ^ now_ms ^ (node->rtc_sec << 8);
         if (tag == 0u) tag = 1u;
         u32 free_slots = mc_companion_msgq_free_slots ? mc_companion_msgq_free_slots() : COMP_MSGQ_SLOTS;
-        u8 plain[64];
+        u8 plain[128];
         u32 plen = mc_mcsp_client_build_next_req(cli, tag, free_slots, 0u, plain, sizeof(plain));
         if (plen == 0u) {
             cli->final_ack_flags = MCSP_ACK_FLAG_PAUSED;
@@ -2512,8 +3048,13 @@ u32 mc_mcsp_client_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u3
 
     const u8 *arg = NULL;
     u32 arg_len = 0u;
+    u32 force_full = 0u;
     if (mc_str_eq(cmd, cmd_len, "catchup")) {
         arg = NULL; arg_len = 0u;
+    } else if (mc_str_eq(cmd, cmd_len, "catchup full")) {
+        arg = NULL; arg_len = 0u; force_full = 1u;
+    } else if ((pfx = mc_str_starts(cmd, cmd_len, "catchup full ")) != 0u) {
+        arg = cmd + pfx; arg_len = cmd_len - pfx; force_full = 1u;
     } else if ((pfx = mc_str_starts(cmd, cmd_len, "catchup ")) != 0u) {
         arg = cmd + pfx; arg_len = cmd_len - pfx;
     } else {
@@ -2568,6 +3109,7 @@ u32 mc_mcsp_client_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u3
     mc_mcsp_client_start_session(&g_mcsp_client, peer_pub,
                                  (u8)(MCSP_FLAG_ZONE_DM | MCSP_FLAG_ZONE_GRP),
                                  0u, ch_hashes, ch_cnt, sid);
+    if (force_full) g_mcsp_client.use_index = 0u;
     spool_mark_comp_ui_dirty();
     u32 free_q = mc_companion_msgq_free_slots ? mc_companion_msgq_free_slots() : COMP_MSGQ_SLOTS;
     mc_buf_puts(resp, cap, &pos, "> catchup started (ch=");
@@ -2630,4 +3172,89 @@ void mc_spool_ui_stop_catchup(void) {
     g_mcsp_client.final_ack_reason = 3u; /* ABORT */
     g_mcsp_client.tx_state = MCSP_TX_SEND_FINAL_ACK;
     spool_mark_comp_ui_dirty();
+}
+
+/* ============================================================================
+ * 7. Companion Flash Persistence for MCSP Cursors (mcsp_cur=<pub64>:ep:zm:sv:seq)
+ * ============================================================================ */
+static u32 sp_parse_colon_u32(const u8 **pp, u32 *out) {
+    const u8 *p = *pp;
+    if (*p < '0' || *p > '9') return 0u;
+    u32 v = 0u;
+    while (*p >= '0' && *p <= '9') {
+        u32 next = v * 10u + (u32)(*p - '0');
+        if (next < v) return 0u;
+        v = next;
+        p++;
+    }
+    *out = v;
+    *pp = p;
+    return 1u;
+}
+
+void mc_mcsp_client_prefs_load_kv(const u8 *line) {
+    if (!line) return;
+    const u8 *v = sp_match_kv(line, "mcsp_cur=");
+    if (!v) return;
+    u32 hlen = 0u;
+    while (hlen < 64u && v[hlen] != 0u && v[hlen] != ':') hlen++;
+    if (hlen != 64u || v[64] != ':') return;
+    u8 pub32[32];
+    if (!parse_hex_pub32(v, 64u, pub32)) return;
+
+    const u8 *p = v + 65u;
+    u32 ep = 0u, zm = 0u, sv = 0u, seq = 0u;
+    if (!sp_parse_colon_u32(&p, &ep) || *p != ':') return;
+    p++;
+    if (!sp_parse_colon_u32(&p, &zm) || *p != ':') return;
+    p++;
+    if (!sp_parse_colon_u32(&p, &sv) || *p != ':') return;
+    p++;
+    if (!sp_parse_colon_u32(&p, &seq) || (*p != 0u && *p != '\r' && *p != '\n')) return;
+    if (ep == 0u || seq == 0u || (zm & (MCSP_FLAG_ZONE_DM | MCSP_FLAG_ZONE_GRP)) == 0u ||
+        (zm & ~(MCSP_FLAG_ZONE_DM | MCSP_FLAG_ZONE_GRP)) != 0u || sv > 255u) return;
+
+    McspCursorSlot *c = mc_mcsp_client_get_cursor(&g_mcsp_client, pub32, ep, (u8)zm, (u8)sv, 1u);
+    if (!c) return;
+    if (seq > c->cursor_ram)   c->cursor_ram   = seq;
+    if (seq > c->cursor_flash) c->cursor_flash = seq;
+    if (seq > c->cursor_saved) c->cursor_saved = seq;
+}
+
+void mc_mcsp_client_prefs_save_kv(u8 *buf, u32 cap, u32 *pos) {
+    if (!buf || !pos) return;
+    for (u32 i = 0u; i < SPOOL_CURSOR_SLOTS; i++) {
+        const McspCursorSlot *c = &g_mcsp_client.cursors[i];
+        if (!c->used || c->epoch_id == 0u || c->cursor_flash == 0u) continue;
+        /* Keep >= 160 B reserve at end of prefs buffer for trailing alert_v1/alert_r1 lines */
+        if (*pos + 120u + 160u > cap) break;
+        mc_buf_puts(buf, cap, pos, "mcsp_cur=");
+        put_hex_bytes(buf, cap, pos, c->spooler_pub32, 32u);
+        mc_buf_putc(buf, cap, pos, ':');
+        mc_buf_put_u32(buf, cap, pos, c->epoch_id);
+        mc_buf_putc(buf, cap, pos, ':');
+        mc_buf_put_u32(buf, cap, pos, c->zone_mask);
+        mc_buf_putc(buf, cap, pos, ':');
+        mc_buf_put_u32(buf, cap, pos, c->sub_ver);
+        mc_buf_putc(buf, cap, pos, ':');
+        mc_buf_put_u32(buf, cap, pos, c->cursor_flash);
+        mc_buf_putc(buf, cap, pos, '\n');
+    }
+}
+
+void mc_mcsp_client_prefs_committed(void) {
+    for (u32 i = 0u; i < SPOOL_CURSOR_SLOTS; i++) {
+        McspCursorSlot *c = &g_mcsp_client.cursors[i];
+        if (c->used && c->cursor_flash > c->cursor_saved) {
+            c->cursor_saved = c->cursor_flash;
+        }
+    }
+}
+
+u32 mc_mcsp_client_has_unsaved_cursor(void) {
+    for (u32 i = 0u; i < SPOOL_CURSOR_SLOTS; i++) {
+        const McspCursorSlot *c = &g_mcsp_client.cursors[i];
+        if (c->used && c->epoch_id != 0u && c->cursor_flash > c->cursor_saved) return 1u;
+    }
+    return 0u;
 }

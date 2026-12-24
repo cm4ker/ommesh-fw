@@ -1146,6 +1146,13 @@ u32 role_force_save(u32 for_reboot) {
         (void)app_plat_ble_quiesce_for_save(1u, 1u, &stopped);
         return 1u;
     }
+    if (for_reboot) {
+        u32 (*unsaved_fn)(void) =
+            (u32 (*)(void))mc_weak_ptr((void *)mc_mcsp_client_has_unsaved_cursor);
+        if (unsaved_fn && unsaved_fn()) {
+            g_cli_prefs.prefs_dirty = 1u;
+        }
+    }
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     u32 ps_dirty = (ps && ps->prefs_dirty != 0u) ? 1u : 0u;
 #ifdef MC_ALERT_FEATURE

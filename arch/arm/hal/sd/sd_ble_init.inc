@@ -527,7 +527,7 @@ sd_ble_start:
     cmp     r0, #0
     beq     .Lsbs_fail
 
-    /* If already running, just update PIN & name and succeed */
+    /* If already running, just update PIN & advertised name and succeed */
     ldr     r0, =sd_ble_running
     ldr     r0, [r0]
     cmp     r0, #0
@@ -536,7 +536,7 @@ sd_ble_start:
     bl      sd_ble_set_pin
     mov     r0, r4
     mov     r1, r8
-    bl      _sd_build_and_set_name
+    bl      sd_ble_update_name
     movs    r0, #1
     b       .Lsbs_ret
 
