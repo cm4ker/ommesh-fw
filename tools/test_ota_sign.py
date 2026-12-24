@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -12,8 +13,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
+import elf2uf2  # noqa: E402
+import esp_factory  # noqa: E402
 import ota_sign  # noqa: E402
 import package_release  # noqa: E402
+import release_ops  # noqa: E402
 import toolchain  # noqa: E402
 
 
@@ -160,9 +164,17 @@ class OtaSignTests(unittest.TestCase):
                 for role in cfg["roles"]:
                     stem = f"{ota}-{role}"
                     app = dev / f"{stem}.bin"
-                    app.write_bytes(stem.encode("ascii"))
+                    if cfg["pkg"] == "uf2":
+                        trailer = struct.pack("<8sIIII", elf2uf2.TRAILER_MAGIC, 0, 0x26000, 0x52840, 0)
+                        app.write_bytes(stem.encode("ascii").ljust(64, b"\0") + trailer.ljust(64, b"\0"))
+                    else:
+                        app.write_bytes(bytes([esp_factory.ESP_IMAGE_MAGIC]) + stem.encode("ascii"))
                     name = f"{stem}.uf2" if cfg["pkg"] == "uf2" else f"{stem}-merged.bin"
-                    (dev / name).write_bytes(b"factory fixture")
+                    # Promotion compares these files with the signed image, so they must be real
+                    if cfg["pkg"] == "uf2":
+                        (dev / name).write_bytes(release_ops._expected_uf2(app.read_bytes()))
+                    else:
+                        esp_factory.merge_esp_factory(ota, app, dev / name)
                     expected[(ota, role)] = {app.name, name}
                     bundle = dev / f"{stem}.mcfw"
                     subprocess.run([*sign, "bundle", str(app), "--board", ota, "--role", role,
