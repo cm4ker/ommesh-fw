@@ -41,8 +41,10 @@
 
 | FEM | `board` и плата в ответе `mcep` / `mcrs` | `DEVICE_INFO` и поле `model` в MQTT `/status` |
 |---|---|---|
-| GC1109 (V4.0 и V4.2) | `heltec-v4` | `Heltec V4` |
-| KCT8103L (V4.3) | `heltec-v4.3` | `Heltec V4.3` |
+| GC1109 (V4.0 и V4.2) | `heltec-v4` | `Heltec V4 OLED` |
+| KCT8103L (V4.3) | `heltec-v4.3` | `Heltec V4.3 OLED` |
+
+Наблюдатели с прошивкой RS передают в Ommesh и MeshCoreTel те же названия с `OLED`.
 
 Репитер и компаньон возвращают модель по USB, BLE и Wi-Fi TCP `:5000` в ответ на
 `CMD_DEVICE_QUERY`. Для проверки статистики Ommesh и MeshCoreTel после обновления

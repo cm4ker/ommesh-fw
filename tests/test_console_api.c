@@ -549,8 +549,8 @@ static void test_sec03_info_identity_acl(void) {
     t_node_c[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
     const u8 query[] = {CMD_DEVICE_QUERY};
     const u8 info[] = {MCEP_OPCODE, MCEP_SUB_INFO};
-    static const u8 model_v4[40] = "Heltec V4";
-    static const u8 model_v43[40] = "Heltec V4.3";
+    static const u8 model_v4[40] = "Heltec V4 OLED";
+    static const u8 model_v43[40] = "Heltec V4.3 OLED";
     g_fem_kind = 0u; /* GC1109 */
     n = rptr_cmd("board");
     expect_eq("rptr: board GC1109", t_resp, n, "heltec-v4");

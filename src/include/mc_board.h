@@ -142,7 +142,7 @@ static inline bool mc_heltec_v4_has_kct8103l(void) {
 static inline const char *mc_board_model(u8 board_id, const char *fallback) {
 #if MC_HAS_WIFI
     if (board_id == BOARD_HELTEC_V4) {
-        return mc_heltec_v4_has_kct8103l() ? "Heltec V4.3" : "Heltec V4";
+        return mc_heltec_v4_has_kct8103l() ? "Heltec V4.3 OLED" : "Heltec V4 OLED";
     }
 #else
     (void)board_id;
