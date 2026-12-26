@@ -76,7 +76,6 @@
     .weak s3_coex_wifi_allowed
     .weak s3_coex_wifi_lock
     .weak g_s3_tdm_p0_len
-    .weak g_s3_tdm_p0_grace
     .weak s3_coex_route_bt
     .weak g_esp_sim_flash_ptr
 
@@ -131,8 +130,10 @@ g_s3_tx_pend_cnt:
     .globl g_s3_wifi_ch_pend
 g_s3_wifi_ch_pend:
     .space 4                        /* 1 = pending, 2 = lock attempts spent in this grant */
+    .globl g_s3_rf_asleep
 g_s3_rf_asleep:
     .space 4                        /* 1 = RF/WMAC clocks gated by hal_wifi_rf_sleep */
+    .globl g_s3_wifi_rx_quiesced
 g_s3_wifi_rx_quiesced:
     .space 4                        /* 1 = WMAC RX paused by s3_wifi_quiesce_rf */
 g_s3_wifi_rec_pend:
@@ -834,14 +835,8 @@ hal_wifi_set_channel:
     movi    a4, g_s3_tdm_p0_len
     beqz    a4, 1f
     l32i    a4, a4, 0
-    bltui   a4, 8, 2f
-    bgeui   a4, 10, 1f
-    /* With internal drain, 8..9ms grants have only 6..7ms for RFPLL. */
-    movi    a4, g_s3_tdm_p0_grace
-    beqz    a4, 1f
-    l32i    a4, a4, 0
-    bnez    a4, 1f
-2:  movi    a2, 1
+    bgeui   a4, 8, 1f
+    movi    a2, 1
     movi    a10, 4
 1:  callx8  a8
     mov     a7, a10
@@ -1954,6 +1949,38 @@ hal_wifi_poll_rx:
 /* ============================================================================
  * Internal TXQ0 hardware transmit, TDM deferred TX queue & hal_wifi_tx_raw
  * ============================================================================ */
+    /* Only the saved FIFO head can qualify for a single sub-interval
+     * launch. Do not select a different PHY rate or reorder the queue. */
+    .section .text.s3_wifi_short_pending, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl s3_wifi_short_pending
+    .type s3_wifi_short_pending, @function
+s3_wifi_short_pending:
+    entry   sp, 16
+    movi    a2, 0
+    .irp flag, g_s3_wifi_ch_pend, g_s3_wifi_rec_pend, g_s3_rf_asleep, g_s3_wifi_rx_quiesced
+    movi    a4, \flag
+    l32i    a4, a4, 0
+    bnez    a4, 1f
+    .endr
+    movi    a4, g_s3_tx_pend_cnt
+    l32i    a4, a4, 0
+    beqz    a4, 1f
+    movi    a4, g_s3_tx_pend_tail
+    l32i    a4, a4, 0
+    bgeui   a4, S3_TX_PEND_CNT, 1f
+    movi    a5, g_s3_tx_pend_len
+    addx4   a4, a4, a5
+    l32i    a4, a4, 0
+    movi    a5, 0x000b0000            /* 6M OFDM, saved length in bits 15:0 */
+    sub     a4, a4, a5
+    addi    a4, a4, -1
+    bgeui   a4, 128, 1f
+    movi    a2, 1
+1:  retw.n
+    .size s3_wifi_short_pending, .-s3_wifi_short_pending
+
     .section .text._s3_wifi_tx_hw_now, "ax", @progbits
     .align 4
     .literal_position
@@ -1970,6 +1997,13 @@ _s3_wifi_tx_hw_now:
     movi    a7, 0x0B
     bne     a4, a7, 1f
     srli    a10, a3, 9                      /* conservative for 6M OFDM */
+    movi    a7, 128
+    bltu    a7, a3, 1f
+    movi    a7, g_s3_tdm_p0_len
+    beqz    a7, 1f
+    l32i    a7, a7, 0
+    bnei    a7, 1, 1f
+    movi    a10, -1                         /* only the short grant uses 1ms */
 1:  addi    a10, a10, 2
     s32i    a10, sp, 0                      /* preserve airtime across copy */
     callx8  a8

@@ -6,6 +6,8 @@
     .equ ROM_S3_COEX_TIMER_DISABLE, 0x40005BEC
     .equ ROM_S3_COEX_TIMER_ENABLE,  0x40005BF8
     .equ ROM_S3_COEX_TIMER_SET,     0x40005C04
+    .weak g_xt_irq_rwble_us
+    .weak s3_wifi_short_pending
     .weak mc_wifi_rt_coex_hint
     .weak g_s3_wifi_queue_stats
 
@@ -88,7 +90,38 @@ _s3_coex_grant:
     slli    a8, a3, 24
     or      a6, a6, a8
     bne     a7, a6, .Lgrant_fail
-    movi    a8, ROM_S3_COEX_TIMER_ENABLE
+    /* The IRQ may precede the poll tick by almost 1ms and START0
+     * may lag the grant tick by another 1ms. Trim an accelerated
+     * request before enabling it. Never convert a 2ms grant into
+     * an unchecked 1ms launch. Preserve the ROM's reserved bit. */
+    movi    a7, g_s3_tdm_p0_grace
+    l32i    a7, a7, 0
+    bnez    a7, 1f
+    movi    a7, 0x600350AC
+    l32i    a10, a7, 0
+    bnei    a2, 1, 2f
+    call8   _s3_short_on_time
+    beqz    a10, .Lgrant_done
+    j       1f
+2:  call8   _s3_coex_left_us
+    extui   a7, a6, 0, 16               /* duration <= 36000us */
+    bgeu    a10, a7, 1f
+    bltui   a2, 3, .Lgrant_done
+    addi    a7, a7, -1000
+    bltu    a10, a7, .Lgrant_done
+    l32i    a7, a5, 0
+    addi    a7, a7, -1000
+    s32i    a7, a5, 0
+    memw
+    l32i    a7, a5, 0
+    movi    a8, 0xDFFFFFFF
+    and     a7, a7, a8
+    addi    a6, a6, -1000
+    bne     a7, a6, .Lgrant_fail
+    movi    a7, g_s3_tdm_p0_len
+    addi    a2, a2, -1
+    s32i    a2, a7, 0
+1:  movi    a8, ROM_S3_COEX_TIMER_ENABLE
     movi    a10, 0
     callx8  a8
     memw
@@ -122,6 +155,262 @@ _s3_coex_grant:
     retw.n
     .size _s3_coex_grant, .-_s3_coex_grant
 
+/* Remaining microseconds before a 5ms early event. The shortest
+ * period (7.5ms) is the only one rounded to 7. Use the lower integer
+ * bound otherwise. Unsigned subtraction tolerates one clock wrap. */
+    .section .text._s3_coex_left_us, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_coex_left_us, @function
+_s3_coex_left_us:
+    entry   sp, 16
+    movi    a4, g_xt_irq_rwble_us
+    beqz    a4, 2f
+    l32i    a4, a4, 0
+    sub     a4, a2, a4
+    movi    a5, g_s3_conn_intv_ms
+    l32i    a5, a5, 0
+    bltui   a5, 7, 2f
+    addi    a6, a5, -5
+    movi    a7, 1000
+    mull    a6, a6, a7
+    bnei    a5, 7, 1f
+    movi    a6, 2500
+1:  bltu    a6, a4, 2f
+    sub     a2, a6, a4
+    retw.n
+2:  movi    a2, 0
+    retw.n
+    .size _s3_coex_left_us, .-_s3_coex_left_us
+
+/* Only the 1ms grant requires an advancing clock and 250us extra. */
+    .section .text._s3_short_on_time, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_short_on_time, @function
+_s3_short_on_time:
+    entry   sp, 32
+    movi    a4, g_xt_irq_rwble_us
+    beqz    a4, 2f
+    l32i    a4, a4, 0
+    beq     a2, a4, 2f
+    mov     a10, a2
+    call8   _s3_coex_left_us
+    movi    a4, 1250
+    bltu    a10, a4, 2f
+    movi    a2, 1
+    retw.n
+2:  movi    a2, 0
+    retw.n
+    .size _s3_short_on_time, .-_s3_short_on_time
+
+/* A connected receiver can contend for an idle RF path without issuing
+ * another timer request or suppressing a BLE packet. The WMAC and BLE
+ * PTI fields are independent. Both beacon priorities are below BLE 15.
+ * Call with IRQs masked, before TX or while TX is forbidden in phase 1. */
+    .weak mc_wifi_rt_coex_rx
+    .weak g_s3_wifi_rx_quiesced
+    .weak g_s3_rf_asleep
+    .section .bss.s3_coex, "aw", @nobits
+    .align 4
+g_s3_coex_shared: .space 4    /* bit 8 valid, three saved RX PTI nibbles */
+
+/* Return only the RX fields we borrowed. A channel reset or the MAC
+ * may have changed unrelated bits since the first passive request. */
+    .section .text._s3_coex_drop_rx, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_coex_drop_rx, @function
+_s3_coex_drop_rx:
+    entry   sp, 16
+    movi    a4, g_s3_coex_shared
+    l32i    a5, a4, 0
+    beqz    a5, 1f
+    movi    a6, 0x60035094
+    l32i    a7, a6, 0
+    movi    a8, 0xffff0fff
+    and     a7, a7, a8
+    movi    a8, 0xf000
+    and     a8, a8, a5
+    or      a7, a7, a8
+    s32i    a7, a6, 0
+    movi    a8, -16
+    movi    a6, 0x60035090
+    l32i    a7, a6, 0
+    and     a7, a7, a8
+    extui   a9, a5, 0, 4
+    or      a7, a7, a9
+    s32i    a7, a6, 0
+    movi    a6, 0x600332AC
+    l32i    a7, a6, 0
+    and     a7, a7, a8
+    extui   a9, a5, 4, 4
+    or      a7, a7, a9
+    s32i    a7, a6, 0
+    movi    a5, 0
+    s32i    a5, a4, 0
+    memw
+1:  retw.n
+    .size _s3_coex_drop_rx, .-_s3_coex_drop_rx
+
+    .section .text._s3_coex_link_rx, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_coex_link_rx, @function
+_s3_coex_link_rx:
+    entry   sp, 16
+    movi    a2, g_s3_coex_shared
+    l32i    a3, a2, 0
+    bnez    a3, 1f
+    movi    a4, 0x60035094
+    l32i    a3, a4, 0
+    movi    a5, 0xf000
+    and     a3, a3, a5
+    movi    a4, 0x60035090
+    l32i    a5, a4, 0
+    extui   a5, a5, 0, 4
+    or      a3, a3, a5
+    movi    a4, 0x600332AC
+    l32i    a5, a4, 0
+    extui   a5, a5, 0, 4
+    slli    a5, a5, 4
+    or      a3, a3, a5
+    movi    a5, 0x100
+    or      a3, a3, a5
+    s32i    a3, a2, 0
+1:
+    movi    a4, 0x6003115C
+    movi    a5, -1
+    s32i    a5, a4, 0
+    s32i    a5, a4, 4
+    movi    a4, 0x60031150
+    l32i    a5, a4, 0
+    movi    a6, -3
+    and     a5, a5, a6
+    movi    a6, 0xf1
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    /* hal_set_rx_beacon_pti uses [15:12] and [3:0] respectively.
+     * Keep the existing default RX and ACK fields intact. */
+    movi    a4, 0x60035094
+    l32i    a5, a4, 0
+    movi    a6, 0xffff0fff
+    and     a5, a5, a6
+    movi    a6, (WIFI_PTI_BEACON << 12)
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    movi    a4, 0x60035090
+    l32i    a5, a4, 0
+    movi    a6, -16
+    and     a5, a5, a6
+    movi    a7, WIFI_PTI_BEACON
+    or      a5, a5, a7
+    s32i    a5, a4, 0
+    movi    a4, 0x600332AC
+    l32i    a5, a4, 0
+    and     a5, a5, a6
+    movi    a7, WIFI_PTI_DATA
+    or      a5, a5, a7
+    s32i    a5, a4, 0
+    movi    a4, 0x60035084
+    l32i    a5, a4, 0
+    movi    a6, 3
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    movi    a4, 0x6002600C
+    l32i    a5, a4, 0
+    movi    a6, 2
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+    /* Remove the forced BLE reservations only after both clients
+     * have priorities. No FORCE bit, no TX permission on this path. */
+    movi    a4, 0x600350B0
+    movi    a6, 0x20ffffff
+    l32i    a5, a4, 0
+    and     a5, a5, a6
+    s32i    a5, a4, 0
+    movi    a4, 0x60035100
+    l32i    a5, a4, 0
+    and     a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+    retw.n
+    .size _s3_coex_link_rx, .-_s3_coex_link_rx
+
+/* Phase 1 remains a hard TX/retune gate. Never infer that a particular
+ * beacon arrived. Only allow the hardware to arbitrate for a connected STA and
+ * idle BLE link or advertiser. No network callback under mask. */
+    .section .text._s3_coex_idle_rx, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_coex_idle_rx, @function
+_s3_coex_idle_rx:
+    entry   sp, 32
+    movi    a4, g_s3_coex_phase
+    l32i    a4, a4, 0
+    beqz    a4, .Lrx_ret
+    movi    a4, g_s3_coex_shared
+    movi    a5, g_s3_wifi_up
+    beqz    a5, .Lrx_close
+    l32i    a5, a5, 0
+    beqz    a5, .Lrx_close
+    movi    a5, g_s3_hci_conn_valid
+    l32i    a5, a5, 0
+    bnez    a5, 2f
+    movi    a5, g_s3_ble_adv_active
+    l32i    a5, a5, 0
+    beqz    a5, .Lrx_close
+2:  movi    a8, mc_wifi_rt_coex_rx
+    beqz    a8, .Lrx_close
+    callx8  a8
+    beqz    a10, .Lrx_close
+    call8   s3_osi_int_disable
+    movi    a5, g_s3_coex_grants
+    l32i    a5, a5, 12
+    bnez    a5, .Lrx_off
+    .irp state, g_s3_coex_llcp_hold_ms, g_s3_coex_bt_boost_ms
+    movi    a5, \state
+    l32i    a5, a5, 0
+    bnez    a5, .Lrx_off
+    .endr
+    .irp state, g_s3_wifi_ch_pend, g_s3_wifi_rx_quiesced, g_s3_rf_asleep
+    movi    a5, \state
+    beqz    a5, 1f
+    l32i    a5, a5, 0
+    bnez    a5, .Lrx_off
+1:
+    .endr
+    movi    a5, g_xt_irq_rwble
+    l32i    a5, a5, 0
+    movi    a6, g_s3_tdm_irq_seen
+    l32i    a6, a6, 0
+    bne     a5, a6, .Lrx_off
+    movi    a5, 0x60033D08
+    memw
+    l32i    a5, a5, 0
+    movi    a6, 0xc0000000
+    bany    a5, a6, .Lrx_off
+    call8   _s3_et_is_active
+    bnez    a10, .Lrx_off
+    l32i    a5, a4, 0
+    bnez    a5, .Lrx_unlock
+    call8   _s3_coex_link_rx
+    j       .Lrx_unlock
+.Lrx_close:
+    l32i    a5, a4, 0
+    beqz    a5, .Lrx_ret
+    call8   s3_osi_int_disable
+.Lrx_off:
+    l32i    a5, a4, 0
+    beqz    a5, .Lrx_unlock
+    call8   s3_coex_route_bt
+.Lrx_unlock:
+    call8   s3_osi_int_restore
+.Lrx_ret:
+    retw.n
+    .size _s3_coex_idle_rx, .-_s3_coex_idle_rx
+
 /* All paths returning the radio to BLE must cancel a Wi-Fi request
  * before unmuting the controller. Caller holds the BLE interrupt mask. */
     .section .text.s3_coex_route_bt, "ax", @progbits
@@ -139,6 +428,7 @@ s3_coex_route_bt:
     callx8  a8
     memw
 1:
+    call8   _s3_coex_drop_rx
     movi    a4, 0x60035084
     l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
     movi    a4, 0x6002600C
@@ -198,7 +488,7 @@ s3_coex_wifi_lock:
      * TXQ0 may finish before the millisecond counter changes. */
     movi    a4, g_s3_tdm_p0_len
     l32i    a4, a4, 0
-    bgeui   a4, 5, .Llock_ok
+    bgeui   a4, 3, .Llock_ok
     movi    a4, g_s3_tdm_p0_grace
     l32i    a4, a4, 0
     bnez    a4, .Llock_ok
@@ -233,7 +523,7 @@ s3_coex_prepare_flash:
     beqz    a4, 9f
     movi    a4, g_s3_coex_phase
     l32i    a4, a4, 0
-    bnez    a4, 9f
+    bnez    a4, 2f
     movi    a4, g_s3_tdm_p0_len
     l32i    a4, a4, 0
     movi    a5, g_s3_tdm_p0_grace

@@ -141,6 +141,8 @@ g_xt_irq13_arg: .space 4
 g_xt_irq_cnt:   .space 4            /* Diagnostic: BLE IRQ count */
     .globl g_xt_irq_rwble
 g_xt_irq_rwble: .space 4
+    .globl g_xt_irq_rwble_us
+g_xt_irq_rwble_us: .space 4         /* COEX clock at the last IRQ 13 */
     .globl g_xt_irq_btbb
 g_xt_irq_btbb:  .space 4
 
@@ -339,6 +341,13 @@ _xt_irq_dispatch_c:
     movi    a5, g_xt_irq_cnt
     l32i    a6, a5, 0
     addi    a6, a6, 1
+    s32i    a6, a5, 0
+    /* Timestamp before publishing the count. The clock is also used
+     * by the S3 reservation timer and wraps independently of millis. */
+    movi    a5, 0x60035000
+    memw
+    l32i    a6, a5, 0
+    movi    a5, g_xt_irq_rwble_us
     s32i    a6, a5, 0
     movi    a5, g_xt_irq_rwble
     l32i    a6, a5, 0

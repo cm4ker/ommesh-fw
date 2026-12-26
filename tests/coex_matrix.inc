@@ -27,12 +27,20 @@ static const u32 requests[] = {2, 3, 4, 5, 6, 8, 9, 10, 11, 14};
 static u32 budget(u32 link, u32 age, u32 dwell, u32 mode, u32 pti, u32 synced, u32 *drain) {
     *drain = intervals[link] >= 25 && mode != BOOST ? 3 : 8;
     if (mode == HOLD || mode >= LATE_HOLD) return 0;
-    if (mode == BOOST) return dwell >= 160 ? 25 : 0;
     u32 period = intervals[link];
+    u32 since_irq = age == 9 ? 5000 : age == 8 ? 20 : age;
+    u32 recent = period >= 7 && since_irq < 2 * period + 8;
+    if (mode == BOOST) {
+        if (dwell < 160) return 0;
+        if (!recent) return 25;
+        if (period < since_irq + 9) return 0;
+        *drain = 1;
+        return period - since_irq > 32 ? 25 : period - since_irq - 7;
+    }
     if (synced == 2) {
-        if (dwell < 2 || dwell <= age || period < age + 6) return 0;
+        if (dwell < 2 || dwell <= age || period < age + 8) return 0;
         *drain = 0;
-        return period - age > 40 ? 36 : period - age - 4;
+        return period - age > 42 ? 36 : period - age - 6;
     }
     if (synced && (period - age < 29 || pti != WIFI_PTI_DATA)) {
         if (dwell < 2 || dwell <= age || period < age + 9) return 0;
@@ -41,6 +49,7 @@ static u32 budget(u32 link, u32 age, u32 dwell, u32 mode, u32 pti, u32 synced, u
         return period - age > limit + 7 ? limit : period - age - 7;
     }
     if (period < 25) {
+        if (recent) return 0;
         u32 minimum = link || pti == WIFI_PTI_DATA ? 39 : pti == WIFI_PTI_BEACON ? 15 : 25;
         return dwell >= minimum ? 28 : 0;
     }
@@ -96,7 +105,7 @@ static void run_case(u32 t, u32 link, u32 queued, u32 age, u32 dwell, u32 mode) 
         ++grants;
         CHECK_EQ(g_s3_tdm_p0_len, len, "reference budget");
         if (mode != BOOST && (synced || intervals[link] >= 25) && age != 9)
-            CHECK((age == 8 ? 20 : age) + g_s3_tdm_p0_len + drain + (synced == 2 ? 4 : synced ? 6 : 12) <= intervals[link], "BLE anchor guard");
+            CHECK((age == 8 ? 20 : age) + g_s3_tdm_p0_len + drain + (synced ? 6 : 12) <= intervals[link], "BLE anchor guard");
         CHECK_EQ(g_s3_tdm_p0_grace, drain, "drain");
         CHECK_EQ(TIMER0, 0xa0000000u | (pti << 24) | (1000u * len), "timer PTI/owner/force/duration");
         CHECK_EQ(START0, t * 1000u, "clock rollover");
@@ -107,10 +116,11 @@ static void run_case(u32 t, u32 link, u32 queued, u32 age, u32 dwell, u32 mode) 
     for (u32 a = 0; a < COUNT(arrivals); ++a) {
         u32 dt = arrivals[a];
         now = t + dt;
+        CLOCK = now * 1000u;
         g_s3_tdm_sample_ms = now; /* fresh polls, stale polls tested separately */
         u32 deadline = len;
         if (!drain && len) {
-            deadline = len > 4 ? len - 2 : queued ? 0 : 2;
+            deadline = len == 2 && queued ? 0 : len;
             if (deadline > 2)
                 CHECK(deadline + age + 6 <= intervals[link], "ordinary TX guard");
         } else if (len && drain >= 3 && dt < 2) {

@@ -524,6 +524,13 @@ u32 mc_wifi_rt_is_awake(void) {
  * part and bound the age before converting milliseconds to microseconds. */
 static u32 g_wifi_beacon_ms, g_wifi_beacon_period_us;
 
+/* A passive coexistence request is useful even after the last timing
+ * prediction expired. Never reopen RX for a sleeping or scanning STA. */
+u32 mc_wifi_rt_coex_rx(void) {
+    return mc_wifi_rt_is_awake() && g_wifi_mac.mode == WIFI_MODE_STA &&
+           g_wifi_mac.state == WIFI_ST_CONNECTED;
+}
+
 u32 mc_wifi_rt_coex_hint(u32 now_ms, u32 lookahead_ms) {
     if (!mc_wifi_rt_is_awake() || g_wifi_mac.mode != WIFI_MODE_STA) return WIFI_PTI_DATA;
     u32 state = g_wifi_mac.state;

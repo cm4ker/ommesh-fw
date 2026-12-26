@@ -26,7 +26,7 @@ extern u32 g_s3_hci_conn_valid, g_s3_conn_intv_ms, g_s3_coex_llcp_hold_ms;
 extern u32 g_s3_tdm_cadence;
 extern u32 g_s3_ble_adv_active;
 u32 g_esp_sim_flash_ptr = 1u;
-u32 g_xt_irq_rwble, g_s3_em_et[16 * 4];
+u32 g_xt_irq_rwble_us, g_xt_irq_rwble, g_s3_em_et[16 * 4];
 static u32 now, depth, inject_hold, irq_on_mask;
 static u32 busy_on_pulse, step_on_mask, step_on_hint, flash_step, flash_done;
 static u32 tunes, tuned_idx, lock_failures;
@@ -112,10 +112,25 @@ void s3_osi_int_restore(void) {
     }
 }
 u32 mc_wifi_rt_is_awake(void) { return 1u; }
+__attribute__((weak)) u32 mc_wifi_rt_coex_rx(void) {
+    CHECK_EQ(depth, 0, "RX query outside IRQ mask");
+    return hint == WIFI_PTI_DATA || hint == WIFI_PTI_BEACON;
+}
 void hal_serial_write(const u8 *buf, u32 len) {
     CHECK(len <= sizeof(serial), "diagnostic fits");
     memcpy(serial, buf, len);
 }
+
+/* An IRQ carries its own clock sample. Synthetic tick-only tests
+ * use the same sub-tick phase for the IRQ and the foreground. */
+extern u32 g_s3_tdm_irq_ms,g_s3_tdm_irq_seen;
+static u32 manual_irq_time;
+static void controller_poll(void) {
+    if (!manual_irq_time)
+        g_xt_irq_rwble_us = 1000u*(g_xt_irq_rwble==g_s3_tdm_irq_seen ? g_s3_tdm_irq_ms : now);
+    s3_ble_ctrl_poll();
+}
+#define s3_ble_ctrl_poll controller_poll
 
 static void poll(u32 ms, u32 phase) {
     now = ms;
@@ -844,52 +859,222 @@ static void test_et_without_irq(void) {
     t_pass("S3 immediate return on live BLE without IRQ, no READY overrun");
 }
 
+static u32 listening(void) {
+    return (REG(0x60035084u)&3)==3 && (REG(0x6002600Cu)&2) &&
+           (REG(0x60031150u)&0xf3)==0xf1 &&
+           REG(0x6003115cu)==0xffffffffu && REG(0x60031160u)==0xffffffffu &&
+           !(REG(0x600350b0u)&0xdf000000u) && !(REG(0x60035100u)&0xdf000000u) &&
+           (REG(0x60035094u)&0xf000u)==(WIFI_PTI_BEACON<<12) &&
+           (REG(0x60035090u)&15)==WIFI_PTI_BEACON &&
+           (REG(0x600332acu)&15)==WIFI_PTI_DATA;
+}
+
+static void test_adv_rx(void) {
+    u32 t = now+100;
+    s3_coex_force_bt();
+    g_s3_coex_last_us = t;
+    g_s3_hci_conn_valid = 0;
+    g_s3_ble_adv_active = 1;
+    hint = WIFI_PTI_BEACON;
+    poll(t,1);
+    CHECK(listening(),"idle advertiser accepts beacon priority");
+    CHECK_EQ(s3_coex_wifi_allowed(1),0,"advertising RX has no TX");
+    CHECK_EQ(TIMER0>>31,0,"advertising RX has no reservation");
+    ++g_xt_irq_rwble;
+    g_s3_em_et[60] = 8;
+    poll(t+1,1);
+    CHECK(!listening(),"advertiser keeps active last slot");
+    g_s3_em_et[60] = 0;
+    poll(t+2,1);
+    CHECK(listening(),"resume after advertising");
+    hint = WIFI_PTI_SCAN;
+    poll(t+3,1);
+    CHECK(!listening(),"no passive RX when scanning");
+    hint = WIFI_PTI_DATA;
+    g_s3_ble_adv_active = 0;
+    poll(t+4,1);
+    CHECK(!listening(),"passive path requires active BLE client");
+    t_pass("S3 advertising RX, event and scan isolation");
+}
+
+static void test_guard_rx(void) {
+    u32 t = now+100;
+    g_s3_hci_conn_valid=1; g_s3_ble_adv_active=0;
+    g_s3_conn_intv_ms=40;
+    hint=WIFI_PTI_DATA;
+    g_s3_tdm_cadence=0;
+    g_s3_coex_last_us=t-3;
+    s3_coex_force_bt();
+    REG(0x60035094u)=0x43f152c7;
+    REG(0x60035090u)=0x871232a3;
+    REG(0x600332acu)=0xaaabbc47;
+    poll(t-1,1);
+    for(u32 n=0;n<3;n++) event_ticks(t+40*n,40,1,24);
+    t+=120;
+    ++g_xt_irq_rwble;
+    g_s3_em_et[4]=8;
+    poll(t,1);
+    g_s3_em_et[4]=0;
+    poll(t+1,0);
+    CHECK(START0+(TIMER0&0xffffffu)<=1000u*(t+35),"timer clear at BLE -5ms");
+    CHECK(listening(),"linked grant leaves BLE unmuted");
+    for(u32 j=2;j<=34;++j)poll(t+j,j==34);
+    CHECK(listening(),"idle PTI receive in BLE reserve");
+    CHECK_EQ(s3_coex_wifi_allowed(2),0,"receive cannot start TX");
+    CHECK_EQ(TIMER0>>31,0,"no active Wi-Fi timer");
+    CHECK_EQ(hal_wifi_tx_raw(frame,64),0,"queue while listening");
+    CHECK_EQ(g_s3_tx_pend_cnt,1,"receive cannot drain TX");
+    g_s3_em_et[4]=16;
+    poll(t+35,1);
+    CHECK(!listening(),"early controller event owns radio");
+    CHECK_EQ(TXQ0&TX_BUSY,0,"early event blocks TX");
+    g_s3_em_et[4]=0;
+    poll(t+36,1);
+    CHECK(listening(),"restore RX after active event");
+    s3_coex_prepare_flash();
+    CHECK(!listening(),"flash excludes shared RX");
+    CHECK_EQ(REG(0x60035094u),0x43f152c7,"restore high RX nibble");
+    CHECK_EQ(REG(0x60035090u),0x871232a3,"restore beacon nibble");
+    CHECK_EQ(REG(0x600332acu),0xaaabbc47,"restore active RX and preserve ACK");
+    poll(t+37,1);
+    CHECK(listening(),"restart after flash");
+    g_s3_coex_llcp_hold_ms=t+39;
+    poll(t+38,1);
+    CHECK(!listening(),"LLCP excludes shared RX");
+    poll(t+39,1);
+    CHECK(listening(),"restart after LLCP");
+    ++g_xt_irq_rwble;
+    poll(t+40,0);
+    CHECK_EQ(g_s3_tx_pend_cnt,0,"dequeue only in transmit phase");
+    TXQ0=0;
+    s3_coex_force_bt();
+    CHECK(!listening(),"explicit BT ownership");
+    g_s3_conn_intv_ms=25;
+    t_pass("S3 reserve for early BLE, shared beacon RX, TX isolation and release");
+}
+
 static void test_dense_links(void) {
     u32 t = now + 5;
     g_s3_tdm_cadence = 0;
     poll(t - 1, 1);
     for (u32 n = 0; n < 3; ++n) event_ticks(t + 25*n, 25, 18, 0);
-    event_ticks(t + 75, 25, 18, 3);
-    CHECK_EQ(g_s3_tdm_p0_grace, 0, "drain inside the grant");
+    event_ticks(t + 75, 25, 18, 0);
+    CHECK(listening(), "late tail permits only RX");
     t += 100;
     hal_wifi_set_tx_rate(0);
     CHECK_EQ(hal_wifi_tx_raw(frame, 768), 0, "queue slow head");
     ++g_xt_irq_rwble;
     for (u32 j = 0; j < 25; ++j) {
         g_s3_em_et[4] = j < 11 ? 8 : 0;
-        poll(t + j, j < 11 || j >= 21);
+        poll(t + j, j < 11 || j >= 19);
         if (j == 11) {
-            CHECK_EQ(PLCP1, 772, "8ms slow head launched in 10ms window");
+            CHECK_EQ(g_s3_tdm_p0_grace, 0, "drain inside the grant");
+            CHECK_EQ(PLCP1, 772, "8ms slow head launched in 8ms window");
             CHECK_EQ(g_s3_tx_pend_cnt, 0, "slow head unblocks");
-            CHECK_EQ(s3_coex_wifi_allowed(9), 0, "protect RX tail");
+            CHECK_EQ(s3_coex_wifi_allowed(9), 0, "before the reserve");
         }
         if (j == 18) TXQ0 = 0;
         if (j == 19) CHECK_EQ(s3_coex_wifi_allowed(2), 0, "no rearm in RX tail");
     }
     t += 25;
     for (u32 n = 0; n < 3; ++n) event_ticks(t + 7*n, 7, 1, 0);
-    event_ticks(t + 21, 7, 1, 2);
+    event_ticks(t + 21, 7, 1, 0);
+    CHECK(listening(),"short link has RX but not two free TX ticks");
     t += 28;
+    for (u32 n = 0; n < 3; ++n) event_ticks(t + 10*n, 10, 2, 0);
+    t += 30;
     ++g_xt_irq_rwble;
     g_s3_em_et[4] = 8;
     poll(t, 1);
+    poll(t + 1, 1);
     g_s3_em_et[4] = 0;
-    poll(t + 1, 0);
+    poll(t + 2, 0);
     CHECK_EQ(s3_coex_wifi_allowed(2), 1, "one short launch");
     CHECK_EQ(s3_coex_wifi_allowed(3), 0, "no long launch");
     CHECK_EQ(hal_wifi_tx_raw(frame, 64), 0, "start shortest frame");
     CHECK_EQ(TXQ0 & TX_BUSY, TX_BUSY, "short frame armed");
     TXQ0 = 0; /* Radio can finish before the coarse clock advances. */
     CHECK_EQ(s3_coex_wifi_allowed(2), 0, "same tick does not replenish airtime");
-    poll(t + 2, 0);
+    poll(t + 3, 0);
     CHECK_EQ(s3_coex_wifi_allowed(2), 0, "no second launch");
     TXQ0 = 0;
-    poll(t + 3, 1);
+    poll(t + 4, 1);
     poll(t + 6, 1); /* slow poll */
-    event_ticks(t + 7, 7, 1, 0);
+    event_ticks(t + 10, 10, 2, 0);
     g_s3_conn_intv_ms = 25;
     g_s3_tdm_cadence = 0;
-    t_pass("S3 four anchors, 25ms busy tails, short frames at 7.5ms");
+    t_pass("S3 four anchors, 25ms busy tails, RX at 7.5ms, one short TX at 10ms");
+}
+
+static void test_skew(void) {
+    u32 t = now+100;
+    extern u32 g_s3_tdm_sample_ms;
+    g_s3_conn_intv_ms=40;
+    manual_irq_time=1;
+    s3_coex_force_bt();
+    for(u32 n=0;n<3;n++,t+=80) {
+        g_s3_tdm_irq_ms=t;
+        g_s3_tdm_irq_seen=++g_xt_irq_rwble;
+        g_xt_irq_rwble_us=1000u*t-750;
+        g_s3_coex_last_us=t-2;
+        g_s3_tdm_cadence=0u-(8192+40);
+        now=t+(n==2?32:1);
+        g_s3_tdm_sample_ms=now-1;
+        CLOCK=1000u*now+250u+!!n;
+        s3_ble_ctrl_poll();
+        CHECK_EQ(depth,0,"balanced after skew");
+        if(n==2) {
+            CHECK_EQ(g_s3_coex_phase,1,"no shortened two-tick TX");
+            CHECK_EQ(TIMER0>>31,0,"late timer never enabled");
+        } else {
+            CHECK_EQ(g_s3_tdm_p0_len,33-n,"shorten before enabling");
+            CHECK_EQ(TIMER0&0xffffff,1000u*(33-n),"ROM length follows budget");
+            CHECK(START0-g_xt_irq_rwble_us+(TIMER0&0xffffff)<=35000,"combined offsets");
+            CHECK(s3_coex_wifi_allowed(33-n),"fits at START0");
+            ++CLOCK;
+            CHECK_EQ(s3_coex_wifi_allowed(33-n),n,"check again at commit");
+        }
+        s3_coex_force_bt();
+    }
+    manual_irq_time=g_s3_tdm_cadence=0;
+    g_s3_conn_intv_ms=25;
+    t_pass("S3 independent IRQ, grant and TX clock offsets");
+}
+
+static void test_short_ofdm(void) {
+    u32 t=now+5;
+    g_s3_conn_intv_ms=7;
+    g_s3_coex_last_us=t-4;
+    g_s3_tdm_cadence=0;
+    poll(t-1,1);
+    for(u32 j=0;j<3;j++) event_ticks(t+7*j,7,1,0);
+    t+=21;
+    hal_wifi_set_tx_rate(11);
+    CHECK_EQ(hal_wifi_tx_raw(frame,128),0,"queue one fast frame");
+    hal_wifi_set_tx_rate(0);
+    /* At 1251us the head must remain queued. Use a fresh IRQ for retry. */
+    manual_irq_time=1;
+    g_xt_irq_rwble_us=1000u*(t+1)-1251;
+    event_ticks(t,7,1,0);
+    CHECK_EQ(g_s3_tx_pend_cnt,1,"too late for a 1ms launch");
+    t+=7;
+    ++g_xt_irq_rwble;
+    g_xt_irq_rwble_us=1000u*(t+1)-1250;
+    g_s3_em_et[4]=8;
+    poll(t,1);
+    g_s3_em_et[4]=0;
+    poll(t+1,0);
+    CHECK_EQ(TIMER0&0xffffff,1000,"single tick");
+    CHECK_EQ(g_s3_tx_pend_cnt,0,"dequeue only on time");
+    CHECK_EQ(TXQ0&TX_BUSY,TX_BUSY,"short OFDM armed");
+    CHECK_EQ(PLCP1,0xb084,"128B saved OFDM rate");
+    TXQ0=0;
+    CHECK(!s3_coex_wifi_allowed(1),"no same-tick reuse");
+    poll(t+2,1);
+    g_s3_conn_intv_ms=25;
+    g_s3_tdm_cadence=0;
+    manual_irq_time=0;
+    t_pass("S3 7.5ms OFDM deadline, saved rate and delayed retry");
 }
 
 static void test_revalidate(void) {
@@ -924,7 +1109,7 @@ static void test_long_link(void) {
         for (u32 j = 0; j < 100; ++j) {
             g_s3_em_et[4] = j == 0 ? 8 : 0;
             u32 wifi = n < 3 ? (j >= 1 && j < 29) :
-                (j >= 1 && j < 37) || (j >= 39 && j < 75) || (j >= 77 && j < 96);
+                (j >= 1 && j < 37) || (j >= 39 && j < 75) || (j >= 77 && j < 94);
             poll(t + 100*n + j, !wifi);
         }
     }
@@ -938,7 +1123,7 @@ static void test_long_link(void) {
     ++g_xt_irq_rwble;
     for (u32 j = 0; j < 100; ++j) {
         g_s3_em_et[4] = j == 0 ? 8 : 0;
-        u32 wifi = (j >= 1 && j < 29) || (j >= 31 && j < 67) || (j >= 69 && j < 96);
+        u32 wifi = (j >= 1 && j < 29) || (j >= 31 && j < 67) || (j >= 69 && j < 94);
         poll(t + j, !wifi);
     }
     predict_break = 0;
@@ -1000,7 +1185,11 @@ void test_main(void) {
     test_final_gate();
     test_pll_clock_and_flash();
     test_et_without_irq();
+    test_adv_rx();
+    test_guard_rx();
     test_dense_links();
+    test_skew();
+    test_short_ofdm();
     test_revalidate();
     test_long_link();
 #ifndef COEX_ROM_ELF

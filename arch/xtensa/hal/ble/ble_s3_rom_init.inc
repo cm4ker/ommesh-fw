@@ -1493,6 +1493,7 @@ s3_ble_ctrl_start:
     movi    a4, g_s3_tdm_irq_ms;                   s32i a5, a4, 0
     movi    a4, g_s3_tdm_cadence;                  s32i a5, a4, 0
     movi    a4, g_s3_tdm_p0_len;                   s32i a5, a4, 0
+    movi    a4, g_s3_coex_shared;                  s32i a5, a4, 0
     movi    a4, g_s3_tdm_sleep_ms;                 s32i a5, a4, 0
     /* If Wi-Fi was already up before BLE started (e.g. watchdog BLE restart),
      * schedule a channel/AGC re-arm on the very first Phase 0 Wi-Fi window
@@ -1521,6 +1522,7 @@ s3_ble_ctrl_stop:
     call8   s3_intc_disable
     call8   s3_rwble_hw_disable
     movi    a4, g_s3_ble_running;    movi a5, 0; s32i a5, a4, 0
+    call8   _s3_coex_drop_rx
     movi    a4, g_s3_ble_adv_active;             s32i a5, a4, 0
     movi    a4, g_s3_coex_phase;                 s32i a5, a4, 0
     movi    a4, g_s3_coex_llcp_hold_ms;          s32i a5, a4, 0
@@ -1669,10 +1671,18 @@ s3_coex_wifi_allowed:
     movi    a6, g_s3_tdm_p0_grace
     l32i    a6, a6, 0
     bnez    a6, .Ltx_external_drain
-    /* Leave two ticks for RX or an unusually long TX. A 2..4ms
-     * window admits only one two-tick operation at its first tick. */
-    bltui   a5, 2, .Ltx_wait
-    movi    a6, g_s3_tdm_cadence
+    /* The timer already excludes the entire reserve. A two-tick
+     * window admits at most one launch, even within the same tick. */
+    bnei    a5, 1, 1f
+    movi    a6, 0x600350AC
+    memw
+    l32i    a7, a6, 0
+    movi    a6, 0x60035000
+    memw
+    l32i    a6, a6, 0
+    sub     a6, a6, a7
+    bgeui   a6, 64, .Ltx_wait               /* recheck after copying */
+1:  movi    a6, g_s3_tdm_cadence
     l32i    a6, a6, 0
     beqz    a6, .Ltx_wait
     movi    a6, g_s3_tdm_sample_ms
@@ -1682,10 +1692,20 @@ s3_coex_wifi_allowed:
     movi    a6, g_s3_coex_skip_pend
     l32i    a6, a6, 0
     bbsi    a6, 1, .Ltx_wait
-    addi    a5, a5, -2
-    movi    a6, 2
-    max     a5, a5, a6
-    j       .Ltx_check
+    beqi    a5, 1, .Ltx_check
+    /* Recheck the end of the actual operation after the frame copy.
+     * Its start may be later in the tick than the reservation was. */
+    bgeu    a4, a5, .Ltx_wait
+    sub     a5, a5, a4
+    bltu    a5, a2, .Ltx_wait
+    movi    a6, 0x60035000
+    memw
+    l32i    a10, a6, 0
+    call8   _s3_coex_left_us
+    movi    a6, 1000
+    mull    a6, a2, a6
+    bltu    a10, a6, .Ltx_wait
+    j       .Ltx_allow
 .Ltx_external_drain:
     blti    a5, 10, .Ltx_check
     bltui   a6, 3, .Ltx_check               /* borrowed time cannot be spent twice */
@@ -1711,7 +1731,7 @@ s3_ble_ctrl_poll:
     entry   sp, 32
     movi    a4, g_s3_ble_running
     l32i    a5, a4, 0
-    beqz    a5, .Ltdm_done
+    beqz    a5, .Ltdm_return
 
     /* 1. Run up to 8 cooperative Mask ROM RWIP schedule iterations FIRST so any
      *    arriving LLCP instant/enc PDUs or GATT/CCCD updates arm/clear coex holds
@@ -1738,7 +1758,7 @@ s3_ble_ctrl_poll:
      *   - Wi-Fi ON  (g_s3_wifi_up != 0):
      *     * Linked: allow 12ms after drain, or 6ms for a confirmed
      *       narrow/urgent slot. After four anchors split TX and RX
-     *       deadlines, leaving >=4ms before the projected BLE event.
+     *       deadlines, leaving >=6ms before the projected BLE event.
      *     * Advertising: priority-dependent dwell. Unsynced short link: 39/28ms.
      *     * GATT discovery boost (up to 3.5s on LE Connection Complete, cleared early on CCCD):
      *       160ms BLE / 25ms Wi-Fi.
@@ -1789,7 +1809,7 @@ s3_ble_ctrl_poll:
     /* The counter change already invalidates every Wi-Fi commit. */
 .Ltdm_revoke:
     call8   s3_coex_force_bt
-    j       .Ltdm_done
+    j       .Ltdm_return
 2:  sub     a12, a10, a12                   /* IRQ counter wraps */
     bgeui   a3, 2, 3f
     mov     a14, a5
@@ -1934,7 +1954,7 @@ s3_ble_ctrl_poll:
     /* Returning the radio does not retune the PLL. Never extend the
      * Wi-Fi mute past the TX deadline just because BLE needs the RF. */
     call8   s3_osi_int_disable
-    /* Enter Phase 1 atomically: drop Wi-Fi coex/PHY & force BT arbiter BEFORE unmuting RWBLE! */
+    /* Drop TX permission before canceling the timer. */
     movi    a4, g_s3_llcp_txq_wait_ms
     movi    a9, 0
     s32i    a9, a4, 0
@@ -1967,8 +1987,18 @@ s3_ble_ctrl_poll:
     movi    a8, g_s3_coex_sw_info
     s32i    a9, a8, 0
 6:
-    call8   s3_coex_route_bt
-    call8   s3_osi_int_restore
+    /* Do not break an in-progress beacon RX when only the TX
+     * reservation ends. BLE was already enabled throughout the grant. */
+    movi    a8, g_s3_coex_shared
+    l32i    a8, a8, 0
+    beqz    a8, 7f
+    movi    a8, ROM_S3_COEX_TIMER_DISABLE
+    movi    a10, 0
+    callx8  a8
+    memw
+    j       8f
+7:  call8   s3_coex_route_bt
+8:  call8   s3_osi_int_restore
     j       .Ltdm_done
 
 .Ltdm_in_bt:
@@ -2035,20 +2065,22 @@ s3_ble_ctrl_poll:
     bnez    a10, .Ltdm_unlocked
     srli    a12, a12, 12
     bgeui   a12, 2, .Ltdm_link
-    bltui   a3, 10, .Ltdm_bt_fixed
+    bltui   a3, 10, .Ltdm_short_wait
     movi    a12, 1
     j       .Ltdm_link
 .Ltdm_unlocked:
     movi    a10, 25
     bgeu    a3, a10, .Ltdm_conservative
-    bltui   a3, 10, .Ltdm_bt_fixed
-    /* At 20..24ms a late first event can put the second event beyond
-     * the 39ms fallback. Give a candidate one bounded chance to sync. */
-    neg     a12, a12
-    bne     a12, a3, .Ltdm_bt_fixed
-    add     a10, a3, a3
-    addi    a10, a10, 8
-    bltu    a9, a10, .Ltdm_bt_stay
+    bltui   a3, 7, .Ltdm_bt_fixed
+.Ltdm_short_wait:
+    /* A long BLE dwell does not make an unsynchronised link safe.
+     * Measure the fallback timeout from its latest observed IRQ. */
+    movi    a10, g_s3_tdm_irq_ms
+    l32i    a10, a10, 0
+    sub     a10, a5, a10
+    add     a11, a3, a3
+    addi    a11, a11, 8
+    bltu    a10, a11, .Ltdm_bt_stay
     j       .Ltdm_bt_fixed
 .Ltdm_conservative:
     movi    a12, 0
@@ -2069,18 +2101,32 @@ s3_ble_ctrl_poll:
     bltui   a11, 10, .Ltdm_bt_stay
 .Ltdm_first_slot:
     bltui   a12, 2, .Ltdm_normal_slot
-    /* Four consecutive anchors. Reserve four ticks for BLE. Drain
-     * inside the grant, keeping the final two ticks for RX/completion
-     * except when a single short frame is all that fits. */
-    addi    a11, a11, -4
-    blti    a11, 2, .Ltdm_bt_stay
+    /* Reserve 5ms for an early event and a tick for quantisation.
+     * Opportunistic RX does not require extending the timer. */
+    addi    a11, a11, -6
+    bltz    a11, .Ltdm_bt_stay
+    bgeui   a11, 2, 1f
+    /* An integer-only estimate cannot fit two ticks. A short queued
+     * OFDM frame can still fit if the IRQ timestamp confirms it. */
+    movi    a8, s3_wifi_short_pending
+    beqz    a8, .Ltdm_bt_stay
+    callx8  a8
+    beqz    a10, .Ltdm_bt_stay
+    movi    a8, 0x60035000
+    memw
+    l32i    a10, a8, 0
+    call8   _s3_short_on_time
+    beqz    a10, .Ltdm_bt_stay
+    movi    a2, 1
     movi    a3, 0
+    j       .Ltdm_bt_check_slot
+1:  movi    a3, 0
     mov     a2, a11
     movi    a12, 36
     bgeu    a12, a2, .Ltdm_bt_check_slot
     mov     a2, a12
     /* If the 2ms handback would obscure a predicted AP beacon,
-     * move it eight ticks earlier. At least 41ms are available, so
+     * move it eight ticks earlier. At least 43ms are available, so
      * the 28+2 split still allows a second grant before the guard. */
     movi    a8, mc_wifi_rt_coex_hint
     beqz    a8, .Ltdm_bt_check_slot
@@ -2182,9 +2228,32 @@ s3_ble_ctrl_poll:
     /* GATT discovery boost: 160ms Phase 1 / 25ms Phase 0 */
     movi    a10, 160
     bltu    a9, a10, .Ltdm_bt_stay
+    movi    a4, WIFI_PTI_DATA
+    movi    a10, g_s3_hci_conn_valid
+    l32i    a10, a10, 0
+    beqz    a10, .Ltdm_boost_fixed
+    movi    a10, g_s3_conn_intv_ms
+    l32i    a10, a10, 0
+    bltui   a10, 7, .Ltdm_boost_fixed
+    /* GATT can delay a grant, but must not carry a fixed 25ms
+     * request over an observed anchor. Keep the 6+1ms reserve. */
+    movi    a11, g_s3_tdm_irq_ms
+    l32i    a11, a11, 0
+    sub     a11, a5, a11
+    add     a12, a10, a10
+    addi    a12, a12, 8
+    bgeu    a11, a12, .Ltdm_boost_fixed
+    bgeu    a11, a10, .Ltdm_bt_stay
+    sub     a10, a10, a11
+    addi    a10, a10, -7
+    blti    a10, 2, .Ltdm_bt_stay
+    movi    a2, 25
+    min     a2, a2, a10
+    movi    a3, 1
+    j       .Ltdm_bt_check_slot
+.Ltdm_boost_fixed:
     movi    a2, 25
     movi    a3, 8
-    movi    a4, WIFI_PTI_DATA
     j       .Ltdm_bt_exp
 .Ltdm_bt_stay:
     movi    a8, g_s3_coex_et_wait_ms
@@ -2278,7 +2347,7 @@ s3_ble_ctrl_poll:
     movi    a8, g_s3_tdm_p0_grace
     s32i    a3, a8, 0
     mov     a3, a4                           /* keep PTI across routing writes */
-    /* Enter Phase 0 atomically (Pristine Wi-Fi window — mute BLE TX via PTI=0 + WLCOEX=1!) */
+    /* Publish the new reservation atomically. Keep BLE enabled on accelerated grants. */
     movi    a8, g_s3_coex_et_wait_ms
     movi    a9, 0
     s32i    a9, a8, 0
@@ -2309,6 +2378,15 @@ s3_ble_ctrl_poll:
     movi    a8, g_s3_coex_sw_info
     s32i    a9, a8, 0
 7:
+    /* At a confirmed cadence the timer controls Wi-Fi priority, not
+     * the BLE mute. Even if the foreground stalls, BLE keeps PTI 15. */
+    movi    a4, g_s3_tdm_p0_grace
+    l32i    a4, a4, 0
+    bnez    a4, 8f
+    call8   _s3_coex_link_rx
+    j       9f
+8:  call8   _s3_coex_drop_rx
+    movi    a9, 0
     movi    a4, 0x6003115C; movi a9, 0; s32i a9, a4, 0
     movi    a4, 0x60031160;             s32i a9, a4, 0
     movi    a4, 0x60031150
@@ -2322,10 +2400,19 @@ s3_ble_ctrl_poll:
     movi    a4, 0x6002600C
     l32i    a9, a4, 0; movi a10, 2; or a9, a9, a10; s32i a9, a4, 0
     memw
-    mov     a10, a2
+9:  mov     a10, a2
     mov     a11, a3
     call8   _s3_coex_grant
+    movi    a8, g_s3_tdm_p0_grace
+    l32i    a8, a8, 0
+    bnez    a8, 1f
+    movi    a8, 0x600350A8
+    memw
+    l32i    a8, a8, 0
+    bltz    a8, 1f
     call8   s3_osi_int_restore
+    j       .Ltdm_revoke
+1:  call8   s3_osi_int_restore
     /* Never service an accelerated grant whose timer failed to arm. */
     movi    a8, g_s3_tdm_p0_grace
     l32i    a8, a8, 0
@@ -2335,7 +2422,7 @@ s3_ble_ctrl_poll:
     bnez    a8, .Ltdm_revoke
 
 .Ltdm_p0_service:
-    /* RF-2 + RF-3: Inside Phase 0 (BLE muted, Wi-Fi owns RF), apply any deferred
+    /* RF-2 + RF-3: Inside the Wi-Fi reservation, apply any deferred
      * Wi-Fi channel switch FIRST, then flush any deferred Wi-Fi TX frame! */
     movi    a4, g_s3_wifi_ch_pend
     beqz    a4, 3f
@@ -2374,6 +2461,8 @@ s3_ble_ctrl_poll:
     call8   s3_osi_int_restore
 
 .Ltdm_done:
+    call8   _s3_coex_idle_rx
+.Ltdm_return:
     retw.n
     .size s3_ble_ctrl_poll, .-s3_ble_ctrl_poll
 
@@ -2394,7 +2483,15 @@ s3_coex_force_bt:
     beqz    a4, 9f
     movi    a4, g_s3_coex_phase
     l32i    a5, a4, 0
-    bnez    a5, 9f                          /* already Phase 1 (or Wi-Fi off) */
+    beqz    a5, 3f
+    movi    a4, g_s3_coex_shared
+    l32i    a5, a4, 0
+    beqz    a5, 9f
+    call8   s3_osi_int_disable
+    call8   s3_coex_route_bt
+    call8   s3_osi_int_restore
+    retw.n
+3:
     call8   s3_osi_int_disable
     call8   hal_millis
     mov     a5, a10
