@@ -204,6 +204,8 @@ def _run_one_qemu_suite(name: str, arch: str, srcs):
     out_elf = ROOT / "build" / "verify_all" / name / f"{name}.elf"
     try:
         defines = ["MC_HAS_WIFI=0", "MC_HAS_SW_BLE=0"] if name in ("arm-flashops-error", "arm-comp-clock") else None
+        if name == "xtensa-console-api":
+            defines = ["MC_CPU_FREQ_TEST=1"]
         toolchain.build_qemu_elf(arch, srcs, out_elf, defines=defines)
     except SystemExit as exc:
         dt = time.monotonic() - t0
@@ -268,6 +270,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             ]),
             ("console-api", f"{arch}-console-api", arch, [
                 *crypto, *core, *proto_no_ui, *ota, *net, radio,
+                *(["src/hal/cpu_freq_s3.c"] if arch == "xtensa" else []),
                 *crt, "tests/mock_hal.c", "tests/test_console_api.c",
             ]),
             ("ui-ota", f"{arch}-ui-ota", arch, [*xt_div, *proto_ui, *crt, "tests/test_ui_ota.c"]),

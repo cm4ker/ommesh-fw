@@ -11,6 +11,7 @@
  * ============================================================================ */
 #include "test_harness.h"
 #include "mc_noise_floor.h"
+#include "mc_cpu_freq.h"
 
 /* Core & Proto prototypes */
 extern void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
@@ -154,6 +155,7 @@ extern void mc_stats_set_noise_floor(i16 nf_dbm);
 
 /* Shared CLI globals */
 extern u32 g_rptr_cli_sender_ts;
+extern u8  g_rptr_cli_non_serial;
 extern u8  g_rptr_admin_acl[];
 extern u32 g_rptr_admin_cnt;
 extern u8  g_rptr_owner_info[];
@@ -1164,9 +1166,239 @@ static void test_sec10_sensors(void) {
 /* ============================================================================
  * 11. Power Saving, Hardware & Power Management
  * ============================================================================ */
+#ifdef MC_CPU_FREQ_TEST
+volatile u32 cpu_test_sys, cpu_test_per, cpu_test_ldo, cpu_test_efuse[8];
+volatile u32 cpu_test_hop, cpu_test_busy;
+volatile u32 cpu_test_reset, cpu_test_request;
+u32 cpu_test_ticks, cpu_test_trim[7], cpu_test_stuck;
+void hal_cpu_set_xtal40(void) { cpu_test_sys = 0u; cpu_test_ticks = 40u; }
+void hal_cpu_set_pll80(void) { cpu_test_sys = 1024u; cpu_test_per &= ~3u; cpu_test_ticks = 80u; }
+
+static void test_cpu_admin_packet(void) {
+    extern u32 mc_ed25519_key_exchange(const u8 *, const u8 *, u8 *);
+    extern u32 mc_encrypt_then_mac(const u8 *, u8 *, const u8 *, u32);
+    extern u32 mc_repeater_acl_upsert(const u8 *, u8, u32);
+    const u8 *peer = t_node_c + NODE_OFF_PUB_KEY;
+    u8 secret[32], plain[32] = {0}, saved[40];
+    ALIGN4 u8 pkt[PKT_STRUCT_SIZE] = {0}, reply[PKT_STRUCT_SIZE];
+    u32 cnt = g_rptr_admin_cnt, ts = rd_le32(t_node_r + NODE_OFF_LAST_ADMIN_TS);
+    memcpy(saved, g_rptr_admin_acl, sizeof(saved));
+    g_rptr_admin_cnt = 0u;
+    expect_cond("CPU: LoRa test peer", mc_ed25519_key_exchange(t_node_c + NODE_OFF_PRV_KEY,
+                t_node_r + NODE_OFF_PUB_KEY, secret), "ok");
+    wr_le32(plain, rd_le32(t_node_r + NODE_OFF_RTC_SEC) + 1u);
+    plain[4] = MC_TXT_TYPE_CLI_COMMAND << 2;
+    static const char cmd[] = "set cpu.freq 160";
+    memcpy(plain + 5, cmd, sizeof(cmd));
+    pkt[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT;
+    pkt[PKT_OFF_PAYLOAD] = t_node_r[NODE_OFF_PUB_KEY];
+    pkt[PKT_OFF_PAYLOAD + 1] = peer[0];
+    u32 len = mc_encrypt_then_mac(secret, pkt + PKT_OFF_PAYLOAD + 2, plain, 5u + sizeof(cmd));
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, (u16)(2u + len));
+    mc_repeater_acl_upsert(peer, PERM_ACL_GUEST, 0u);
+    expect_cond("CPU: LoRa guest denied", !mc_repeater_rx_admin_pkt(t_node_r, pkt, reply, NULL) &&
+                !mc_cpu_freq_mode(), "denied");
+    mc_repeater_acl_upsert(peer, PERM_ACL_RO, 0u);
+    expect_cond("CPU: LoRa read-only denied", !mc_repeater_rx_admin_pkt(t_node_r, pkt, reply, NULL) &&
+                !mc_cpu_freq_mode(), "denied");
+    mc_repeater_acl_upsert(peer, PERM_ACL_ADMIN, 0u);
+    expect_cond("CPU: LoRa admin accepted", mc_repeater_rx_admin_pkt(t_node_r, pkt, reply, NULL) &&
+                mc_cpu_freq_mode() == 160u && cpu_test_ticks == 160u, "160");
+    rptr_cmd("set cpu.freq auto");
+    expect_cond("CPU: LoRa retry cannot undo fallback", mc_repeater_rx_admin_pkt(t_node_r, pkt, reply, NULL) &&
+                !mc_cpu_freq_mode(), "auto");
+    memcpy(g_rptr_admin_acl, saved, sizeof(saved));
+    g_rptr_admin_cnt = cnt;
+    wr_le32(t_node_r + NODE_OFF_LAST_ADMIN_TS, ts);
+}
+
+static void test_cpu_trim_recovery(void) {
+    static const char *const lower[] = {"set cpu.freq 80", "set cpu.freq 160", "set cpu.freq auto"};
+    for (u32 awake = 0u; awake < 2u; ++awake) {
+        hal_cpu_wifi_clock(awake);
+        for (u32 reg = 4u; reg <= 6u; reg += 2u) {
+            for (u32 i = 0u; i < sizeof(lower) / sizeof(lower[0]); ++i) {
+                u32 n = rptr_cmd("set cpu.freq 240");
+                expect_cond("CPU: start at high bias", str_eq_n(t_resp, n, "OK") &&
+                            cpu_test_ticks == 240u && cpu_test_trim[reg] == 28u, "240");
+                cpu_test_stuck = reg; /* one of RTC/DIG ignores the restore write */
+                n = rptr_cmd(lower[i]);
+                expect_cond("CPU: partial restore reports error and drops to auto",
+                            str_pfx_n(t_resp, n, "Error:") && !mc_cpu_freq_mode() &&
+                            hal_cpu_freq_get() == (awake ? 80u : 40u) &&
+                            cpu_test_trim[reg] == 28u, "auto");
+                cpu_test_stuck = 0u;
+                mc_cpu_freq_guard(250);
+                expect_cond("CPU: guard recovers trim without raising clock",
+                            cpu_test_trim[4] == 26u && cpu_test_trim[6] == 27u &&
+                            cpu_test_ticks == (awake ? 80u : 40u) && !mc_cpu_freq_mode(), "normal");
+            }
+        }
+    }
+    hal_cpu_wifi_clock(0u);
+}
+
+static void test_cpu_recovery(void) {
+    rptr_cmd("set cpu.freq 160");
+    mc_cpu_freq_prepare_reboot();
+    u32 request = cpu_test_request;
+    cpu_test_reset = 3u;
+    hal_cpu_set_xtal40();
+    mc_cpu_freq_boot(250);
+    expect_cond("CPU: clean reboot restores 160 once", mc_cpu_freq_mode() == 160u &&
+                cpu_test_ticks == 160u && cpu_test_request == 0u, "160");
+    hal_cpu_set_xtal40();
+    mc_cpu_freq_boot(250);
+    expect_cond("CPU: exception after restore cannot loop", !mc_cpu_freq_mode() &&
+                cpu_test_ticks == 40u, "auto");
+    static const u8 resets[] = {0, 1, 5, 7, 8, 9, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23};
+    for (u32 i = 0; i < sizeof(resets); ++i) {
+        cpu_test_request = request;
+        cpu_test_reset = resets[i];
+        mc_cpu_freq_boot(250);
+        expect_cond("CPU: unplanned reset drops even a stale request", !mc_cpu_freq_mode() &&
+                    !cpu_test_request && cpu_test_ticks == 40u, "auto");
+    }
+    cpu_test_reset = 3u;
+    cpu_test_request = request ^ (1u << 10);
+    mc_cpu_freq_boot(250);
+    expect_cond("CPU: corrupt reboot record", !mc_cpu_freq_mode() && !cpu_test_request, "auto");
+    cpu_test_request = request;
+    mc_cpu_freq_boot(750);
+    expect_cond("CPU: hot reboot drops request", !mc_cpu_freq_mode() && !cpu_test_request, "auto");
+    rptr_cmd("set cpu.freq 240");
+    mc_cpu_freq_prepare_reboot();
+    rptr_cmd("set cpu.freq auto");
+    cpu_test_per &= ~4u;
+    mc_cpu_freq_boot(250);
+    expect_cond("CPU: rejected restore cannot recur", !mc_cpu_freq_mode() &&
+                !cpu_test_request && cpu_test_ticks == 40u, "auto");
+    cpu_test_per |= 4u;
+    hal_cpu_wifi_clock(1u);
+    rptr_cmd("set cpu.freq 240");
+    expect_cond("CPU: normal below limit", !mc_cpu_freq_guard(749) && cpu_test_ticks == 240u, "240");
+    expect_cond("CPU: heat restores awake Wi-Fi clock", mc_cpu_freq_guard(750) &&
+                !mc_cpu_freq_mode() && cpu_test_ticks == 80u && cpu_test_trim[6] == 27u, "80");
+    expect_cond("CPU: no automatic retry after cooling", !mc_cpu_freq_guard(250) &&
+                !mc_cpu_freq_mode() && cpu_test_ticks == 80u, "auto");
+    rptr_cmd("set cpu.freq 240");
+    cpu_test_busy = 1u << 31;
+    expect_cond("CPU: busy BLE bus cannot block thermal fallback", mc_cpu_freq_guard(750) &&
+                !mc_cpu_freq_mode() && cpu_test_ticks == 80u, "80");
+    cpu_test_busy = 0u;
+    expect_cond("CPU: deferred regulator restore", !mc_cpu_freq_guard(250) &&
+                cpu_test_trim[6] == 27u && cpu_test_hop == 1u, "normal");
+    hal_cpu_wifi_clock(0u);
+    rptr_cmd("set cpu.freq 160");
+    expect_cond("CPU: invalid sensor cancels override", mc_cpu_freq_guard(MC_TEMP_INVALID) &&
+                !mc_cpu_freq_mode() && cpu_test_ticks == 40u, "auto");
+    rptr_cmd("set cpu.freq 160");
+    cpu_test_per |= 2u;  /* corrupt the divider */
+    expect_cond("CPU: unreadable divider forces XTAL", mc_cpu_freq_guard(250) &&
+                !mc_cpu_freq_mode() && hal_cpu_freq_get() == 40u, "auto");
+    cpu_test_per = 4u;
+    t_node_r[NODE_OFF_TEMP_VALID] = 0u;
+    u32 n = rptr_cmd("set cpu.freq 160");
+    expect_pfx("CPU: no fixed mode with invalid sensor", t_resp, n, "Error:");
+}
+#endif
+
+static void test_cpu_frequency(void) {
+    u32 n;
+#ifdef MC_CPU_FREQ_TEST
+    cpu_test_per = 4u;
+    cpu_test_trim[4] = 26u;
+    cpu_test_trim[6] = 27u;
+    t_node_r[NODE_OFF_TEMP_VALID] = 1u;
+    t_node_r[NODE_OFF_TEMP_DC] = 250u; /* 25.0 C */
+    t_node_r[NODE_OFF_TEMP_DC + 1u] = 0u;
+    n = rptr_cmd("get cpu.freq");
+    expect_eq("CPU: default XTAL", t_resp, n, "> auto current=40 MHz");
+    test_cpu_admin_packet();
+    hal_cpu_wifi_clock(1u);
+    n = rptr_cmd_remote(100u, "get cpu.freq");
+    expect_eq("CPU: auto tracks Wi-Fi", t_resp, n, "> auto current=80 MHz");
+
+    g_rptr_cli_non_serial = 1u;
+    n = rptr_cmd("set cpu.freq 240");
+    expect_eq("CPU: BLE cannot change clock", t_resp, n, "Unknown command");
+    n = rptr_cmd("get cpu.freq");
+    expect_eq("CPU: BLE cannot query clock", t_resp, n, "Unknown command");
+    n = rptr_cmd_remote(101u, "04|set cpu.freq 160");
+    expect_eq("CPU: tagged LoRa admin", t_resp, n, "04|OK");
+    g_rptr_cli_non_serial = 0u;
+    expect_cond("CPU: 160 MHz PLL and regulator", cpu_test_per == 5u &&
+                cpu_test_ticks == 160u && cpu_test_ldo == (1u << 13), "160");
+
+    static const char *const invalid[] = {
+        "set cpu.freq", "set cpu.freq 0", "set cpu.freq 40", "set cpu.freq 496",
+        "set cpu.freq 240MHz", "set cpu.freq -1", "set cpu.freq 80 160", "set cpu.freq auto!"
+    };
+    for (u32 i = 0; i < sizeof(invalid)/sizeof(invalid[0]); ++i) {
+        n = rptr_cmd(invalid[i]);
+        expect_pfx(invalid[i], t_resp, n, "Error:");
+    }
+    hal_cpu_wifi_clock(0u);
+    n = rptr_cmd("get cpu.freq");
+    expect_eq("CPU: invalid args and Wi-Fi sleep preserve override", t_resp, n, "> 160 current=160 MHz");
+    cpu_test_per &= ~4u;
+    n = rptr_cmd("set cpu.freq 240");
+    expect_pfx("CPU: 320 MHz PLL rejects 240", t_resp, n, "Error:");
+    expect_cond("CPU: hardware rejection cancels override", cpu_test_ticks == 40u && !mc_cpu_freq_mode(), "auto");
+    cpu_test_per |= 4u;
+    cpu_test_hop = 1u;
+    cpu_test_busy = 1u << 31;
+    n = rptr_cmd("set cpu.freq 240");
+    expect_pfx("CPU: BLE busy timeout", t_resp, n, "Error:");
+    expect_cond("CPU: BLE resumed without trim writes", cpu_test_hop == 1u &&
+                cpu_test_trim[4] == 26u && cpu_test_trim[6] == 27u, "resumed");
+    cpu_test_busy = 0u;
+    cpu_test_stuck = 6u;
+    n = rptr_cmd("set cpu.freq 240");
+    expect_pfx("CPU: regulator write failed", t_resp, n, "Error:");
+    expect_cond("CPU: partial trim rolled back", cpu_test_hop == 1u &&
+                cpu_test_trim[4] == 26u && cpu_test_trim[6] == 27u, "normal");
+    cpu_test_stuck = 0u;
+    cpu_test_hop |= 1u << 25;
+    n = rptr_cmd("set cpu.freq 240");
+    expect_eq("CPU: select 240", t_resp, n, "OK");
+    expect_cond("CPU: BLE already paused stays paused", cpu_test_hop == (1u | (1u << 25)), "paused");
+    cpu_test_hop = 1u;
+    hal_cpu_wifi_clock(1u);
+    n = rptr_cmd("get cpu.freq");
+    expect_eq("CPU: 240 survives Wi-Fi wake", t_resp, n, "> 240 current=240 MHz");
+    expect_cond("CPU: 240 voltage and LDO", cpu_test_trim[4] == 28u && cpu_test_trim[6] == 28u &&
+                cpu_test_ldo == 0u && cpu_test_ticks == 240u, "high");
+    n = rptr_cmd("set cpu.freq 80");
+    expect_eq("CPU: select 80", t_resp, n, "OK");
+    expect_cond("CPU: return from 240 restores trim", cpu_test_trim[4] == 26u &&
+                cpu_test_trim[6] == 27u && cpu_test_ldo == (3u << 13), "normal");
+    hal_cpu_wifi_clock(0u);
+    n = rptr_cmd("get cpu.freq");
+    expect_eq("CPU: fixed 80 without Wi-Fi", t_resp, n, "> 80 current=80 MHz");
+    test_cpu_trim_recovery();
+    cpu_test_efuse[0] = 1u << 24;
+    cpu_test_efuse[2] = 20u << 11;
+    n = rptr_cmd("set cpu.freq 240");
+    expect_cond("CPU: calibrated 240 bias", cpu_test_trim[6] == 23u && cpu_test_trim[4] == 26u, "trim");
+    n = rptr_cmd("set cpu.freq auto");
+    expect_eq("CPU: return to auto", t_resp, n, "OK");
+    n = rptr_cmd("get cpu.freq");
+    expect_eq("CPU: auto restores latest XTAL request", t_resp, n, "> auto current=40 MHz");
+    expect_cond("CPU: ROM ticks track XTAL", cpu_test_ticks == 40u, "40");
+    test_cpu_recovery();
+#else
+    n = rptr_cmd("set cpu.freq 240");
+    expect_eq("CPU: no override on other MCUs", t_resp, n, "Unknown command");
+#endif
+    n = comp_cmd("set cpu.freq 240");
+    expect_eq("CPU: unavailable to companions", t_resp, n, "Unknown command");
+}
+
 static void test_sec11_power_hw(void) {
     sec_begin("11. Power Saving, Hardware & Power Mgmt");
     u32 n;
+    test_cpu_frequency();
 
     n = rptr_cmd("powersaving");
     expect_eq("rptr: powersaving -> off", t_resp, n, "off");

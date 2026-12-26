@@ -6,6 +6,7 @@
  * ============================================================================ */
 #include "app_runtime.h"
 #include "mc_rx_delay.h"
+#include "mc_cpu_freq.h"
 #include "mc_net.h"
 #if MC_HAS_WIFI
 #include "mc_spooler.h"
@@ -878,6 +879,17 @@ static void rep_bridge_apply_secret(void) {
 }
 
 void role_tick_1hz(u32 now_ms) {
+#if MC_HAS_CPU_FREQ
+    if (mc_cpu_freq_mode()) {
+        static u32 last_temp_ms;
+        if (now_ms - last_temp_ms >= 10000u) {
+            last_temp_ms = now_ms;
+            mc_node_temp_sample(&g_node_state, hal_read_temp_dC());
+        }
+    }
+    if (mc_cpu_freq_guard(g_node_state.temp_valid ? g_node_state.temp_dc : MC_TEMP_INVALID))
+        app_rt_serial_puts("[CPU] fallback to auto\r\n");
+#endif
     rep_bridge_apply_secret();
     g_adv_last_rtc++;
     app_rt_gps_1hz_tick(now_ms);
@@ -1091,6 +1103,9 @@ u32 role_load_storage(NodeState *n, const FlashOps *fl, u8 *scratch_4k) {
 }
 
 void role_on_boot_ready(NodeState *n, u32 now_ms, u32 trial_boot, u32 radio_ok) {
+#if MC_HAS_CPU_FREQ
+    mc_cpu_freq_boot(n->temp_valid && radio_ok && trial_boot != 2u ? n->temp_dc : MC_TEMP_INVALID);
+#endif
     mc_room_init(&g_room_state, n->pub_key);
     mc_room_add_sub(&g_room_state, n->pub_key, 1u);
     rep_bridge_apply_secret();

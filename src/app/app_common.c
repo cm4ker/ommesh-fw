@@ -9,6 +9,7 @@
 #include "mc_comp.h"
 #endif
 #include "app_runtime.h"
+#include "mc_cpu_freq.h"
 #if defined(MC_ALERT_FEATURE)
 #include "mc_alerts.h"
 #endif
@@ -1502,9 +1503,11 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
     u32 dur = (wifi_act || gps_act) ? 50u : (usb_act ? 250u : ((now_ms < 120000u) ? 1000u : 2000u));
     /* Never drop APB to 10 MHz while USB-Serial/JTAG host or Wi-Fi Modem-Sleep is active:
      * ESP32-S3 USB-Serial/JTAG requires >= 40 MHz APB, and 40 MHz XTAL + waiti already runs cool. */
-    if (!usb_act && !wifi_act && !gps_act) hal_cpu_set_xtal10();
+    /* A fixed clock still permits WAITI, but its 10 MHz exit only restores 40/80 MHz. */
+    bool slow_idle = !usb_act && !wifi_act && !gps_act && !mc_cpu_freq_mode();
+    if (slow_idle) hal_cpu_set_xtal10();
     u32 slept = hal_idle_sleep_ms(role_limit_idle_ms(dur));
-    if (!usb_act && !wifi_act && !gps_act) {
+    if (slow_idle) {
         void (*rst_clk)(void) = (void (*)(void))mc_weak_ptr((void *)hal_cpu_restore_clock);
         if (rst_clk) rst_clk();
         else hal_cpu_set_xtal40();
@@ -1603,6 +1606,9 @@ void app_plat_reboot_hw(void) {
         role_on_before_reboot();
         hal_wdt_feed();
         hal_delay_ms(950u);
+#if MC_HAS_CPU_FREQ
+        mc_cpu_freq_prepare_reboot();
+#endif
         hal_reboot();
     } else {
         hal_wdt_feed();

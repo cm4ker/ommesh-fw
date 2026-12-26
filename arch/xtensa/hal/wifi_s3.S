@@ -75,6 +75,23 @@
     .weak g_s3_coex_phase
     .weak g_esp_sim_flash_ptr
 
+    /* A fixed repeater CPU clock still supplies the PHY with 80 MHz APB. */
+    .macro s3_wifi_clock awake
+#ifdef ROLE_REPEATER
+    movi    a10, \awake
+    movi    a8, hal_cpu_wifi_clock
+#else
+    .if \awake
+    movi    a8, hal_cpu_set_pll80
+    .else
+    movi    a8, hal_cpu_set_xtal40
+    .endif
+    beqz    a8, .Lclock_skip\@
+#endif
+    callx8  a8
+.Lclock_skip\@:
+    .endm
+
 /* --- Static DMA Descriptor Ring & Buffers in DRAM (.bss) --- */
     .section .bss.wifi_s3_dma, "aw", @nobits
     .align 16
@@ -988,11 +1005,7 @@ hal_s3_phy_bringup:
     movi    a4, g_s3_phy_up
     l32i    a5, a4, 0
     bnez    a5, .Ls3phy_ret
-    /* Ensure CPU/APB is at 80 MHz PLL before initializing 2.4 GHz PHY */
-    movi    a8, hal_cpu_set_pll80
-    beqz    a8, 1f
-    callx8  a8
-1:
+    s3_wifi_clock 1
     /* Zero full g_s3_phy_param[768] for clean re-entrancy on cold recovery/re-init */
     movi    a4, g_s3_phy_param
     movi    a5, 192
@@ -2610,10 +2623,7 @@ hal_wifi_rf_sleep:
     s32i    a5, a4, S3_APB_WIFI_CLK_EN
     memw
     movi    a4, g_s3_rf_asleep; movi a5, 1; s32i a5, a4, 0
-    /* Drop CPU/APB to 40 MHz XTAL while Wi-Fi sleeps (keeps USB BBPLL alive) */
-    movi    a8, hal_cpu_set_xtal40
-    beqz    a8, .Ls3slp_done
-    callx8  a8
+    s3_wifi_clock 0
 .Ls3slp_done:
     retw.n
     .size hal_wifi_rf_sleep, .-hal_wifi_rf_sleep
@@ -2643,11 +2653,8 @@ hal_wifi_rf_wake:
     memw
     retw.n
 .Ls3wk_full:
-    /* 1. Raise CPU/APB back to 80 MHz PLL & re-enable Wi-Fi/PHY clocks */
-    movi    a8, hal_cpu_set_pll80
-    beqz    a8, 1f
-    callx8  a8
-1:  movi    a4, S3_APB_CTRL
+    s3_wifi_clock 1
+    movi    a4, S3_APB_CTRL
     l32i    a5, a4, S3_APB_WIFI_CLK_EN
     movi    a6, 0x00FB9FCF
     or      a5, a5, a6

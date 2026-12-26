@@ -4,6 +4,7 @@
  * ============================================================================ */
 #include "mc_core.h"
 #include "mc_board.h"
+#include "mc_cpu_freq.h"
 
 extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 uptime_ms, u8 *resp, u32 cap) __attribute__((weak));
 /* Weak hook to mcep_ext */
@@ -161,6 +162,40 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         if ((r = mc_wifi_rt_cli(cmd, cmd_len, node->uptime_ms, resp, cap)) != 0u) return r;
     }
 
+    /* Only wired maintenance and authenticated LoRa admins. BLE has no ACL sender. */
+#if MC_HAS_CPU_FREQ
+    if ((serial || g_rptr_cli_sender_ts != 0u) &&
+        (mc_str_eq(cmd, cmd_len, "get cpu.freq") || mc_str_eq(cmd, cmd_len, "set cpu.freq") ||
+         mc_str_starts(cmd, cmd_len, "set cpu.freq "))) {
+        if (cmd[0] == 's') {
+            pfx = mc_str_starts(cmd, cmd_len, "set cpu.freq ");
+            int mhz = pfx ? mc_cpu_freq_parse(cmd + pfx, cmd_len - pfx) : -1;
+            if (mhz < 0) {
+                mc_buf_puts(resp, cap, &pos, "Error: use auto|80|160|240");
+                return pos;
+            }
+            if (!mc_cpu_freq_apply((u32)mhz, node->temp_valid ? node->temp_dc : MC_TEMP_INVALID)) {
+                mc_buf_puts(resp, cap, &pos, "Error: CPU clock unavailable, mode=auto");
+                return pos;
+            }
+            mc_buf_puts(resp, cap, &pos, "OK");
+            return pos;
+        }
+        u32 current = hal_cpu_freq_get();
+        if (!current) {
+            mc_buf_puts(resp, cap, &pos, "Error: CPU clock unavailable");
+            return pos;
+        }
+        mc_buf_puts(resp, cap, &pos, "> ");
+        if (mc_cpu_freq_mode()) mc_buf_put_u32(resp, cap, &pos, mc_cpu_freq_mode());
+        else mc_buf_puts(resp, cap, &pos, "auto");
+        mc_buf_puts(resp, cap, &pos, " current=");
+        mc_buf_put_u32(resp, cap, &pos, current);
+        mc_buf_puts(resp, cap, &pos, " MHz");
+        return pos;
+    }
+#endif
+
     /* 1. ver / power / get role / erase */
     if (mc_str_eq(cmd, cmd_len, "ver")) {
         mc_buf_puts(resp, cap, &pos, OMMESH_FW_VER_RS);
@@ -181,6 +216,9 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
             mc_buf_puts(resp, cap, &pos, "Unknown command");
             return pos;
         }
+#if MC_HAS_CPU_FREQ
+        if (mc_cpu_freq_mode()) mc_cpu_freq_apply(0u, MC_TEMP_INVALID);
+#endif
         cp->erase_req = 1u;
         mc_buf_puts(resp, cap, &pos, "File system erase: pending");
         return pos;
@@ -825,6 +863,9 @@ static void mark_cli_dirty_if_mutated(const u8 *cmd, u32 cmd_len, const u8 *resp
     if (mc_str_starts(cmd, cmd_len, "set prv.key ")) {
         return; /* handled by identity_dirty */
     }
+#if MC_HAS_CPU_FREQ
+    if (mc_str_starts(cmd, cmd_len, "set cpu.freq ")) return; /* never write a clock override to flash */
+#endif
     if (mc_str_starts(cmd, cmd_len, "set ") ||
         mc_str_starts(cmd, cmd_len, "password ") ||
         mc_str_starts(cmd, cmd_len, "gps ") ||
