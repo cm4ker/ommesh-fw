@@ -87,6 +87,10 @@ class BoardSnap:
     tx_full: int = -1
     tx_aborts: int = -1
     ble_wedges: int = -1
+    timer_grants: int = -1
+    priority_grants: int = -1
+    beacon_grants: int = -1
+    timer_fault: int = -1
     raw_err: str = ""
 
 
@@ -207,6 +211,9 @@ class SerialProbe:
             if len(coex) >= 8 and coex[0] == "[COEX]":
                 (s.interval_ms, s.tx_depth, s.tx_queued, s.tx_full, s.tx_aborts,
                  s.ble_wedges) = (int(x, 16) for x in coex[2:8])
+                if len(coex) >= 12:
+                    (s.timer_grants, s.priority_grants, s.beacon_grants,
+                     s.timer_fault) = (int(x, 16) for x in coex[8:12])
             bd = self.cli("ble diag")
             if bd.startswith("BLE "):
                 parts = bd.split()[1:]
@@ -432,6 +439,15 @@ def check_links(snaps: list[BoardSnap], stats: LoadStats, args: argparse.Namespa
         errors.append("BLE controller self-restart")
     if any(s.tx_full > snaps[0].tx_full >= 0 for s in snaps):
         errors.append("Wi-Fi TX queue overflow")
+    if any(s.timer_fault > 0 for s in snaps):
+        errors.append("ROM timer readback failed, software fallback active")
+    if any(s.timer_grants >= 0 for s in snaps):
+        if any(s.timer_grants < 0 for s in snaps):
+            errors.append("missing coexistence timer telemetry")
+        elif any(not (0 <= s.beacon_grants <= s.priority_grants <= s.timer_grants) for s in snaps):
+            errors.append("inconsistent coexistence counters")
+        elif snaps[-1].uptime_s - snaps[0].uptime_s >= 10 and snaps[-1].timer_grants == snaps[0].timer_grants:
+            errors.append("no new Wi-Fi timer grants for the entire run")
     if not args.no_tcp and not stats.tcp_ok:
         errors.append("no TCP replies")
     elif not args.no_tcp and (stats.tcp_err or stats.tcp_conn_err):
@@ -551,6 +567,9 @@ def main() -> int:
         print(f"BLE hard restarts : {s0.restarts} -> {s_end.restarts} (delta={restart_changes})")
         print(f"BLE LLCP holds    : {s0.llcp_holds} -> {s_end.llcp_holds} (delta={s_end.llcp_holds - s0.llcp_holds})")
         print(f"BLE disconnects   : {disc_reasons_seen if disc_reasons_seen else 'NONE'}")
+        if s_end.timer_grants >= 0:
+            print(f"Wi-Fi ROM grants    {s0.timer_grants} -> {s_end.timer_grants} "
+                  f"(elevated={s_end.priority_grants}, beacon={s_end.beacon_grants}, fault={s_end.timer_fault})")
         if args.ble:
             print(
                 f"BLE NUS traffic   : {stats.ble_ok}/{stats.ble_reqs} ok (err={stats.ble_err}, drops={stats.ble_drops}), "

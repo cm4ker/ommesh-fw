@@ -121,7 +121,7 @@ g_s3_ble_bdaddr:        .space 8            /* 6-byte LE public BD_ADDR from eFu
 g_s3_ble_diag_stage:    .space 4            /* boot progress diagnostic word */
 g_s3_coex_last_us:      .space 4            /* last TDM phase switch (ms) */
     .globl g_s3_coex_phase
-g_s3_coex_phase:        .space 4            /* 0 = Wi-Fi phase (28ms), 1 = BT phase (39ms) */
+g_s3_coex_phase:        .space 4            /* 0 = Wi-Fi, 1 = BT */
 g_s3_coex_bt_boost_ms:  .space 4            /* hold BT phase until this ms (3.5s conn setup) */
 g_s3_llcp_txq_wait_ms:  .space 4            /* start ms of bounded 2ms TXQ0 wait on LLCP hold */
 g_s3_coex_et_wait_ms:   .space 4            /* start ms of bounded ET active grace across TDM edge */
@@ -137,7 +137,7 @@ g_s3_coex_skip_pend:    .space 4            /* 1 = current P1->P0 edge already c
 g_s3_tdm_irq_seen:      .space 4            /* last g_xt_irq_rwble value seen by the TDM */
 g_s3_tdm_sample_ms:     .space 4            /* previous IRQ counter sample, not the last edge */
 g_s3_tdm_irq_ms:        .space 4            /* conservative estimate of last BLE IRQ time */
-g_s3_tdm_p0_len:        .space 4            /* event-synchronous Phase 0 length in ms (0 = 28/25ms) */
+g_s3_tdm_p0_len:        .space 4            /* committed Wi-Fi grant in ms, fixed until release */
 g_s3_tdm_sleep_ms:      .space 4            /* start of a Wi-Fi-asleep Phase 1 hold (0 = none) */
 g_s3_llc_enc_state:     .space 4            /* 4B LLC encryption state bitmap for ROM */
 g_s3_ble_qa_cfg:        .space 40           /* 40B ble_ll_qa_config for ROM */
@@ -1614,19 +1614,7 @@ _s3_et_is_active:
     retw.n
     .size _s3_et_is_active, .-_s3_et_is_active
 
-/* Return the same Phase 0 budget for the arbiter and the WMAC TX gate.
- * The LLCP/ET grace periods are only for draining an in-flight packet. */
-    .macro S3_WIFI_WINDOW dst, tmp
-    movi    \dst, g_s3_tdm_p0_len
-    l32i    \dst, \dst, 0
-    bnez    \dst, .Lbudget_done\@
-    movi    \dst, 28
-    movi    \tmp, g_s3_coex_bt_boost_ms
-    l32i    \tmp, \tmp, 0
-    beqz    \tmp, .Lbudget_done\@
-    movi    \dst, 25
-.Lbudget_done\@:
-    .endm
+#include "ble_s3_coex.inc"
 
 /* TXQ0 still busy past the grant. a11 = PLCP0 address, a12 = value. */
     .macro S3_COEX_ABORT_TX
@@ -1645,8 +1633,9 @@ _s3_et_is_active:
 
 /* u32 s3_coex_wifi_allowed(u32 duration_ms). Wi-Fi supplies the requested
  * airtime or RFPLL tuning budget. Check the live deadline even if the BLE
- * poll has not yet run. The first two ticks of a window (minimum 10ms)
- * fit a retune and allow a long 1M frame to use TX grace on short links. */
+ * poll has not yet run. Grants of 8..9ms left after a late BLE event
+ * admit only operations that fit. On longer grants a long 1M frame can
+ * also use TX grace if started in the first two ticks. */
     .section .text.s3_coex_wifi_allowed, "ax", @progbits
     .align 4
     .literal_position
@@ -1667,8 +1656,11 @@ s3_coex_wifi_allowed:
     movi    a4, g_s3_coex_last_us
     l32i    a4, a4, 0
     sub     a4, a10, a4                     /* elapsed ms, including u32 wrap */
+    movi    a5, g_s3_tdm_p0_len
+    l32i    a5, a5, 0
+    blti    a5, 10, .Ltx_check
     bltui   a4, 2, .Ltx_allow
-    S3_WIFI_WINDOW a5, a6
+.Ltx_check:
     bgeu    a4, a5, .Ltx_wait
     sub     a5, a5, a4
     bltu    a5, a2, .Ltx_wait
@@ -1714,8 +1706,8 @@ s3_ble_ctrl_poll:
      *   - Wi-Fi OFF (g_s3_wifi_up == 0): hold Phase 1 (100% pristine BLE RF).
      *   - Wi-Fi ON  (g_s3_wifi_up != 0):
      *     * Linked, interval >=25ms: schedule Wi-Fi after a BLE event, with a
-     *       15ms guard before the next anchor. Cap the Wi-Fi phase at 28ms.
-     *     * Advertising, short or unknown interval: 39ms BLE / 28ms Wi-Fi.
+     *       15ms guard before the next anchor. Cap Wi-Fi at 28ms (36ms if urgent).
+     *     * Advertising: priority-dependent BLE dwell. Short or unknown link: 39/28ms.
      *     * GATT discovery boost (up to 3.5s on LE Connection Complete, cleared early on CCCD):
      *       160ms BLE / 25ms Wi-Fi.
      *     * LLCP instant/enc hold: hold Phase 1, with bounded 2ms TXQ0 busy wait if in Phase 0. */
@@ -1817,10 +1809,9 @@ s3_ble_ctrl_poll:
 .Ltdm_chk_phase:
     bnez    a7, .Ltdm_in_bt
 
-    /* Currently in Phase 0 (Wi-Fi): event-synchronous window if one was armed,
-     * else 28ms steady-state / 25ms during GATT boost
-     * (defer up to +8ms grace if TXQ0 busy, then abort stuck TXQ0 so BLE never freezes!) */
-    S3_WIFI_WINDOW a10, a11
+    /* A boost expiring mid-grant must not extend the ROM timer's budget. */
+    movi    a10, g_s3_tdm_p0_len
+    l32i    a10, a10, 0
     bgeu    a9, a10, .Ltdm_p0_exp
     movi    a10, g_s3_coex_et_wait_ms
     movi    a12, 0
@@ -1832,13 +1823,10 @@ s3_ble_ctrl_poll:
     l32i    a12, a11, 0
     movi    a14, 0xC0000000
     bnone   a12, a14, .Ltdm_enter_bt
-    movi    a14, g_s3_tdm_p0_len
+    movi    a14, g_s3_tdm_p0_grace
     l32i    a14, a14, 0
-    beqz    a14, 1f
-    addi    a14, a10, 3                     /* event-sync P0: tight +3ms TXQ0 grace so BLE anchor stays clear */
-    j       2f
-1:  addi    a14, a10, 8                     /* fixed P0: max +8ms grace past Phase 0 end (<= 36ms < 40ms) */
-2:  bgeu    a9, a14, .Ltdm_p0_txq_ab
+    add     a14, a14, a10
+    bgeu    a9, a14, .Ltdm_p0_txq_ab
     movi    a10, g_s3_coex_et_wait_ms
     movi    a12, 0
     s32i    a12, a10, 0
@@ -1904,25 +1892,13 @@ s3_ble_ctrl_poll:
     movi    a8, g_s3_coex_sw_info
     s32i    a9, a8, 0
 6:
-    movi    a4, 0x60035084
-    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x6002600C
-    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x600350B0
-    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x60035100
-    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x6003115C; movi a9, -1; s32i a9, a4, 0
-    movi    a4, 0x60031160;              s32i a9, a4, 0
-    movi    a4, 0x60031150
-    l32i    a9, a4, 0; movi a10, -4; and a9, a9, a10; s32i a9, a4, 0
-    memw
+    call8   s3_coex_route_bt
     call8   s3_osi_int_restore
     j       .Ltdm_done
 
 .Ltdm_in_bt:
-    /* Currently in Phase 1 (BLE). Register map from here: a2 = event-sync Phase 0 length,
-     * a3 = conn interval ms, a5 = now_ms, a6 = &g_s3_coex_phase, a7 = phase, a9 = elapsed.
+    /* Currently in Phase 1 (BLE). Register map from here: a2 = candidate grant ms,
+     * a3 = interval then TX grace ms, a4 = PTI, a5 = now_ms, a6 = &phase, a7 = phase, a9 = elapsed.
      * a8..a15 are clobbered by every call8/callx8. */
     bnez    a13, .Ltdm_bt_boost
 
@@ -1955,6 +1931,9 @@ s3_ble_ctrl_poll:
     movi    a11, 0
     s32i    a11, a10, 0
 .Ltdm_bt_decide:
+    mov     a10, a5
+    call8   _s3_coex_request
+    mov     a4, a10
     movi    a8, g_s3_coex_last_us
     l32i    a8, a8, 0
     sub     a9, a5, a8                      /* a9 = elapsed (recomputed after the call) */
@@ -1965,7 +1944,7 @@ s3_ble_ctrl_poll:
      * send a CHANNEL_MAP_IND ~1/s, each arming a 650-800ms LLCP hold). */
     movi    a10, g_s3_hci_conn_valid
     l32i    a10, a10, 0
-    beqz    a10, .Ltdm_bt_fixed
+    beqz    a10, .Ltdm_bt_advertising
     movi    a10, g_s3_conn_intv_ms
     beqz    a10, .Ltdm_bt_fixed
     l32i    a3, a10, 0
@@ -1977,19 +1956,28 @@ s3_ble_ctrl_poll:
     sub     a11, a10, a8                    /* IRQ strictly after this Phase 1 began? */
     blti    a11, 1, .Ltdm_bt_sync_wait
     sub     a2, a5, a10                     /* a2 = ms since the last RWBLE IRQ */
-    bgeui   a2, 7, .Ltdm_bt_sync_wait
+    bltui   a2, 7, .Ltdm_bt_recent
+    /* A long LLCP/ET hold can make the phase old while the newest BLE
+     * event is still recent. Only fall back after that event times out. */
+    addi    a11, a3, 8
+    bltu    a2, a11, .Ltdm_bt_stay
+    j       .Ltdm_bt_sync_wait
+.Ltdm_bt_recent:
     addi    a11, a3, -15
     sub     a11, a11, a2                    /* W = interval - 15 - dt */
-    blti    a11, 10, .Ltdm_bt_sync_wait
+    /* A 25ms link with a consistent 1..2ms event tail must still get
+     * service. Eight milliseconds is the minimum safe RFPLL budget. */
+    blti    a11, 8, .Ltdm_bt_stay
     movi    a12, 28
-    bge     a12, a11, 5f
-    mov     a11, a12                        /* W = min(W, 28) */
+    beqi    a4, WIFI_PTI_DATA, 4f
+    movi    a12, 36                         /* only after a recent IRQ, still leave 15ms */
+4:  bge     a12, a11, 5f
+    mov     a11, a12
 5:  mov     a2, a11
+    movi    a3, 3
     call8   s3_osi_int_disable
     call8   _s3_et_is_active
     bnez    a10, .Ltdm_et_defer             /* event still running: try again next poll */
-    movi    a10, g_s3_tdm_p0_len
-    s32i    a2, a10, 0
     movi    a14, 0
     j       .Ltdm_enter_p0
 .Ltdm_bt_sync_wait:
@@ -2005,25 +1993,32 @@ s3_ble_ctrl_poll:
     movi    a10, 28
     bgeu    a10, a11, 7f
     mov     a11, a10
-7:  movi    a10, g_s3_tdm_p0_len
-    s32i    a11, a10, 0
+7:  mov     a2, a11
+    movi    a3, 3
     j       .Ltdm_bt_exp
+.Ltdm_bt_advertising:
+    /* No connection anchor. Reduce advertising dwell for a predicted
+     * beacon or active Wi-Fi demand. Every path still checks ET and LLCP. */
+    beqi    a4, WIFI_PTI_DATA, .Ltdm_bt_fixed
+    movi    a10, 25
+    movi    a11, WIFI_PTI_BEACON
+    bne     a4, a11, .Ltdm_bt_dwell
+    movi    a10, 15
+    j       .Ltdm_bt_dwell
 .Ltdm_bt_fixed:
-    /* Advertising / unknown interval: 39ms steady-state Phase 1 (67ms prime period) */
     movi    a10, 39
+.Ltdm_bt_dwell:
     bltu    a9, a10, .Ltdm_bt_stay
-.Ltdm_bt_fixed_exp:
-    movi    a10, g_s3_tdm_p0_len
-    movi    a11, 0
-    s32i    a11, a10, 0                     /* default 28ms Phase 0 */
+    movi    a2, 28
+    movi    a3, 8
     j       .Ltdm_bt_exp
 .Ltdm_bt_boost:
     /* GATT discovery boost: 160ms Phase 1 / 25ms Phase 0 */
     movi    a10, 160
     bltu    a9, a10, .Ltdm_bt_stay
-    movi    a10, g_s3_tdm_p0_len
-    movi    a11, 0
-    s32i    a11, a10, 0
+    movi    a2, 25
+    movi    a3, 8
+    movi    a4, WIFI_PTI_DATA
     j       .Ltdm_bt_exp
 .Ltdm_bt_stay:
     movi    a8, g_s3_coex_et_wait_ms
@@ -2090,12 +2085,23 @@ s3_ble_ctrl_poll:
     movi    a8, g_s3_tdm_irq_seen
     l32i    a10, a8, 0
     bne     a9, a10, .Ltdm_et_defer
+    /* A stale READY slot may time out. An active frequency change cannot
+     * be preempted, even after 250ms or with both BLE tasks inactive. */
+    movi    a8, 0x6000E168
+    memw
+    l32i    a9, a8, 0
+    bltz    a9, .Ltdm_et_defer
     beqz    a14, .Ltdm_commit_p0
     movi    a8, g_s3_coex_et_forced
     l32i    a9, a8, 0
     addi    a9, a9, 1
     s32i    a9, a8, 0
 .Ltdm_commit_p0:
+    movi    a8, g_s3_tdm_p0_len
+    s32i    a2, a8, 0
+    movi    a8, g_s3_tdm_p0_grace
+    s32i    a3, a8, 0
+    mov     a3, a4                           /* keep PTI across routing writes */
     /* Enter Phase 0 atomically (Pristine Wi-Fi window — mute BLE TX via PTI=0 + WLCOEX=1!) */
     movi    a8, g_s3_coex_et_wait_ms
     movi    a9, 0
@@ -2140,6 +2146,9 @@ s3_ble_ctrl_poll:
     movi    a4, 0x6002600C
     l32i    a9, a4, 0; movi a10, 2; or a9, a9, a10; s32i a9, a4, 0
     memw
+    mov     a10, a2
+    mov     a11, a3
+    call8   _s3_coex_grant
     call8   s3_osi_int_restore
 
 .Ltdm_p0_service:
@@ -2175,19 +2184,7 @@ s3_ble_ctrl_poll:
     s32i    a9, a4, 0
     movi    a7, 1
     s32i    a7, a6, 0
-    movi    a4, 0x60035084
-    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x6002600C
-    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x600350B0
-    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x60035100
-    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x6003115C; movi a9, -1; s32i a9, a4, 0
-    movi    a4, 0x60031160;              s32i a9, a4, 0
-    movi    a4, 0x60031150
-    l32i    a9, a4, 0; movi a10, -4; and a9, a9, a10; s32i a9, a4, 0
-    memw
+    call8   s3_coex_route_bt
     call8   s3_osi_int_restore
 
 .Ltdm_done:
@@ -2229,19 +2226,7 @@ s3_coex_force_bt:
     movi    a4, g_s3_coex_phase
     movi    a6, 1
     s32i    a6, a4, 0
-    movi    a4, 0x60035084
-    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x6002600C
-    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x600350B0
-    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x60035100
-    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x6003115C; movi a9, -1; s32i a9, a4, 0
-    movi    a4, 0x60031160;              s32i a9, a4, 0
-    movi    a4, 0x60031150
-    l32i    a9, a4, 0; movi a10, -4; and a9, a9, a10; s32i a9, a4, 0
-    memw
+    call8   s3_coex_route_bt
     call8   s3_osi_int_restore
 9:  retw.n
     .size s3_coex_force_bt, .-s3_coex_force_bt

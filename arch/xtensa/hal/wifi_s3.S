@@ -74,6 +74,7 @@
     .weak g_s3_ble_running
     .weak g_s3_coex_phase
     .weak s3_coex_wifi_allowed
+    .weak s3_coex_route_bt
     .weak g_esp_sim_flash_ptr
 
 /* --- Static DMA Descriptor Ring & Buffers in DRAM (.bss) --- */
@@ -1472,13 +1473,9 @@ hal_s3_phy_bringup:
     .type _s3_wifi_wmac_init, @function
 _s3_wifi_wmac_init:
     entry   sp, 32
-    /* RF-2: Only touch coex arbiter/PHY route if BLE is NOT holding Phase 1!
-     * When BLE is in Phase 1, TDM will transition cleanly to Phase 0 next tick. */
+    /* The BLE scheduler owns all three slots in both phases. Recovering
+     * the WMAC during a grant must not silently cancel the timer. */
     movi    a4, g_s3_ble_running
-    beqz    a4, .Ls3i_arb
-    l32i    a5, a4, 0
-    beqz    a5, .Ls3i_arb
-    movi    a4, g_s3_coex_phase
     beqz    a4, .Ls3i_arb
     l32i    a5, a4, 0
     bnez    a5, .Ls3i_arb_skip
@@ -2868,17 +2865,11 @@ hal_wifi_deinit:
     movi    a4, 0x60033C40; movi a6, -1; s32i a6, a4, 0
     movi    a4, 0x600332AC; l32i a6, a4, 0; movi a7, 0xFFFFFF00; and a6, a6, a7; s32i a6, a4, 0
     /* Atomically switch coex/PHY back to Phase 1 (BLE-only) under BLE IRQ mask */
-    rsil    a8, 3
-    movi    a4, 0x60035084; l32i a6, a4, 0; movi a7, -3; and a6, a6, a7; s32i a6, a4, 0
-    movi    a4, 0x6002600C; l32i a6, a4, 0; movi a7, -3; and a6, a6, a7; s32i a6, a4, 0
-    movi    a4, 0x600350B0; l32i a6, a4, 0; movi a7, 0xF0FFFFFF; and a6, a6, a7
-    movi    a7, 0xDF000000; or a6, a6, a7; s32i a6, a4, 0
-    movi    a4, 0x60035100; l32i a6, a4, 0; movi a7, 0xF0FFFFFF; and a6, a6, a7
-    movi    a7, 0xDF000000; or a6, a6, a7; s32i a6, a4, 0
-    movi    a4, 0x6003115C; movi a6, -1; s32i a6, a4, 0
-    movi    a4, 0x60031160;              s32i a6, a4, 0
-    movi    a4, 0x60031150; l32i a6, a4, 0; movi a7, -4; and a6, a6, a7; s32i a6, a4, 0
-    memw
+    rsil    a2, 3                           /* a2 survives the call */
+    movi    a8, s3_coex_route_bt
+    beqz    a8, .Ls3de_clear
+    callx8  a8
+.Ls3de_clear:
     movi    a4, 0
     movi    a3, g_s3_rf_asleep; s32i a4, a3, 0
     movi    a3, g_s3_wifi_up;   s32i a4, a3, 0
@@ -2886,7 +2877,7 @@ hal_wifi_deinit:
     beqz    a3, 1f
     movi    a4, 1
     s32i    a4, a3, 0
-1:  extui   a8, a8, 0, 4
+1:  extui   a8, a2, 0, 4
     rsr     a6, ps
     movi    a7, ~0xF
     and     a6, a6, a7

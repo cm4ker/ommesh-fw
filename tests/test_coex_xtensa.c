@@ -1,8 +1,14 @@
 /* ESP32-S3 BLE/Wi-Fi coexistence with deterministic time and simulated MMIO. */
 #include "test_harness.h"
 
+#ifdef COEX_ROM_ELF
+__attribute__((section(".coex_mmio")))
+#endif
 volatile u32 regs[0x36000 / 4];
 extern void s3_ble_ctrl_poll(void);
+extern void s3_coex_force_bt(void);
+extern u32 s3_coex_wifi_allowed(u32 duration_ms);
+extern u32 g_s3_coex_grants[4];
 extern i32 hal_wifi_tx_raw(const u8 *frame, u32 len);
 extern void hal_wifi_set_tx_rate(u32 rate);
 extern void hal_wifi_set_channel(u32 channel);
@@ -21,6 +27,7 @@ u32 g_esp_sim_flash_ptr = 1u;
 u32 g_xt_irq_rwble, g_s3_em_et[16 * 4];
 static u32 now, depth, inject_hold, irq_on_mask;
 static u32 tunes, tuned_idx;
+static u32 hint = WIFI_PTI_DATA;
 static u8 frame[1556] = { 0x08, 0x01 };
 static u8 serial[128];
 
@@ -28,6 +35,41 @@ static u8 serial[128];
 #define TXQ0 REG(0x60033D08u)
 #define PLCP1 REG(0x600342F8u)
 #define TX_BUSY 0xC0000000u
+#define TIMER0 REG(0x600350A8u)
+#define START0 REG(0x600350ACu)
+#define CLOCK REG(0x60035000u)
+
+u32 mc_wifi_rt_coex_hint(u32 time, u32 lookahead) {
+    CHECK_EQ(depth, 0, "no network callback inside IRQ mask");
+    CHECK_EQ(time, now, "current clock for beacon prediction");
+    CHECK_EQ(lookahead, g_s3_hci_conn_valid ? 32u : 20u, "beacon horizon");
+    return hint;
+}
+
+#ifndef COEX_ROM_ELF
+static u32 fault;
+void test_timer_disable(u32 slot) {
+    CHECK_EQ(slot, 0, "release only timer 0");
+    CHECK_EQ(depth, 1, "release under IRQ mask");
+    TIMER0 &= 0x7fffffffu;
+}
+void test_timer_set(u32 slot, u32 owner, u32 pti, u32 offset, u32 duration) {
+    CHECK_EQ(depth, 1, "request under IRQ mask");
+    CHECK_EQ(slot, 0, "use only timer 0");
+    CHECK_EQ(owner, 1, "Wi-Fi owner");
+    CHECK_EQ(TIMER0 & 0x90000000u, 0, "unforced and disabled before programming");
+    CHECK_EQ(duration, 1000u * g_s3_tdm_p0_len, "timer matches grant");
+    CHECK_EQ(offset, 0, "immediate request");
+    TIMER0 = (TIMER0 & 0x30000000u) | pti << 24 | duration;
+    START0 = CLOCK + offset;
+    if (fault == 1) TIMER0 ^= 1u;
+}
+void test_timer_enable(u32 slot) {
+    CHECK_EQ(slot, 0, "arm only timer 0");
+    CHECK_EQ(depth, 1, "arm under IRQ mask");
+    if (fault != 2) TIMER0 |= 0x80000000u;
+}
+#endif
 
 void ROM_RWIP_SCHEDULE(void) {}
 void coex_rom_noop(void) {}
@@ -55,9 +97,17 @@ void hal_serial_write(const u8 *buf, u32 len) {
 
 static void poll(u32 ms, u32 phase) {
     now = ms;
+    CLOCK = now * 1000u;
     s3_ble_ctrl_poll();
     CHECK_EQ(depth, 0, "balanced IRQ mask");
     CHECK_EQ(g_s3_coex_phase, phase, "radio owner");
+    if (!phase && !g_s3_coex_grants[3]) {
+        CHECK_EQ(TIMER0 & 0xD0000000u, 0x80000000u, "bounded Wi-Fi timer");
+        CHECK_EQ(TIMER0 & 0x00ffffffu, g_s3_tdm_p0_len * 1000u, "latched deadline");
+        CHECK_EQ(START0, g_s3_coex_last_us * 1000u, "programmed start time");
+    } else {
+        CHECK_EQ(TIMER0 >> 31, 0, "no armed Wi-Fi timer");
+    }
 }
 
 static void test_handover(void) {
@@ -170,7 +220,8 @@ static void test_tx_budget(void) {
     CHECK_EQ(g_s3_wifi_queue_stats[2], 1, "one overflow");
     CHECK_EQ(TXQ0, 0, "no TX during LLCP");
     static const u8 cmd[] = "$OMMESH,COEX";
-    static const char reply[] = "[COEX] 000004A6 00000019 0000000C 0000000F 00000001 00000001 00000000\r\n";
+    static const char reply[] = "[COEX] 000004A6 00000019 0000000C 0000000F 00000001 00000001 00000000"
+                                " 00000006 00000001 00000000 00000000\r\n";
     CHECK_EQ(app_plat_serial_dollar_cmd(cmd, sizeof(cmd) - 1), 1, "coex telemetry");
     CHECK_MEM(serial, reply, sizeof(reply) - 1, "queue snapshot on USB");
     poll(1300, 0);
@@ -224,6 +275,7 @@ static void test_repeated_handover(void) {
     CHECK_EQ(g_s3_tx_pend_cnt, 0, "last deferred frame drained");
     CHECK_EQ(g_s3_coex_tx_aborts, aborts, "no forced aborts across 4000 intervals");
     TXQ0 = 0;
+    s3_coex_force_bt();
     t_pass("S3 4000 repeated handovers at 25/30/45/60ms intervals");
 }
 
@@ -241,6 +293,7 @@ static void test_wrap(void) {
     poll(169, 0);
     CHECK_EQ(TXQ0 & TX_BUSY, TX_BUSY, "boosted FIFO drains");
     TXQ0 = 0;
+    s3_coex_force_bt();
     g_s3_ble_running = 0;
     now = 800;
     CHECK_EQ(hal_wifi_tx_raw(frame, 64), 0, "Wi-Fi only bypass");
@@ -293,11 +346,126 @@ static void test_retune_grant(void) {
     t_pass("S3 RFPLL budget, pending channel and LLCP take precedence over TX");
 }
 
+static void test_priorities(void) {
+    poll(1078, 1);
+    hint = WIFI_PTI_SCAN;
+    poll(1102, 1);
+    poll(1103, 0);
+    CHECK_EQ((TIMER0 >> 24) & 15, WIFI_PTI_SCAN, "scan PTI");
+    s3_coex_force_bt();
+    CHECK_EQ(TIMER0 >> 31, 0, "immediate BLE preemption cancels timer");
+    u32 beacons = g_s3_coex_grants[2];
+    hint = WIFI_PTI_BEACON;
+    poll(1117, 1);
+    poll(1118, 0);
+    CHECK_EQ(g_s3_coex_grants[2], beacons + 1, "beacon grant");
+    g_s3_wifi_up = 0;
+    poll(1119, 1);
+    CHECK_EQ(REG(0x600350B0u) & 0xDF000000u, 0xDF000000u, "BLE slot restored");
+    CHECK_EQ(REG(0x60035100u) & 0xDF000000u, 0xDF000000u, "second BLE slot restored");
+    g_s3_wifi_up = g_s3_hci_conn_valid = 1;
+    g_s3_ble_adv_active = 0;
+    hint = WIFI_PTI_JOIN;
+    g_s3_conn_intv_ms = 60;
+    poll(1129, 1);
+    ++g_xt_irq_rwble;
+    poll(1130, 0);
+    CHECK_EQ(g_s3_tdm_p0_len, 36, "long interval supplies extra room");
+    CHECK_EQ((TIMER0 >> 24) & 15, WIFI_PTI_JOIN, "join PTI");
+    poll(1166, 1);
+    g_s3_coex_bt_boost_ms = 1340;
+    poll(1325, 1);
+    poll(1326, 0);
+    CHECK_EQ((TIMER0 >> 24) & 15, WIFI_PTI_DATA, "GATT overrides join");
+    poll(1340, 0);
+    CHECK_EQ(s3_coex_wifi_allowed(12), 0, "GATT expiry never extends a grant");
+    poll(1351, 1);
+    t_pass("S3 priority, cancellation, Wi-Fi shutdown and GATT expiry");
+}
+
+static void test_fallback_guards(void) {
+    g_s3_conn_intv_ms = 25;
+    poll(1384, 1);
+    ++g_xt_irq_rwble;
+    g_s3_em_et[4] = 8; /* STARTED */
+    poll(1385, 1);
+    g_s3_em_et[4] = 0;
+    poll(1391, 1); /* old BLE phase but only 4ms of room left before the guard */
+    poll(1409, 1);
+    ++g_xt_irq_rwble;
+    poll(1410, 0);
+    CHECK_EQ(g_s3_tdm_p0_len, 10, "new anchor supplies a safe window");
+    poll(1420, 1);
+    t_pass("S3 missed-event fallback cannot steal the next BLE anchor");
+    g_s3_hci_conn_valid = 0;
+    g_s3_ble_adv_active = 1;
+    REG(0x6000E168u) = 0x80000000u;
+    poll(1445, 1);
+    poll(1695, 1);
+    REG(0x6000E168u) = 0;
+    poll(1696, 0);
+    s3_coex_force_bt();
+    t_pass("S3 even a long ET timeout cannot preempt RFPLL hopping");
+}
+
+static void test_late_event_end(void) {
+    g_s3_hci_conn_valid = 1;
+    g_s3_ble_adv_active = 0;
+    g_s3_conn_intv_ms = 25;
+    for (u32 i = 0; i < 2000; ++i) {
+        u32 anchor = 1720 + 25 * i;
+        u32 lag = 1 + (i & 1);
+        poll(anchor - 1, 1);
+        ++g_xt_irq_rwble;
+        g_s3_em_et[4] = 8;
+        poll(anchor, 1);
+        g_s3_em_et[4] = 0;
+        poll(anchor + lag, 0);
+        CHECK_EQ(g_s3_tdm_p0_len, 10 - lag, "deduct event tail from grant");
+        CHECK_EQ(s3_coex_wifi_allowed(8), 1, "retune fits at start");
+        CHECK_EQ(s3_coex_wifi_allowed(10), 0, "no long frame in narrow grant");
+        now = anchor + 3;
+        CHECK_EQ(s3_coex_wifi_allowed(8), 0, "retune cannot overrun");
+        poll(anchor + 10, 1);
+    }
+    g_s3_hci_conn_valid = 0;
+    g_s3_ble_adv_active = 1;
+    t_pass("S3 2000 delayed event ends at 25ms without starvation");
+}
+
+#ifndef COEX_ROM_ELF
+static void test_timer_rejection(void) {
+    for (fault = 1; fault <= 2; ++fault) {
+        u32 count = g_s3_coex_grants[0];
+        u32 t = now;
+        g_s3_coex_grants[3] = 0; /* simulate a reboot for each fault */
+        poll(t + 25, 0);
+        CHECK_EQ(g_s3_coex_grants[3], 1, "sticky fallback on bad readback");
+        poll(t + 53, 1);
+        poll(t + 78, 1);
+        poll(t + 92, 0);
+        CHECK_EQ(g_s3_coex_grants[0], count, "software-only after error");
+        poll(t + 120, 1);
+    }
+    t_pass("S3 timer programming and enable failures fall back to software");
+}
+#endif
+
+#ifdef COEX_SWEEP
+#include "coex_matrix.inc"
+#else
 void test_main(void) {
     test_handover();
     test_tx_budget();
     test_repeated_handover();
     test_wrap();
     test_retune_grant();
+    test_priorities();
+    test_fallback_guards();
+    test_late_event_end();
+#ifndef COEX_ROM_ELF
+    test_timer_rejection();
+#endif
     sys_exit(0);
 }
+#endif

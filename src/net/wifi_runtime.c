@@ -518,6 +518,31 @@ u32 mc_wifi_rt_is_awake(void) {
     return (g_wifi_active != 0u && g_wifi_ps_asleep == 0u) ? 1u : 0u;
 }
 
+#if defined(ARCH_XTENSA)
+/* Estimate the next three AP beacons from RX time. RX may lag the actual
+ * TBTT, so this is a priority hint only. Keep the 1024 us TU fractional
+ * part and bound the age before converting milliseconds to microseconds. */
+static u32 g_wifi_beacon_ms, g_wifi_beacon_period_us;
+
+u32 mc_wifi_rt_coex_hint(u32 now_ms, u32 lookahead_ms) {
+    if (!mc_wifi_rt_is_awake() || g_wifi_mac.mode != WIFI_MODE_STA) return WIFI_PTI_DATA;
+    u32 state = g_wifi_mac.state;
+    if (state == WIFI_ST_SCAN) return WIFI_PTI_SCAN;
+    if ((state >= WIFI_ST_AUTH && state < WIFI_ST_CONNECTED) ||
+        (state == WIFI_ST_CONNECTED && !g_wifi_net.ip))
+        return WIFI_PTI_JOIN;
+    u32 age = now_ms - g_wifi_beacon_ms;
+    u32 period = g_wifi_beacon_period_us;
+    if (state != WIFI_ST_CONNECTED || !period || age > 3100u) return WIFI_PTI_DATA;
+    age *= 1000u;
+    for (u32 due = period; due <= 3u * period; due += period) {
+        if (due + 3000u >= age && due <= age + lookahead_ms * 1000u)
+            return WIFI_PTI_BEACON;
+    }
+    return WIFI_PTI_DATA;
+}
+#endif
+
 static u32 wrt_bssid_is_banned(const u8 bssid6[6], u32 now_ms) {
     for (u32 i = 0u; i < 4u; i++) {
         if (!g_wifi_ban[i].valid) continue;
@@ -595,6 +620,9 @@ static void wrt_commit_cand(u32 now_ms) {
 }
 
 static void wrt_reset_session_vars(u32 ps_enable) {
+#if defined(ARCH_XTENSA)
+    g_wifi_beacon_period_us = 0u;
+#endif
     memset(&g_wifi_cand, 0, sizeof(g_wifi_cand));
     memset(g_wifi_ban, 0, sizeof(g_wifi_ban));
     g_wifi_scan_pass      = 0u;
@@ -3034,6 +3062,9 @@ static void wrt_on_ip_lost(u32 now_ms) {
 }
 
 static void wrt_on_link_down(u32 now_ms, u32 clear_bssid) {
+#if defined(ARCH_XTENSA)
+    g_wifi_beacon_period_us = 0u;
+#endif
     /* Must NOT touch g_wifi_tx802 (may hold pending AUTH reply from mc_wifi_handle_rx). */
     g_wifi_net.ip             = 0u;
     g_wifi_net.dhcp_state     = (u8)DHCP_ST_DISCOVER;
@@ -3720,6 +3751,19 @@ rx_poll:;
     g_wifi_rx_cnt++;
     g_wifi_rx_last_ms = now_ms ? now_ms : 1u;
     g_wifi_rx_stalls  = 0u;
+
+#if defined(ARCH_XTENSA)
+    if (g_wifi_mac.mode == WIFI_MODE_STA && g_wifi_mac.state == WIFI_ST_CONNECTED &&
+        rx_len >= 36u && g_wifi_rx802[0] == WLAN_SUB_BEACON &&
+        memcmp(g_wifi_rx802 + 10u, g_wifi_mac.bssid, 6u) == 0 &&
+        memcmp(g_wifi_rx802 + 16u, g_wifi_mac.bssid, 6u) == 0) {
+        u32 tu = g_wifi_rx802[32] | ((u32)g_wifi_rx802[33] << 8);
+        if (tu >= 25u && tu <= 1000u) {
+            g_wifi_beacon_ms = now_ms;
+            g_wifi_beacon_period_us = tu << 10;
+        }
+    }
+#endif
 
     i32 (*rssi_fn)(void) = (i32 (*)(void))mc_weak_ptr(hal_wifi_last_rssi);
     i32 rx_rssi = rssi_fn ? rssi_fn() : 0;

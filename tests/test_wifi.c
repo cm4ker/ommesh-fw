@@ -4967,9 +4967,16 @@ static void test_wifi_d352_regressions(void) {
 
         /* 2B: ARP KA probe #3 drops 6M->1M on mixed AP, and 4-probe timeout resets 6M->1M before AUTH */
         CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"KaAP", 4u, (const u8 *)"", 0u), 0u, "D352-KA: start");
+#if defined(ARCH_XTENSA)
+        extern u32 mc_wifi_rt_coex_hint(u32 now_ms, u32 lookahead_ms);
+        CHECK_EQ(mc_wifi_rt_coex_hint(999u, 20u), WIFI_PTI_SCAN, "coex scan");
+#endif
         u32 bcn_l = t_build_custom_beacon(bssid_mix, "KaAP", 11u, 0x0401u,
                                           rates_mix, sizeof(rates_mix), NULL, 0u, NULL, 0u, NULL, 0u, frame_b);
         memcpy(g_hal_rx_buf, frame_b, bcn_l); g_hal_rx_len = bcn_l; mc_wifi_rt_poll(1000u);
+#if defined(ARCH_XTENSA)
+        CHECK_EQ(mc_wifi_rt_coex_hint(1000u, 20u), WIFI_PTI_JOIN, "coex authentication");
+#endif
         memset(frame_a, 0, 32u);
         frame_a[0] = (u8)WLAN_SUB_AUTH;
         memcpy(frame_a + 4u, sta_mac, 6u); memcpy(frame_a + 10u, bssid_mix, 6u); memcpy(frame_a + 16u, bssid_mix, 6u);
@@ -4985,6 +4992,23 @@ static void test_wifi_d352_regressions(void) {
         mc_net_arp_update(g_wifi_net, 0x0104A8C0u, bssid_mix);
         /* Keep g_wifi_rx_last_ms fresh with non-unicast beacon so 15s RX stall doesn't interfere */
         memcpy(g_hal_rx_buf, frame_b, bcn_l); g_hal_rx_len = bcn_l; mc_wifi_rt_poll(12000u);
+#if defined(ARCH_XTENSA)
+        CHECK_EQ(mc_wifi_rt_coex_hint(12082u, 20u), WIFI_PTI_DATA, "100 TU exceeds 102ms");
+        CHECK_EQ(mc_wifi_rt_coex_hint(12083u, 20u), WIFI_PTI_BEACON, "AP beacon expected");
+        CHECK_EQ(mc_wifi_rt_coex_hint(12071u, 32u), WIFI_PTI_BEACON, "long BLE gap");
+        CHECK_EQ(mc_wifi_rt_coex_hint(12288u, 20u), WIFI_PTI_BEACON, "third prediction");
+        CHECK_EQ(mc_wifi_rt_coex_hint(12409u, 20u), WIFI_PTI_DATA, "expired beacon hint");
+        for (u32 i = 0; i < 4u; ++i) {
+            memcpy(g_hal_rx_buf, frame_b, bcn_l);
+            if (i == 0) g_hal_rx_buf[16] ^= 1u;
+            if (i == 1) g_hal_rx_buf[10] ^= 1u;
+            if (i == 2) g_hal_rx_buf[32] = 0u;
+            g_hal_rx_len = i == 3 ? 32u : bcn_l;
+            mc_wifi_rt_poll(12500u + i);
+        }
+        CHECK_EQ(mc_wifi_rt_coex_hint(12590u, 20u), WIFI_PTI_DATA, "ignore foreign or invalid beacons");
+        t_pass("S3 Wi-Fi scan, join and beacon prediction for the associated AP");
+#endif
         g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
         mc_wifi_rt_poll(21100u); /* KA probe #1 (ka_probes 0->1) at 6M */
         CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_6M, "D352-KA: probe #1 at 6M");

@@ -379,6 +379,9 @@ u32  mc_wifi_rt_get_mqtt_broker_state(u32 idx);
 u32  mc_wifi_rt_pick_sntp_ip(u32 attempt);
 void mc_wifi_rt_set_node(void *node);
 u32  mc_wifi_rt_is_awake(void);
+#if defined(ARCH_XTENSA)
+u32  mc_wifi_rt_coex_hint(u32 now_ms, u32 lookahead_ms);
+#endif
 u32  mc_wifi_rt_fwfetch_progress(u32 *out_done, u32 *out_total);
 void mc_wifi_rt_wake_now(void);
 void mc_wifi_rt_set_ps(u32 en, u32 now_ms);

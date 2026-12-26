@@ -31,6 +31,26 @@ class StressProbeTests(unittest.TestCase):
         self.assertEqual((snap.interval_ms, snap.tx_depth, snap.tx_queued, snap.tx_full,
                           snap.tx_aborts, snap.ble_wedges), (25, 12, 15, 1, 1, 0))
         self.assertEqual((snap.ble_conn, snap.ble_enc, snap.wifi_rx), (1, 1, 57))
+        self.assertEqual(snap.timer_grants, -1)
+
+    def test_timer_telemetry_and_rejection(self):
+        probe = Mock(spec=SerialProbe)
+        probe.dollar.side_effect = [
+            "[REC] 2EE0 1 0 0 0 0 1388 0 12 23", "[LLCP] 0 2 0",
+            "[COEX] 2EE0 19 C F 2 1 1 1A 0D 09 0",
+        ]
+        probe.cli.side_effect = ["BLE 8 00010100 00010002 0",
+                                 "WIFI MAC=00 st=6 ip=192.0.2.1 rx=57 ch=4"]
+        snap = SerialProbe.snapshot(probe)
+        self.assertEqual((snap.timer_grants, snap.priority_grants, snap.beacon_grants,
+                          snap.timer_fault), (26, 13, 9, 0))
+        good = replace(snap, timer_grants=45, uptime_s=22)
+        self.assertFalse(check_links([snap, good], self.stats, self.args))
+        for field, value in (("timer_grants", 26), ("timer_grants", -1),
+                             ("beacon_grants", 14), ("timer_fault", 1)):
+            with self.subTest(field=field):
+                self.assertTrue(check_links([snap, replace(good, **{field: value})],
+                                            self.stats, self.args))
 
     def test_serial_formats(self):
         probe = SerialProbe.__new__(SerialProbe)
