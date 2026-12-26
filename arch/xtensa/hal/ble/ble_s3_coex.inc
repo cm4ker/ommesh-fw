@@ -209,7 +209,7 @@ _s3_coex_left_us:
 
 /* Select a one-tick grant from the IRQ clock. Keep the existing 250us
  * cushion for 1ms. Only the exact 7.5ms period can use the late path.
- * Leave room for 32us of setup at the minimum. Charge the actual ROM lag. */
+ * Charge the actual ROM lag. The last PLCP0 check charges setup time. */
     .section .text._s3_short_plan, "ax", @progbits
     .align 4
     .literal_position
@@ -230,7 +230,7 @@ _s3_short_plan:
     movi    a4, g_s3_conn_intv_ms
     l32i    a4, a4, 0
     bnei    a4, 7, 2f
-    movi    a4, 480
+    movi    a4, 354
     bltu    a10, a4, 2f
     movi    a4, 992
     min     a2, a10, a4
@@ -261,7 +261,7 @@ _s3_short_on_time:
     bltu    a10, a4, 2f
     mov     a2, a5
     retw.n
-1:  movi    a5, 448
+1:  movi    a5, 354
     bltu    a10, a5, 2f
     min     a2, a10, a4
     retw.n

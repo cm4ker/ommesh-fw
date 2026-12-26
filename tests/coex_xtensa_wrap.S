@@ -2,6 +2,7 @@
  * The test supplies the ROM scheduler and replaces the privileged interrupt
  * mask functions with C hooks via weak linkage. No firmware test switches. */
 #include "ble_consts.inc"
+    .weak s3_rwble_hw_disable
     .weak s3_osi_int_disable
     .weak s3_osi_int_restore
     .set test_irq_masked, 0
@@ -35,7 +36,7 @@
     .endif
     .endif
     .set mock_rom, 0
-    .irp rom, ROM_S3_ETS_DELAY_US, ROM_S3_SET_CHAN_REG
+    .irp rom, ROM_S3_ETS_DELAY_US, ROM_S3_SET_CHAN_REG, hal_wifi_rf_wake
     .ifc "\val","\rom"
     .set mock_rom, 1
     .endif
@@ -83,6 +84,7 @@
 #define wsr test_wsr
 #define rsync
 #include "../arch/xtensa/hal/wifi_s3.S"
+    .globl s3_ble_ctrl_stop
     .globl s3_ble_ctrl_poll
     .globl g_s3_coex_last_us
     .globl g_s3_coex_bt_boost_ms
@@ -99,4 +101,6 @@
     .globl g_s3_tx_pend_len
     .globl g_s3_tx_pend_head
     .globl g_s3_tx_pend_tail
+    .globl g_s3_tx_desc
+    .globl g_s3_tx_pend_buf
     .globl g_s3_tx_buf

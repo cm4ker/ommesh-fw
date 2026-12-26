@@ -6,6 +6,7 @@ __attribute__((section(".coex_mmio")))
 #endif
 volatile u32 regs[0x36000 / 4];
 extern void s3_ble_ctrl_poll(void);
+extern void s3_ble_ctrl_stop(void);
 extern void s3_coex_force_bt(void);
 extern void s3_coex_prepare_flash(void);
 extern u32 s3_coex_wifi_allowed(u32 duration_ms);
@@ -20,7 +21,8 @@ extern u32 g_s3_ble_running, g_s3_wifi_up, g_s3_coex_phase, g_s3_coex_last_us;
 extern u32 g_s3_coex_bt_boost_ms, g_s3_coex_et_forced, g_s3_tdm_p0_len;
 extern u32 g_s3_tx_pend_cnt;
 extern u32 g_s3_coex_tx_aborts, g_s3_wifi_queue_stats[3];
-extern u8 g_s3_tx_buf[];
+extern u8 g_s3_tx_buf[], g_s3_tx_pend_buf[];
+extern u32 g_s3_tx_desc[], g_s3_tx_pend_tail;
 
 extern u32 g_s3_hci_conn_valid, g_s3_conn_intv_ms, g_s3_coex_llcp_hold_ms;
 extern u32 g_s3_tdm_cadence;
@@ -89,6 +91,8 @@ void test_timer_enable(u32 slot) {
 
 void ROM_RWIP_SCHEDULE(void) {}
 void coex_rom_noop(void) {}
+void s3_intc_disable(void) {}
+void s3_rwble_hw_disable(void) {}
 void test_tune_pulse(u32 delay_us) {
     u32 idx = (REG(0x6000E150u) >> 20) & 255u;
     CHECK_EQ(delay_us, 1, "lock settling delay");
@@ -1094,9 +1098,30 @@ static void test_skew(void) {
 
 /* The standalone arbiter harness has no network stack. Enable just
  * this one rate for late-window tests. The Wi-Fi suite tests AP policy. */
-static u32 late_ofdm;
-__attribute__((weak)) u32 mc_wifi_rt_short_rate(const u8 *p, u32 len, u32 saved, u32 us) {
-    return late_ofdm && p && len == 1556 && saved == 0 && us >= 448 && us < 1000 ? 12 : 0;
+static u32 late_ofdm, late_launch_lag;
+__attribute__((weak)) u32 mc_wifi_rt_short_rate(const u8 *p, u32 len, u32 saved, u32 us, u32 *launch_us) {
+    if (!late_ofdm || !p || len != 1556 || saved || us < 370 || us >= 1000) return 0;
+    if (launch_us) {
+        *launch_us = us - 370;
+        CLOCK += late_launch_lag;
+    }
+    return 12;
+}
+
+static void test_systimer_millis(void) {
+    extern u32 xt_systimer_millis(u32 hi,u32 lo);
+    extern u32 xt_udiv64_32(u32 hi,u32 lo,u32 divisor);
+    const u32 lo[]={0,1,127,128,15999,16000,16001,0xfffffffe,0xffffffff};
+    for (u32 j=0; j<9; ++j) {
+        for (u32 i=0; i<2048; ++i) {
+            u32 hi=(i*0x9e3779b9u)&0xfffff;
+            if (i==1) hi=0xfffff;
+            if (i==2) hi=15999;
+            if (i==3) hi=16000;
+            CHECK_EQ(xt_systimer_millis(hi,lo[j]),xt_udiv64_32(hi,lo[j],16000),"SYSTIMER quotient");
+        }
+    }
+    t_pass("S3 52-bit SYSTIMER boundaries and millisecond wrap");
 }
 
 static void test_late_ofdm(void) {
@@ -1106,29 +1131,48 @@ static void test_late_ofdm(void) {
     hal_wifi_set_tx_rate(0);
     CHECK_EQ(hal_wifi_tx_raw(frame,1556),0,"late head");
     CHECK_EQ(hal_wifi_tx_raw(frame,1556),0,"second late head");
+    CHECK_EQ(hal_wifi_tx_raw(frame,1556),0,"wide late head");
     u32 aborts = g_s3_coex_tx_aborts;
-    for (u32 n=0; n<11; ++n) {
+    for (u32 step=0; step<56; ++step) {
+        /* Try the first launch twice, one us late and exactly on time. */
+        u32 n=step>1 ? step-1 : step;
+        late_launch_lag=step==1 ? 6 : step==2 ? 5 : 0;
         now += 10;
-        g_s3_tdm_irq_ms = now-2;
+        g_s3_tdm_irq_ms = now-(n<=2?3:2);
         g_s3_tdm_sample_ms = now-1;
         g_s3_tdm_irq_seen = ++g_xt_irq_rwble;
         g_s3_coex_last_us = now-4;
         g_s3_tdm_cadence = 0u-(8192+7);
         CLOCK = n==2 ? 0xffffff80u : now*1000u;
-        g_xt_irq_rwble_us = CLOCK-(n==0 ? 2021 : 2000);
+        /* At 599us the twelfth cancellation must keep the head.
+         * At 600us the next head retires on its twelfth cancellation. */
+        u32 elapsed = n<=2 ? 2125 : n<=42 ? 1901 : 1900;
+        g_xt_irq_rwble_us = CLOCK-(n==0 ? 2147 : elapsed);
         s3_ble_ctrl_poll();
         if (!n) {
             CHECK(g_s3_coex_phase && !(TXQ0&TX_BUSY),"refuse outside late guard");
             continue;
         }
-        CHECK_EQ(START0,CLOCK,"exact late start");
-        CHECK_EQ(TIMER0&0xffffff,500,"measured setup, exact remainder");
+        CHECK_EQ(START0,CLOCK-late_launch_lag,"exact late start");
+        if (step==1) {
+            CHECK(!(TXQ0&TX_BUSY) && !depth,"one us late, unlock without TX");
+            CHECK_EQ(g_s3_tx_pend_cnt,3,"no dequeue when late");
+            CHECK(!s3_coex_wifi_allowed(1),"missed opportunity spent");
+            CLOCK=START0+375;
+            s3_ble_ctrl_poll();
+            CHECK(g_s3_coex_phase && !(TIMER0>>31),"release missed grant");
+            continue;
+        }
+        u32 budget=n<=2?375:n<=42?599:600;
+        CHECK_EQ(TIMER0&0xffffff,budget,"measured setup, exact remainder");
         CHECK_EQ(PLCP1,0xc618,"1556+4 at 54 Mbps");
         CHECK_EQ(TXQ0&TX_BUSY,TX_BUSY,"late armed");
-        CHECK_EQ(g_s3_tx_pend_cnt,n<=2?2:1,"head reserved until release");
-        CHECK_EQ(!!(g_s3_tx_buf[1]&8),n!=1 && n!=3,"Retry only for cancelled head");
+        CHECK_EQ(g_s3_tx_pend_cnt,n<=2?3:n<=42?2:1,"head reserved until release");
+        u8 *dma=(u8*)g_s3_tx_desc[1];
+        CHECK(dma==g_s3_tx_pend_buf+1600*g_s3_tx_pend_tail,"pinned DMA source");
+        CHECK_EQ(!!(dma[1]&8),n!=1 && n!=3 && n!=43,"Retry only for cancelled head");
         CHECK(!s3_coex_wifi_allowed(1),"no reuse");
-        CLOCK += 499;
+        CLOCK = START0+budget-1;
         s3_ble_ctrl_poll();
         CHECK(!g_s3_coex_phase && (TXQ0&TX_BUSY),"drain through last us");
         if (n==2) TXQ0=0;
@@ -1140,9 +1184,34 @@ static void test_late_ofdm(void) {
         s3_ble_ctrl_poll();
         g_s3_em_et[4]=g_s3_coex_llcp_hold_ms=0;
         CHECK(g_s3_coex_phase && !(TXQ0&TX_BUSY) && !(TIMER0>>31) && !depth,"late release");
-        CHECK_EQ(g_s3_tx_pend_cnt,n==1?2:n==10?0:1,"retire on clear or retry bound");
+        CHECK_EQ(g_s3_tx_pend_cnt,n==1?3:n<42?2:n<54?1:0,"retire on clear or retry bound");
     }
-    CHECK_EQ(g_s3_coex_tx_aborts,aborts+9,"one completion and nine cancellations");
+    CHECK_EQ(g_s3_coex_tx_aborts,aborts+53,"one completion and 53 cancellations");
+    /* A controller stop bypasses the poll-loop handback. In both
+     * cases Wi-Fi must be able to drain its queue with BLE off. */
+    for (u32 busy=0; busy<=1; ++busy) {
+        CHECK_EQ(hal_wifi_tx_raw(frame,1556),0,"stop head");
+        now+=10;
+        g_s3_tdm_irq_ms=now-2;
+        g_s3_tdm_sample_ms=now-1;
+        g_s3_tdm_irq_seen=++g_xt_irq_rwble;
+        g_s3_coex_last_us=now-4;
+        g_s3_tdm_cadence=0u-(8192+7);
+        CLOCK=now*1000u;
+        g_xt_irq_rwble_us=CLOCK-2000;
+        s3_ble_ctrl_poll();
+        CHECK((TXQ0&TX_BUSY) && g_s3_tx_pend_cnt==1,"stop with pinned DMA");
+        if (!busy) TXQ0=0;
+        s3_ble_ctrl_stop();
+        CHECK(!depth && !g_s3_ble_running && !(TIMER0>>31) && !(TXQ0&TX_BUSY),"stop releases radio");
+        CHECK_EQ(g_s3_tx_pend_cnt,busy,"retire completed DMA only");
+        s3_wifi_flush_pending_tx();
+        CHECK(!g_s3_tx_pend_cnt,"no stranded head after stop");
+        CHECK_EQ(!!(TXQ0&TX_BUSY),busy,"ordinary retry after stop");
+        if (busy) CHECK(g_s3_tx_buf[1]&8,"cancelled head retried");
+        TXQ0=0;
+        g_s3_ble_running=g_s3_coex_phase=1;
+    }
     g_s3_conn_intv_ms=25;
     g_s3_tdm_cadence=manual_irq_time=late_ofdm=0;
     t_pass("S3 sub-ms deadline, exact 7.5ms, cancellation, FIFO retry and retirement");
@@ -1317,6 +1386,7 @@ void test_main(void) {
     test_dense_links();
     test_skew();
     test_short_ofdm();
+    test_systimer_millis();
     test_late_ofdm();
     test_revalidate();
     test_long_link();

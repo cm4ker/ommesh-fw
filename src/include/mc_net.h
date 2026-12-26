@@ -381,7 +381,9 @@ void mc_wifi_rt_set_node(void *node);
 u32  mc_wifi_rt_is_awake(void);
 #if defined(ARCH_XTENSA)
 u32  mc_wifi_rt_coex_rx(void);
-u32  mc_wifi_rt_short_rate(const u8 *frame, u32 len, u32 saved, u32 budget_us);
+/* For sub-ms grants only, return the latest age at the final PLCP0 check
+ * in launch_us when supplied. Zero PLCP means no launch. */
+u32  mc_wifi_rt_short_rate(const u8 *frame, u32 len, u32 saved, u32 budget_us, u32 *launch_us);
 u32  mc_wifi_rt_short_defer(u32 now_ms);
 u32  mc_wifi_rt_coex_hint(u32 now_ms, u32 lookahead_ms);
 #endif

@@ -118,7 +118,7 @@ g_s3_phy_param:
 g_s3_tx_pend_buf:
     .space (S3_TX_PEND_CNT * S3_TX_PEND_STRIDE)
 g_s3_tx_pend_len:
-    .space (S3_TX_PEND_CNT * 4)     /* bit31 late TX in flight, 26:24 retries, 20:16 rate, 15:0 length */
+    .space (S3_TX_PEND_CNT * 4)     /* bit31 late TX in flight, 29:24 retries, 20:16 rate, 15:0 length */
 g_s3_tx_pend_head:
     .space 4
 g_s3_tx_pend_tail:
@@ -1961,6 +1961,7 @@ hal_wifi_poll_rx:
     .type s3_wifi_short_pending, @function
 s3_wifi_short_pending:
     entry   sp, 32
+    mov     a14, a3                         /* optional latest launch age */
     mov     a13, a2                         /* exact TIMER0 budget in us */
     movi    a2, 0
     .irp flag, g_s3_wifi_ch_pend, g_s3_wifi_rec_pend, g_s3_rf_asleep, g_s3_wifi_rx_quiesced
@@ -2034,11 +2035,20 @@ _s3_wifi_tx_hw_now:
     movi    a8, g_s3_tx_pend_len
     addx4   a7, a7, a8
     s32i    a7, sp, 4
-4:  call8   s3_wifi_short_pending
+4:  movi    a11, 0
+    s32i    a11, sp, 8
+    addi    a11, sp, 8
+    call8   s3_wifi_short_pending
     beqz    a10, .Ls3t_refuse
     mov     a4, a10
-    movi    a8, s3_coex_wifi_allowed
     movi    a10, 1
+    /* No copy on a late launch. Let s3_coex_wifi_lock perform the
+     * only admission check, after preparing the FIFO's FCS space. */
+    l32i    a7, sp, 4
+    beqz    a7, 5f
+    s32i    a10, sp, 0
+    j       .Ls3t_start
+5:  movi    a8, s3_coex_wifi_allowed
     j       3f
 2:  srli    a10, a3, 7                      /* normal DSSS airtime */
     movi    a7, 0x0B
@@ -2053,6 +2063,11 @@ _s3_wifi_tx_hw_now:
     movi    a2, -1                          /* caller retains the frame */
     retw.n
 .Ls3t_start:
+    /* Only the pinned head survives until handback. It is aligned,
+     * in DMA-capable internal RAM and has room for the four FCS bytes. */
+    l32i    a8, sp, 4
+    mov     a10, a2
+    bnez    a8, .Ls3t_fcs
     movi    a10, g_s3_tx_buf
     mov     a8, a5
     movi    a5, 0
@@ -2092,7 +2107,9 @@ _s3_wifi_tx_hw_now:
     beqz    a10, .Ls3t_refuse
     mov     a8, a10
 1:  s32i    a8, sp, 0
+    l32i    a7, sp, 4
     movi    a10, g_s3_tx_buf
+    movnez  a10, a2, a7
     /* DMA descriptor MUST carry len+4 in BOTH len[23:12] and size[11:0] matching PLCP1! */
     addi    a6, a3, 4                       /* a6 = total MPDU len including 4-byte FCS */
     movi    a5, g_s3_tx_desc
@@ -2152,11 +2169,24 @@ _s3_wifi_tx_hw_now:
 .Ls3t_mcast:
     or      a6, a6, a7
     movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP0)
-    s32i    a6, a8, 0
-    memw
     movi    a7, 0xC0000000
-    or      a6, a6, a7
-    s32i    a6, a8, 0
+    or      a7, a6, a7
+    /* Charge real elapsed time through all descriptor and register
+     * preparation. Both writes below are still under the lock. */
+    l32i    a9, sp, 4
+    beqz    a9, 3f
+    movi    a9, 0x600350AC
+    memw
+    l32i    a10, a9, 0
+    l32i    a11, sp, 8
+    movi    a9, 0x60035000
+    memw
+    l32i    a9, a9, 0
+    sub     a9, a9, a10
+    bltu    a11, a9, .Ls3t_missed
+3:  s32i    a6, a8, 0
+    memw
+    s32i    a7, a8, 0
     memw
     /* Keep a late head pinned through the handback. A nonzero
      * return prevents flush_pending_tx from retiring this slot. */
@@ -2170,11 +2200,20 @@ _s3_wifi_tx_hw_now:
     beqz    a8, 1f
     callx8  a8
 1:  retw.n
+.Ls3t_missed:
+    /* The opportunity is spent. No enable, dequeue, or Retry bit. */
+    l32i    a8, sp, 0
+    beqz    a8, .Ls3t_refuse
+    callx8  a8
+    j       .Ls3t_refuse
     .size _s3_wifi_tx_hw_now, .-_s3_wifi_tx_hw_now
 
 /* Called with interrupts masked at handback. Only an explicit TXQ0
  * cancellation retries. Keep the sequence number, PN and saved rate,
- * set the 802.11 Retry bit and bound head-of-line blocking to 8 tries.
+ * set the 802.11 Retry bit. A 600us grant leaves at least eight long
+ * slots even with a 440us attempt at 54M. Bound head-of-line blocking
+ * there to 12 attempts. Tighter grants can need more chances. The
+ * hardware retry limit is unchanged.
  * A clear TXQ0 is not proof of ACK. Normal WMAC failure handling stays. */
     .section .text.s3_wifi_short_done, "ax", @progbits
     .align 4
@@ -2195,8 +2234,15 @@ s3_wifi_short_done:
     l32i    a9, a8, 0
     bgez    a9, 3f
     beqz    a2, 1f
-    extui   a10, a9, 24, 3
-    beqi    a10, 7, 1f
+    extui   a10, a9, 24, 6
+    movi    a11, 39
+    movi    a12, g_s3_short_us
+    beqz    a12, 4f
+    l32i    a12, a12, 0
+    movi    a13, 600
+    bltu    a12, a13, 4f
+    movi    a11, 11
+4:  bgeu    a10, a11, 1f
     movi    a10, 0x81000000                /* clear bit 31 and increment attempts */
     add     a9, a9, a10
     s32i    a9, a8, 0

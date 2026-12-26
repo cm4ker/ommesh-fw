@@ -1521,7 +1521,21 @@ s3_ble_ctrl_stop:
     movi    a4, g_s3_ble_running
     l32i    a5, a4, 0
     beqz    a5, 1f
-    call8   s3_intc_disable
+    /* A stopped controller will never poll a late handback. Finish
+     * the pinned DMA before disabling BLE or retuning the Wi-Fi path.
+     * Ordinary and full-tick transmissions do not pin the FIFO. */
+    movi    a4, g_s3_coex_phase
+    l32i    a5, a4, 0
+    bnez    a5, 3f
+    movi    a4, g_s3_tdm_p0_len
+    l32i    a5, a4, 0
+    bnei    a5, 1, 3f
+    movi    a4, g_s3_short_us
+    l32i    a5, a4, 0
+    movi    a4, 1000
+    bgeu    a5, a4, 3f
+    call8   s3_coex_force_bt
+3:  call8   s3_intc_disable
     call8   s3_rwble_hw_disable
     movi    a4, g_s3_ble_running;    movi a5, 0; s32i a5, a4, 0
     call8   _s3_coex_drop_rx
@@ -2140,14 +2154,16 @@ s3_ble_ctrl_poll:
      * Opportunistic RX does not require extending the timer. */
     addi    a11, a11, -6
     bgez    a11, 3f
-    /* The 7ms floor loses half a millisecond. At age 2 only the
+    /* The 7ms floor loses half a millisecond. At ages 2 or 3 only the
      * precise timestamp can distinguish a late slot from no room. */
     bnei    a3, 7, .Ltdm_bt_stay
-    bnei    a11, -1, .Ltdm_bt_stay
+    addi    a11, a11, 2
+    bltz    a11, .Ltdm_bt_stay
     j       4f
 3:  bgeui   a11, 2, 1f
 4:  call8   _s3_short_plan
     beqz    a10, .Ltdm_bt_stay
+    movi    a11, 0                           /* planning only */
     movi    a8, s3_wifi_short_pending
     beqz    a8, .Ltdm_bt_stay
     callx8  a8
