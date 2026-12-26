@@ -5,6 +5,8 @@ volatile u32 regs[0x36000 / 4];
 extern void s3_ble_ctrl_poll(void);
 extern i32 hal_wifi_tx_raw(const u8 *frame, u32 len);
 extern void hal_wifi_set_tx_rate(u32 rate);
+extern void hal_wifi_set_channel(u32 channel);
+extern u32 g_s3_wifi_ch_pend;
 extern void s3_wifi_flush_pending_tx(void);
 extern u32 app_plat_serial_dollar_cmd(const u8 *line, u32 len);
 extern u32 g_s3_ble_running, g_s3_wifi_up, g_s3_coex_phase, g_s3_coex_last_us;
@@ -18,6 +20,7 @@ extern u32 g_s3_ble_adv_active;
 u32 g_esp_sim_flash_ptr = 1u;
 u32 g_xt_irq_rwble, g_s3_em_et[16 * 4];
 static u32 now, depth, inject_hold, irq_on_mask;
+static u32 tunes, tuned_idx;
 static u8 frame[1556] = { 0x08, 0x01 };
 static u8 serial[128];
 
@@ -27,6 +30,11 @@ static u8 serial[128];
 #define TX_BUSY 0xC0000000u
 
 void ROM_RWIP_SCHEDULE(void) {}
+void coex_rom_noop(void) {}
+void s3_set_chan_freq_sw_start(u32 idx) {
+    tuned_idx = idx;
+    ++tunes;
+}
 u32 hal_millis(void) { return now; }
 void s3_osi_int_disable(void) {
     ++depth;
@@ -240,10 +248,56 @@ static void test_wrap(void) {
     t_pass("S3 GATT boost, millisecond wrap and Wi-Fi only");
 }
 
+static void test_retune_grant(void) {
+    TXQ0 = 0;
+    g_s3_ble_running = g_s3_ble_adv_active = g_s3_coex_phase = 1;
+    g_s3_hci_conn_valid = 0;
+    g_s3_coex_last_us = 900;
+    poll(939, 0);
+    hal_wifi_set_channel(1);
+    CHECK_EQ(tuned_idx, 12, "first channel applied");
+    CHECK_EQ(hal_wifi_tx_raw(frame, 64), 0, "TX before channel change");
+    hal_wifi_set_channel(6);
+    CHECK_EQ(tunes, 1, "no RFPLL retune under active TXQ0");
+    CHECK_EQ(hal_wifi_tx_raw(frame, 64), 0, "accept frame for channel 6");
+    poll(941, 0);
+    CHECK_EQ(g_s3_wifi_ch_pend, 1, "pending until TX completes");
+    TXQ0 = 0;
+    poll(943, 0);
+    CHECK_EQ(tuned_idx, 37, "retune after TX");
+    CHECK_EQ(TXQ0 & TX_BUSY, TX_BUSY, "queue resumes after retune");
+    t_pass("S3 channel change waits for in-flight Wi-Fi TX");
+
+    TXQ0 = 0;
+    now = 962; /* 5ms left: a short TX would fit but not the RFPLL retry budget */
+    hal_wifi_set_channel(11);
+    CHECK_EQ(tunes, 2, "too late to retune");
+    CHECK_EQ(hal_wifi_tx_raw(frame, 64), 0, "accept frame for channel 11");
+    s3_wifi_flush_pending_tx();
+    CHECK_EQ(g_s3_tx_pend_cnt, 1, "retain until channel applied");
+    CHECK_EQ(TXQ0, 0, "no TX on previous channel");
+    poll(967, 1);
+    poll(1006, 0);
+    CHECK_EQ(tuned_idx, 62, "retuned in new Wi-Fi window");
+    CHECK_EQ(TXQ0 & TX_BUSY, TX_BUSY, "frame sent after channel change");
+    TXQ0 = 0;
+    g_s3_coex_llcp_hold_ms = 1050;
+    hal_wifi_set_channel(3);
+    CHECK_EQ(tunes, 3, "new LLCP hold blocks channel change before poll");
+    poll(1008, 1);
+    poll(1050, 0);
+    CHECK_EQ(tuned_idx, 22, "retuned after LLCP");
+    now = 1078;
+    hal_wifi_set_channel(13);
+    CHECK_EQ(tunes, 4, "expired grant blocks retune before poll");
+    t_pass("S3 RFPLL budget, pending channel and LLCP take precedence over TX");
+}
+
 void test_main(void) {
     test_handover();
     test_tx_budget();
     test_repeated_handover();
     test_wrap();
+    test_retune_grant();
     sys_exit(0);
 }

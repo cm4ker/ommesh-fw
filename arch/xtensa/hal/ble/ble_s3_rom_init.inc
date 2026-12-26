@@ -1643,17 +1643,16 @@ _s3_et_is_active:
     s32i    a12, a11, 0
     .endm
 
-/* u32 s3_coex_tx_allowed(u32 bytes, u32 rate). The Wi-Fi poll and the
- * controller poll are cooperative, so the owner alone is not a deadline.
- * Estimate a single attempt (payload plus preamble, ACK and tick rounding).
- * A large 1M frame may need the TX grace on the shortest windows. Always
- * allow the first two ticks so such a frame cannot block the entire FIFO. */
-    .section .text.s3_coex_tx_allowed, "ax", @progbits
+/* u32 s3_coex_wifi_allowed(u32 duration_ms). Wi-Fi supplies the requested
+ * airtime or RFPLL tuning budget. Check the live deadline even if the BLE
+ * poll has not yet run. The first two ticks of a window (minimum 10ms)
+ * fit a retune and allow a long 1M frame to use TX grace on short links. */
+    .section .text.s3_coex_wifi_allowed, "ax", @progbits
     .align 4
     .literal_position
-    .globl s3_coex_tx_allowed
-    .type s3_coex_tx_allowed, @function
-s3_coex_tx_allowed:
+    .globl s3_coex_wifi_allowed
+    .type s3_coex_wifi_allowed, @function
+s3_coex_wifi_allowed:
     entry   sp, 32
     movi    a4, g_s3_ble_running
     l32i    a4, a4, 0
@@ -1672,19 +1671,14 @@ s3_coex_tx_allowed:
     S3_WIFI_WINDOW a5, a6
     bgeu    a4, a5, .Ltx_wait
     sub     a5, a5, a4
-    srli    a6, a2, 7                       /* ~125 bytes/ms at 1M */
-    movi    a7, 0x0B
-    bne     a3, a7, 1f
-    srli    a6, a2, 9                       /* conservative for 6M OFDM */
-1:  addi    a6, a6, 2
-    bltu    a5, a6, .Ltx_wait
+    bltu    a5, a2, .Ltx_wait
 .Ltx_allow:
     movi    a2, 1
     retw.n
 .Ltx_wait:
     movi    a2, 0
     retw.n
-    .size s3_coex_tx_allowed, .-s3_coex_tx_allowed
+    .size s3_coex_wifi_allowed, .-s3_coex_wifi_allowed
 
     .section .text.s3_ble_ctrl_poll, "ax", @progbits
     .align 4
@@ -2155,17 +2149,17 @@ s3_ble_ctrl_poll:
     beqz    a4, 3f
     l32i    a5, a4, 0
     beqz    a5, 3f
-    movi    a5, 0
-    s32i    a5, a4, 0
     movi    a8, hal_wifi_set_channel
     beqz    a8, 3f
     movi    a10, 1
-    movi    a4, g_s3_wifi_ch
-    beqz    a4, 4f
-    l32i    a5, a4, 0
+    movi    a9, g_s3_wifi_ch
+    beqz    a9, 4f
+    l32i    a5, a9, 0
     beqz    a5, 4f
     mov     a10, a5
 4:  callx8  a8
+    l32i    a5, a4, 0
+    bnez    a5, .Ltdm_done                   /* still waiting for RFPLL time or TXQ0 */
 3:  movi    a8, s3_wifi_flush_pending_tx
     beqz    a8, .Ltdm_done
     callx8  a8

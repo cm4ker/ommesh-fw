@@ -73,7 +73,7 @@
     .weak hal_cpu_set_pll80
     .weak g_s3_ble_running
     .weak g_s3_coex_phase
-    .weak s3_coex_tx_allowed
+    .weak s3_coex_wifi_allowed
     .weak g_esp_sim_flash_ptr
 
 /* --- Static DMA Descriptor Ring & Buffers in DRAM (.bss) --- */
@@ -792,7 +792,21 @@ hal_wifi_set_channel:
     movi    a4, g_s3_coex_phase
     beqz    a4, .Ls3c_hw_lut
     l32i    a4, a4, 0
-    beqz    a4, .Ls3c_hw_lut
+    bnez    a4, .Ls3c_defer
+    /* A scan or recovery can request a new frequency while the previous
+     * frame is still on air. Keep the requested channel pending until an
+     * idle TXQ0 and enough time for 3 x two 1ms RFPLL waits plus margin. */
+    movi    a4, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP0)
+    memw
+    l32i    a5, a4, 0
+    movi    a6, 0xC0000000
+    bany    a5, a6, .Ls3c_defer
+    movi    a8, s3_coex_wifi_allowed
+    beqz    a8, .Ls3c_hw_lut
+    movi    a10, 8
+    callx8  a8
+    bnez    a10, .Ls3c_hw_lut
+.Ls3c_defer:
     movi    a4, g_s3_wifi_ch_pend
     movi    a5, 1
     s32i    a5, a4, 0
@@ -1900,10 +1914,14 @@ _s3_wifi_tx_hw_now:
     entry   sp, 32
     /* Phase 0 can still be set while the arbiter waits for the previous TX
      * to finish. Check the actual deadline on both direct and FIFO sends. */
-    movi    a8, s3_coex_tx_allowed
+    movi    a8, s3_coex_wifi_allowed
     beqz    a8, .Ls3t_start
-    mov     a10, a3
-    mov     a11, a4
+    /* One attempt including preamble, ACK and tick rounding. */
+    srli    a10, a3, 7                      /* ~125 bytes/ms at 1M */
+    movi    a7, 0x0B
+    bne     a4, a7, 1f
+    srli    a10, a3, 9                      /* conservative for 6M OFDM */
+1:  addi    a10, a10, 2
     callx8  a8
     bnez    a10, .Ls3t_start
     movi    a2, -1                          /* caller retains the frame */
@@ -2082,11 +2100,11 @@ s3_wifi_flush_pending_tx:
     movi    a6, g_s3_wifi_ch_pend
     l32i    a7, a6, 0
     beqz    a7, .Ls3tf_chk_hw
-    movi    a7, 0
-    s32i    a7, a6, 0
-    movi    a6, g_s3_wifi_ch
-    l32i    a10, a6, 0
+    movi    a7, g_s3_wifi_ch
+    l32i    a10, a7, 0
     call8   hal_wifi_set_channel
+    l32i    a7, a6, 0
+    bnez    a7, .Ls3tf_done                 /* don't send on the previous channel */
 
 .Ls3tf_chk_hw:
     movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP0)
@@ -2163,11 +2181,11 @@ hal_wifi_tx_raw:
     movi    a4, g_s3_wifi_ch_pend
     l32i    a5, a4, 0
     beqz    a5, 1f
-    movi    a5, 0
-    s32i    a5, a4, 0
-    movi    a4, g_s3_wifi_ch
-    l32i    a10, a4, 0
+    movi    a5, g_s3_wifi_ch
+    l32i    a10, a5, 0
     call8   hal_wifi_set_channel
+    l32i    a5, a4, 0
+    bnez    a5, .Ls3t_defer
 1:  movi    a4, g_s3_tx_pend_cnt
     l32i    a5, a4, 0
     beqz    a5, 2f
