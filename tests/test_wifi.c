@@ -517,9 +517,9 @@ static void test_wpa2_crypto(void) {
 
 static void test_wifi_pair(const u8 *sta, const u8 *ap) {
     static u8 state[WIFI_STATE_SIZE] ALIGN4, saved[WIFI_STATE_SIZE] ALIGN4;
-    static u8 eth[1522], plain[1516], pair[1624] ALIGN4, guard[1624];
+    static u8 eth[1522], plain[1516], pair[1672] ALIGN4, guard[1672];
     static const u8 llc[] = {0xaa,0xaa,3,0,0,0};
-    static const u16 lengths[] = {1201,1202,1215,1216,1368,1447,1448,1449,1548,1555,1556};
+    static const u16 lengths[] = {690,691,768,780,781,829,1200,1201,1202,1447,1448,1449,1548,1555,1556,1556,1556};
     const u8 *tk = ap + WIFI_OFF_PTK + 32u;
     u8 *pn = state + WIFI_OFF_TX_PN, *out = pair + 4;
     memcpy(state, sta, sizeof(state));
@@ -533,17 +533,22 @@ static void test_wifi_pair(const u8 *sta, const u8 *ap) {
     wr_le32(pn, 0xfffffffeu); wr_le16(pn + 4, 0x1234);
     for (u32 i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
         u32 total = lengths[i] + 40u, first = (total + 1u) >> 1;
-        if (first > 744) first = 744;
+        u32 offset = total <= 820 ? 416u : 800u;
+        state[484] = i & 1 ? 4 : 12;  /* AP supported rates high */
+        wr_le16(state + 384, i == 15 ? 256 : 0); /* Basic 24 */
+        u32 limit = (i & 1) && i != 15 ? 792 : 744;
+        if (first > limit) first = limit;
         u32 second = total - first;
         u32 sn = (4095 + i) & 4095u;
         memcpy(pair, guard, sizeof(pair));
-        CHECK_EQ(mc_wifi_wrap_pair(state, eth, lengths[i] - 34u, out, 1616), total, "pair length");
+        CHECK_EQ(mc_wifi_wrap_pair(state, eth, lengths[i] - 34u, out, 1664), total, "pair length");
         CHECK_EQ(rd_le16(state + WIFI_OFF_SEQ), i, "single sequence with wrap");
         CHECK_MEM(pair, guard, 4, "pair prefix intact");
-        CHECK_MEM(out + first, guard, 752u - first, "first MPDU end");
-        CHECK_MEM(out + 752 + second, guard, 868u - second, "second MPDU end");
+        CHECK_EQ(rd_le16(out + offset - 2u), first, "first MPDU length in FCS gap");
+        CHECK_MEM(out + first, guard, offset - 2u - first, "first MPDU end");
+        CHECK_MEM(out + offset + second, guard, 1668u - offset - second, "second MPDU end");
         for (u32 j = 0; j < 2; j++) {
-            u8 *h = out + 752u*j;
+            u8 *h = out + offset*j;
             u32 n = j ? second : first;
             u32 low = 0xffffffffu + 2u*i + j;
             u32 high = i || j ? 0x1235u : 0x1234u;
@@ -583,36 +588,36 @@ static void test_wifi_pair(const u8 *sta, const u8 *ap) {
     CHECK_MEM(state, saved, sizeof(state), "no state change on refusal"); \
     CHECK_MEM(pair, guard, sizeof(pair), "no partial pair on refusal"); \
 } while (0)
-    REJECT_PAIR(0, 1616);
-    REJECT_PAIR(1166, 1616);
-    REJECT_PAIR(1523, 1616);
-    REJECT_PAIR(~0u, 1616);
-    REJECT_PAIR(1522, 1615);
-    state[WIFI_OFF_MODE] = WIFI_MODE_AP; REJECT_PAIR(1522, 1616);
+    REJECT_PAIR(0, 1664);
+    REJECT_PAIR(655, 1664);
+    REJECT_PAIR(1523, 1664);
+    REJECT_PAIR(~0u, 1664);
+    REJECT_PAIR(1522, 1663);
+    state[WIFI_OFF_MODE] = WIFI_MODE_AP; REJECT_PAIR(1522, 1664);
     state[WIFI_OFF_MODE] = WIFI_MODE_STA;
-    state[WIFI_OFF_STATE] = WIFI_ST_AUTH; REJECT_PAIR(1522, 1616);
+    state[WIFI_OFF_STATE] = WIFI_ST_AUTH; REJECT_PAIR(1522, 1664);
     state[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
-    state[WIFI_OFF_FLAGS] &= (u8)~WIFI_FLG_PTK_VALID; REJECT_PAIR(1522, 1616);
+    state[WIFI_OFF_FLAGS] &= (u8)~WIFI_FLG_PTK_VALID; REJECT_PAIR(1522, 1664);
     state[WIFI_OFF_FLAGS] |= WIFI_FLG_PTK_VALID;
-    state[WIFI_OFF_BSSID] |= 1u; REJECT_PAIR(1522, 1616);
-    memset(state + WIFI_OFF_BSSID, 0, 6); REJECT_PAIR(1522, 1616);
+    state[WIFI_OFF_BSSID] |= 1u; REJECT_PAIR(1522, 1664);
+    memset(state + WIFI_OFF_BSSID, 0, 6); REJECT_PAIR(1522, 1664);
     memcpy(state + WIFI_OFF_BSSID, sta + WIFI_OFF_BSSID, 6);
-    eth[0] |= 1u; REJECT_PAIR(1522, 1616);
-    eth[0] &= 0xfeu; eth[12] = 0x88; eth[13] = 0x8e; REJECT_PAIR(1522, 1616);
+    eth[0] |= 1u; REJECT_PAIR(1522, 1664);
+    eth[0] &= 0xfeu; eth[12] = 0x88; eth[13] = 0x8e; REJECT_PAIR(1522, 1664);
     eth[12] = 8; eth[13] = 0;
     memset(pn, 0xff, 6); pn[0] = 0xfe;
-    REJECT_PAIR(1522, 1616);
-    CHECK_EQ(mc_wifi_wrap_data(state, eth, 1522, out, 1616), 1556, "one final single PN available");
+    REJECT_PAIR(1522, 1664);
+    CHECK_EQ(mc_wifi_wrap_data(state, eth, 1522, out, 1664), 1556, "one final single PN available");
     memcpy(pair, guard, sizeof(pair));
-    REJECT_PAIR(1522, 1616);
-    CHECK_EQ(mc_wifi_wrap_data(state, eth, 1522, out, 1616), 0, "single cannot reuse PN zero");
+    REJECT_PAIR(1522, 1664);
+    CHECK_EQ(mc_wifi_wrap_data(state, eth, 1522, out, 1664), 0, "single cannot reuse PN zero");
     CHECK_MEM(state, saved, sizeof(state), "single exhaustion leaves counters untouched");
     CHECK_MEM(pair, guard, sizeof(pair), "single exhaustion leaves output untouched");
     pn[0] = 0xfd;
-    CHECK_EQ(mc_wifi_wrap_pair(state, eth, 1522, out, 1616), 1596, "last two PNs available");
+    CHECK_EQ(mc_wifi_wrap_pair(state, eth, 1522, out, 1664), 1596, "last two PNs available");
     CHECK_EQ(pn[0], 0xff, "last PN used");
     memcpy(pair, guard, sizeof(pair));
-    REJECT_PAIR(1522, 1616);
+    REJECT_PAIR(1522, 1664);
 #undef REJECT_PAIR
     t_pass("STA CCMP pair, independent authentication, sequence and PN limits");
 }

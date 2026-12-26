@@ -219,10 +219,21 @@ void mc_wifi_select_ap(WifiMacState *st, const u8 *bssid6, u8 ch, u8 group_ciphe
 u32  mc_wifi_wrap_espnow(const u8 *dst6, const u8 *src6, const u8 *payload, u32 len, u8 *out80211);
 i32  mc_wifi_unwrap_espnow(const u8 *frame80211, u32 len, u8 *out_src6, u8 *out_pay, u32 cap);
 u32  mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211, u32 cap);
-/* Connected STA, pairwise CCMP. Supply a separate 1616-byte output buffer.
- * Returns total length without FCS or zero without consuming sequence/PN.
- * Fragment 0 has min(744, (total+1)/2) bytes at 0. Fragment 1 follows
- * at offset 752, with up to 852 bytes. Each has room for its own FCS. */
+/* Private S3 FIFO layout. The gap holds the first FCS and the first
+ * length (LE16 at offset-2). The queue replaces it with the suffix length
+ * before publication. A short pair must fit in one 832-byte DMA cell. */
+#define MC_WIFI_PAIR_BUF 1664u
+static inline u32 mc_wifi_pair_offset(u32 total) {
+    return total <= 820u ? 416u : 800u;
+}
+static inline u32 mc_wifi_pair_cap(const WifiMacState *st) {
+    /* At 48M with a slow ACK, fit both MPDUs in 34 OFDM symbols.
+     * With 54M keep the shorter first exchange (28 symbols). */
+    return (st->ap_supp_rates_hi & 12u) == 4u && !(st->ap_basic_rates & 256u)
+           ? 792u : 744u;
+}
+/* Connected STA, pairwise CCMP. Supply MC_WIFI_PAIR_BUF bytes.
+ * Returns total length without FCS or zero without consuming sequence/PN. */
 u32  mc_wifi_wrap_pair(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out, u32 cap);
 i32  mc_wifi_unwrap_data(WifiMacState *st, const u8 *frame80211, u32 len, u8 *out_eth, u32 cap);
 u32  mc_wifi_build_mgmt(WifiMacState *st, u32 subtype, u8 *out80211);

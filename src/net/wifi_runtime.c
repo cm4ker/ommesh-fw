@@ -84,16 +84,23 @@ u32          g_wifi_mqtt_pub_cnt;
 #endif
 
 /* Internal packet buffers & FSM state */
-static u8  g_wifi_rx802[1600]  __attribute__((aligned(4)));
+/* The MAC consumes the received 802.11 frame before the Ethernet
+ * decoder writes application data. g_wifi_eth_rx stays independent.
+ * The JWT scratch use is outside the receive loop. */
+static union {
+    u8 frame[1600];
+    u8 app[1536];
+} g_wifi_rx_scratch __attribute__((aligned(4)));
+#define g_wifi_rx802  g_wifi_rx_scratch.frame
+#define g_wifi_app_rx g_wifi_rx_scratch.app
 #if defined(ARCH_XTENSA)
-#define WRT_TX_CAP 1616
+#define WRT_TX_CAP MC_WIFI_PAIR_BUF
 #else
 #define WRT_TX_CAP 1600
 #endif
 static u8  g_wifi_tx802[WRT_TX_CAP]  __attribute__((aligned(4)));
 static u8  g_wifi_eth_rx[1536] __attribute__((aligned(4)));
 static u8  g_wifi_eth_tx[1536] __attribute__((aligned(4)));
-static u8  g_wifi_app_rx[1536] __attribute__((aligned(4)));
 static u8  g_wifi_app_tx[1280] __attribute__((aligned(4)));
 
 static u32        g_wifi_active;
@@ -316,10 +323,17 @@ static u8         g_fwf_ovf_chunked;
 static char       g_fwf_host[64];
 static char       g_fwf_path[224];
 static FwFetchJob g_fwf_job;
-static u8         g_fwf_hdr[2048];
-static u8         g_fwf_req[384];
+/* Only the HTTP phase can resend the request. No sector is live
+ * until a complete 200 response header has been parsed and all fields
+ * copied out. Overflow from the body keeps its own storage. */
+static union {
+    struct { u8 hdr[2048], req[384]; } http;
+    u8 sector[4096];
+} g_fwf_scratch __attribute__((aligned(4)));
+#define g_fwf_hdr g_fwf_scratch.http.hdr
+#define g_fwf_req g_fwf_scratch.http.req
+#define g_fwf_sec g_fwf_scratch.sector
 static u16        g_fwf_req_len;
-static u8         g_fwf_sec[4096] __attribute__((aligned(4)));
 
 static const char k_om_host[]   = "nw.ommesh.ru";
 #if !defined(ROLE_COMPANION)
@@ -427,7 +441,23 @@ static i32 wrt_tx_raw(const u8 *frame, u32 len) {
 extern u32 s3_wifi_pair_needed(void) __attribute__((weak));
 extern i32 s3_wifi_tx_pair(const u8 *, u32) __attribute__((weak));
 
-static u32 wrt_pair_link(void) {
+extern u32 g_s3_wifi_queue_stats[] __attribute__((weak));
+extern u32 g_s3_short_us __attribute__((weak));
+
+static u32 wrt_pair_link(u32 len, u32 extra) {
+    /* Under sustained contention, shorten the long tail of retries
+     * only on 48M links with slow ACK. 690 bytes is the first length
+     * needing more than 29 OFDM symbols. Never make a one-cell frame
+     * consume two cells. The previous grant is a fragmentation hint,
+     * never authority to launch or change the next deadline. */
+    if (len <= 1200u) {
+        if (len < 690u || (len <= 828u && len + extra > 820u) ||
+            mc_wifi_pair_cap(&g_wifi_mac) != 792u)
+            return 0u;
+        const u32 *q = (const u32 *)mc_weak_ptr(g_s3_wifi_queue_stats);
+        const u32 *us = (const u32 *)mc_weak_ptr(&g_s3_short_us);
+        if (!q || !us || q[0] < 4u || !*us || *us >= 448u) return 0u;
+    }
     u32 (*need)(void) = (u32 (*)(void))mc_weak_ptr(s3_wifi_pair_needed);
     return need && need() && mc_wifi_rt_coex_rx() && !g_wifi_rate_lock &&
            !g_wifi_ofdm_fallback && (g_wifi_mac.ap_supp_rates_hi & 12u) &&
@@ -438,18 +468,18 @@ static u32 wrt_pair_link(void) {
  * Only a fresh, locally originated open data frame can be divided here.
  * Each exchange contends separately and reserves SIFS + ACK only. */
 u32 mc_wifi_rt_open_pair(const u8 *f, u32 len, u8 *dst) {
-    if (len <= 1200u || len > 1556u || f[0] != WLAN_FC_TYPE_DATA ||
+    if (len < 690u || len > 1556u || f[0] != WLAN_FC_TYPE_DATA ||
         f[1] != WLAN_FC1_TODS || (f[22] & 15u) || (f[16] & 1u) ||
-        (g_wifi_mac.flags & WIFI_FLG_PTK_VALID) || !wrt_pair_link() ||
+        (g_wifi_mac.flags & WIFI_FLG_PTK_VALID) || !wrt_pair_link(len, 24u) ||
         !mc_wifi_rt_short_rate(f, len, 0, 1000, 0))
         return 0;
     for (u32 i = 0; i < 6; i++)
         if (f[10+i] != g_wifi_mac.mac[i]) return 0;
     u32 first = (len + 25u) >> 1;
-    /* 744 B uses 28 OFDM symbols at 54M. In 375us this leaves
-     * five long backoff slots after up to 25us before PLCP0. */
-    if (first > 744u) first = 744u;
-    u8 *second = dst + 752;
+    u32 limit = mc_wifi_pair_cap(&g_wifi_mac);
+    if (first > limit) first = limit;
+    u8 *second = dst + mc_wifi_pair_offset(len + 24u);
+    mc_wr_le16(second - 2u, (u16)first);
     for (u32 i = 0; i < first; i++) dst[i] = f[i];
     for (u32 i = 0; i < 24; i++) second[i] = f[i];
     for (u32 i = first; i < len; i++) second[24+i-first] = f[i];
@@ -471,7 +501,8 @@ static i32 wrt_wrap_and_tx(const u8 *eth, u32 eth_len) {
                           ? (u8)WIFI_TX_RATE_1M : (u8)WIFI_TX_RATE_6M);
     }
 #if defined(ARCH_XTENSA)
-    if (eth_len > 1166u && (g_wifi_mac.flags & WIFI_FLG_PTK_VALID) && wrt_pair_link()) {
+    if (eth_len >= 656u && eth_len <= 1522u && (g_wifi_mac.flags & WIFI_FLG_PTK_VALID) &&
+        wrt_pair_link(eth_len + 34u, 40u)) {
         i32 (*send_pair)(const u8 *, u32) =
             (i32 (*)(const u8 *, u32))mc_weak_ptr(s3_wifi_tx_pair);
         if (send_pair) {
@@ -638,7 +669,9 @@ u32 mc_wifi_rt_short_rate(const u8 *frame, u32 len, u32 saved, u32 budget_us, u3
     u32 best = 8, overhead = 138;
     /* Below 508us even zero symbols cannot leave all 15 slots.
      * If available, the fastest rate dominates every slower choice. */
-    u32 first = budget_us < 508u && (rates & 128u) ? 7u : 0u;
+    u32 first = 0u;
+    if (budget_us < 508u && (rates & 192u))
+        first = (rates & 128u) ? 7u : 6u;
     for (u32 i = first; i < 8; ++i) {
         if (!(rates & (1u << i))) continue;
         if (budget_us == 1000u) {
@@ -2849,6 +2882,9 @@ static void wrt_fwfetch_rx(const u8 *data, u32 len, u32 now_ms) {
                 wrt_fwfetch_fail(now_ms, "len");
                 return;
             }
+            /* Hand off the scratch buffer to the body, even if its
+             * first bytes follow the header in this same TCP segment. */
+            g_fwf_req_len       = 0u;
             g_fwf_hdr_done      = 1u;
             g_fwf_chunked       = chunked ? 1u : 0u;
             g_fwf_eof_body      = (!chunked && !has_clen) ? 1u : 0u;

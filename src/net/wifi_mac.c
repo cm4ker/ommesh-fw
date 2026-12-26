@@ -559,7 +559,7 @@ u32 mc_wifi_wrap_pair(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out, u32
     static const u8 zero[6] = {0};
     /* A single protected MPDU would be eth_len - 14 + 8 + 24 + 16.
      * Check the range before doing arithmetic on untrusted lengths. */
-    if (!st || !eth || !out || cap < 1616u || eth_len < 1201u - 34u || eth_len > 1556u - 34u ||
+    if (!st || !eth || !out || cap < MC_WIFI_PAIR_BUF || eth_len < 690u - 34u || eth_len > 1556u - 34u ||
         st->mode != WIFI_MODE_STA || st->state != WIFI_ST_CONNECTED ||
         !(st->flags & WIFI_FLG_PTK_VALID) || ((st->bssid[0] | eth[0]) & 1u) ||
         !memcmp(st->bssid, zero, 6u) || !memcmp(eth, zero, 6u) ||
@@ -573,17 +573,21 @@ u32 mc_wifi_wrap_pair(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out, u32
     wmac_data_header(st, eth, out);
     out[1] |= (u8)WLAN_FC1_PROTECTED;
     mc_wr_le16(out + 2u, 60u); /* separate grants, reserve SIFS + ACK only */
-    u8 *second = out + 752u;
+    u32 bytes = eth_len - 6u;
+    u8 *second = out + mc_wifi_pair_offset(bytes + 80u);
     memcpy(second, out, 24u);
     out[1] |= 4u;     /* More Fragments and the fragment number are authenticated */
     second[22] |= 1u;
 
     /* LLC/SNAP occurs once. Its six-byte prefix precedes the original
      * EtherType and payload, split before either CCMP invocation. */
-    u32 bytes = eth_len - 6u;
     u32 first = (bytes + 1u) >> 1;
-    if (first > 704u) first = 704u; /* 24-byte MAC header and 16 bytes of CCMP */
-    u8 pt[704];
+    u32 limit = mc_wifi_pair_cap(st) - 40u;
+    if (first > limit) first = limit;
+    mc_wr_le16(second - 2u, (u16)(first + 40u));
+    /* CCMP authenticates the plaintext before the forward CTR pass.
+     * Stage it at the exact ciphertext destination, with no stack copy. */
+    u8 *pt = out + 32u;
     memcpy(pt, k_llc_hdr, 6u);
     memcpy(pt + 6u, eth + 12u, first - 6u);
     mc_ccmp_encrypt(st->ptk + 32u, out, pn0, pt, first, out + 24u);

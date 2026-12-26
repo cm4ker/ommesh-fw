@@ -1,26 +1,28 @@
 /* Exercise both ownership paths. The actual CCMP encoder is in test_wifi.
  * This standalone guest injects its output format and TX status registers. */
 extern i32 s3_wifi_tx_pair(const u8 *, u32);
-extern u32 g_s3_tx_pend_head, g_s3_tx_pend_len[24];
+extern u32 g_s3_tx_pend_head, g_s3_tx_pend_len[28];
 extern u32 s3_wifi_short_pending(u32, u32 *);
+extern void s3_wifi_short_done(u32);
 extern i32 hal_wifi_tx_wait_ack(u32);
 
 static void test_pair_status(void) {
-    static u8 pair[1616];
+    static u8 pair[1664];
     s3_coex_force_bt();
     g_s3_ble_running=g_s3_wifi_up=g_s3_coex_phase=g_s3_hci_conn_valid=1;
     g_s3_conn_intv_ms=7;
     TXQ0=0;
     CHECK(!g_s3_tx_pend_cnt,"start pair tests idle");
-    pair[0]=pair[752]=8;
+    pair[0]=pair[800]=8;
     pair[1]=0x45;
-    pair[753]=0x41;
-    pair[774]=1;
+    pair[801]=0x41;
+    pair[822]=1;
     pair[743]=0xad;
-    pair[1603]=0x72;
+    pair[798]=0xe8; pair[799]=2;
+    pair[1651]=0x72;
     hal_wifi_set_tx_rate(0);
     for(u32 step=0;step<4;step++) {
-        g_s3_tx_pend_head=g_s3_tx_pend_tail=23;
+        g_s3_tx_pend_head=g_s3_tx_pend_tail=27;
         CHECK_EQ(s3_wifi_tx_pair(pair,1596),0,"pair crossing ring boundary");
         CHECK_EQ(g_s3_tx_pend_head,1,"reserve wrapped cell zero");
         CHECK_EQ(hal_wifi_tx_raw(frame,812),0,"single-cell successor");
@@ -29,7 +31,7 @@ static void test_pair_status(void) {
         g_s3_tdm_p0_len=step<2?1:20;
         g_s3_short_us=1000;
         /* Model the pinned DMA seen by stop after the final PLCP write. */
-        g_s3_tx_pend_len[23]|=0xc0000000u;
+        g_s3_tx_pend_len[27]|=0xc0000000u;
         TXQ0=step&1?TX_BUSY:0;
         REG(0x60033CB0u)=1;
         s3_ble_ctrl_stop();
@@ -65,9 +67,34 @@ static void test_pair_status(void) {
     }
     t_pass("S3 paired DMA wrap, full-tick and ordinary stop, completion status and retries");
 
+    /* A 48M first part can encounter >40 consecutive busy handbacks.
+     * Pin each launch explicitly, leaving the firmware to account for
+     * retries, advance to the suffix, and retire the two cells. */
+    pair[798]=0x18; pair[799]=3; /* 792 + 804 */
+    for(u32 step=0;step<5;step++) {
+        u32 limit=step==0?42:step==1?56:40;
+        g_s3_short_us=step==2?448:447;
+        PLCP1=((step==3?12u:8u)<<12)|796;
+        CHECK_EQ(s3_wifi_tx_pair(pair,1596),0,"48M pair");
+        REG(0x60033CB0u)=step!=4;
+        for(u32 i=1;i<=limit;i++) {
+            g_s3_tx_pend_len[g_s3_tx_pend_tail]|=0x80000000u;
+            s3_wifi_short_done(step!=4 && (step || i<limit));
+            CHECK_EQ(g_s3_tx_pend_cnt,!step || i<limit,"first-part retry limit");
+        }
+        if(!step) {
+            u32 *meta=&g_s3_tx_pend_len[g_s3_tx_pend_tail];
+            CHECK_EQ(*meta&0x3f600fffu,0x400000u|804,"suffix starts with fresh retry count");
+            *meta|=0x80000000u;
+            s3_wifi_short_done(0);
+            CHECK(!g_s3_tx_pend_cnt,"suffix completes after late first ACK");
+        }
+    }
+    t_pass("S3 48M busy handback at 447/448us, WMAC errors and 54M control");
+
     /* Pre-existing ineligible MPDU at a link change must not pin all
      * later traffic forever. Include a wrapping COEX clock. */
-    g_s3_tx_pend_head=g_s3_tx_pend_tail=23;
+    g_s3_tx_pend_head=g_s3_tx_pend_tail=27;
     CHECK_EQ(hal_wifi_tx_raw(frame,1556),0,"old MPDU");
     CHECK_EQ(hal_wifi_tx_raw(frame,64),0,"following MPDU");
     CLOCK=0xffff0000u;

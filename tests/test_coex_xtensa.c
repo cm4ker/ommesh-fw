@@ -1169,7 +1169,7 @@ static void test_late_ofdm(void) {
         CHECK_EQ(TXQ0&TX_BUSY,TX_BUSY,"late armed");
         CHECK_EQ(g_s3_tx_pend_cnt,n<=2?3:n<=42?2:1,"head reserved until release");
         u8 *dma=(u8*)g_s3_tx_desc[1];
-        CHECK(dma==g_s3_tx_pend_buf+816*g_s3_tx_pend_tail,"pinned DMA source");
+        CHECK(dma==g_s3_tx_pend_buf+832*g_s3_tx_pend_tail,"pinned DMA source");
         CHECK_EQ(!!(dma[1]&8),n!=1 && n!=3 && n!=43,"Retry only for cancelled head");
         CHECK(!s3_coex_wifi_allowed(1),"no reuse");
         CLOCK = START0+budget-1;
