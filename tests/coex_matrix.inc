@@ -4,7 +4,7 @@
  * function for 100 distinct (arrival time, airtime) pairs per result. */
 extern const u8 coex_worker[];
 extern u32 g_s3_tdm_cadence;
-extern u32 g_s3_tdm_irq_ms, g_s3_tdm_irq_seen, g_s3_tdm_sample_ms;
+extern u32 g_s3_tdm_observed_ms, g_s3_tdm_irq_ms, g_s3_tdm_irq_seen, g_s3_tdm_sample_ms;
 extern u32 g_s3_coex_et_wait_ms, g_s3_tdm_p0_grace, g_s3_tx_pend_len[12];
 
 enum { ORDINARY, HOLD, HOLD_END, BOOST, BOOST_END, LATE_HOLD, LATE_IRQ, EVENT, HOP, WIFI_OFF };
@@ -81,7 +81,7 @@ static void run_case(u32 t, u32 link, u32 queued, u32 age, u32 dwell, u32 mode) 
     g_s3_coex_last_us = t - dwell;
     g_s3_tdm_irq_seen = age == 9 ? 0 : 42;
     g_xt_irq_rwble = g_s3_tdm_irq_seen + (age == 8);
-    g_s3_tdm_irq_ms = t - (age >= 8 ? 5000 : age);
+    g_s3_tdm_observed_ms = g_s3_tdm_irq_ms = t - (age >= 8 ? 5000 : age);
     g_s3_tdm_sample_ms = t - (age == 8 ? 20 : 1);
     g_s3_coex_et_wait_ms = 0;
     g_s3_coex_bt_boost_ms = mode == BOOST ? t + 500 : mode == BOOST_END ? t : 0;

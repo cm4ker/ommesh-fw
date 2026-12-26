@@ -136,7 +136,8 @@ g_s3_coex_et_skips:     .space 4            /* P1->P0 edges deferred past the 8m
 g_s3_coex_skip_pend:    .space 4            /* P1: ET skip counted. P0: bit0 forced READY, bit1 short TX spent */
 g_s3_tdm_irq_seen:      .space 4            /* last g_xt_irq_rwble value seen by the TDM */
 g_s3_tdm_sample_ms:     .space 4            /* previous IRQ counter sample, not the last edge */
-g_s3_tdm_irq_ms:        .space 4            /* conservative estimate of last BLE IRQ time */
+g_s3_tdm_irq_ms:        .space 4            /* earliest possible BLE IRQ for window sizing */
+g_s3_tdm_observed_ms:   .space 4            /* latest observation for fallback timeouts */
     .globl g_s3_tdm_p0_len
 g_s3_tdm_p0_len:        .space 4            /* committed Wi-Fi grant in ms, fixed until release */
 g_s3_tdm_sleep_ms:      .space 4            /* start of a Wi-Fi-asleep Phase 1 hold (0 = none) */
@@ -1491,6 +1492,7 @@ s3_ble_ctrl_start:
     movi    a4, g_s3_coex_skip_pend;               s32i a5, a4, 0
     movi    a4, g_s3_tdm_irq_seen;                 s32i a5, a4, 0
     movi    a4, g_s3_tdm_irq_ms;                   s32i a5, a4, 0
+    movi    a4, g_s3_tdm_observed_ms;              s32i a5, a4, 0
     movi    a4, g_s3_tdm_cadence;                  s32i a5, a4, 0
     movi    a4, g_s3_tdm_p0_len;                   s32i a5, a4, 0
     movi    a4, g_s3_coex_shared;                  s32i a5, a4, 0
@@ -1805,6 +1807,8 @@ s3_ble_ctrl_poll:
     l32i    a12, a11, 0
     beq     a10, a12, .Ltdm_irq_same
     s32i    a10, a11, 0
+    movi    a11, g_s3_tdm_observed_ms
+    s32i    a5, a11, 0                      /* even if this IRQ revokes Wi-Fi */
     bnez    a7, 2f
     /* The counter change already invalidates every Wi-Fi commit. */
 .Ltdm_revoke:
@@ -1941,6 +1945,30 @@ s3_ble_ctrl_poll:
     bnone   a12, a14, .Ltdm_enter_bt
     movi    a14, g_s3_tdm_p0_grace
     l32i    a14, a14, 0
+    /* The next millisecond tick can be just 1us after START0.
+     * Drain an already armed short frame until the original timer
+     * expires. No service, rearm or new TX here. A stalled microsecond
+     * clock cannot keep the grant past a second millisecond tick. */
+    bnez    a14, 1f
+    bnei    a10, 1, 1f
+    bnei    a9, 1, .Ltdm_p0_txq_ab
+    /* Preserve PLCP0 address and value in a11:a12 for ABORT_TX. */
+    movi    a8, 0x600350A8
+    memw
+    l32i    a13, a8, 0
+    bgez    a13, .Ltdm_p0_txq_ab
+    slli    a13, a13, 8
+    srli    a13, a13, 8
+    movi    a14, 1000
+    bne     a13, a14, .Ltdm_p0_txq_ab
+    l32i    a13, a8, 4
+    movi    a8, 0x60035000
+    memw
+    l32i    a10, a8, 0
+    sub     a10, a10, a13
+    bltu    a10, a14, .Ltdm_done
+    j       .Ltdm_p0_txq_ab
+1:
     add     a14, a14, a10
     bgeu    a9, a14, .Ltdm_p0_txq_ab
     movi    a10, g_s3_coex_et_wait_ms
@@ -2117,7 +2145,12 @@ s3_ble_ctrl_poll:
     l32i    a10, a8, 0
     call8   _s3_short_on_time
     beqz    a10, .Ltdm_bt_stay
-    movi    a2, 1
+    movi    a8, mc_wifi_rt_short_defer
+    beqz    a8, 2f
+    mov     a10, a5
+    callx8  a8
+    bnez    a10, .Ltdm_bt_stay
+2:  movi    a2, 1
     movi    a3, 0
     j       .Ltdm_bt_check_slot
 1:  movi    a3, 0
@@ -2261,6 +2294,26 @@ s3_ble_ctrl_poll:
     s32i    a9, a8, 0
     j       .Ltdm_done
 .Ltdm_bt_exp:
+    /* A long poll gap limits the normal grant, but must never count
+     * as evidence that BLE stopped. This applies to every unsynced
+     * fallback, including discovery, and survives clock rollover. */
+    movi    a10, g_s3_tdm_observed_ms
+    l32i    a10, a10, 0
+    movi    a11, g_s3_tdm_irq_ms
+    l32i    a11, a11, 0
+    beq     a10, a11, 4f
+    movi    a11, g_s3_hci_conn_valid
+    l32i    a11, a11, 0
+    beqz    a11, 4f
+    movi    a11, g_s3_conn_intv_ms
+    beqz    a11, 4f
+    l32i    a11, a11, 0
+    bltui   a11, 7, 4f
+    sub     a10, a5, a10
+    add     a11, a11, a11
+    addi    a11, a11, 8
+    bltu    a10, a11, .Ltdm_bt_stay
+4:
     /* Defer Phase 1 -> Phase 0 up to +8ms if an RWBLE ET slot is READY/STARTED/UNDER_PROCESS
      * or HW RFPLL auto-hop is busy using a dedicated wait timer (g_s3_coex_et_wait_ms), so even
      * after a long LLCP hold release/expiry (elapsed >> 39ms) we NEVER bypass _s3_et_is_active()! */
@@ -2382,8 +2435,15 @@ s3_ble_ctrl_poll:
      * the BLE mute. Even if the foreground stalls, BLE keeps PTI 15. */
     movi    a4, g_s3_tdm_p0_grace
     l32i    a4, a4, 0
-    bnez    a4, 8f
-    call8   _s3_coex_link_rx
+    beqz    a4, 6f
+    /* Keep passive RX available after a predicted beacon grant
+     * expires, even before four anchors have been observed. */
+    movi    a9, WIFI_PTI_BEACON
+    bne     a3, a9, 8f
+    movi    a9, g_s3_hci_conn_valid
+    l32i    a9, a9, 0
+    beqz    a9, 8f
+6:  call8   _s3_coex_link_rx
     j       9f
 8:  call8   _s3_coex_drop_rx
     movi    a9, 0

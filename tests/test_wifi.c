@@ -4969,6 +4969,8 @@ static void test_wifi_d352_regressions(void) {
         CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"KaAP", 4u, (const u8 *)"", 0u), 0u, "D352-KA: start");
 #if defined(ARCH_XTENSA)
         extern u32 mc_wifi_rt_coex_hint(u32 now_ms, u32 lookahead_ms);
+        extern u32 mc_wifi_rt_short_rate(const u8 *, u32, u32);
+        extern u32 mc_wifi_rt_short_defer(u32);
         CHECK_EQ(mc_wifi_rt_coex_hint(999u, 20u), WIFI_PTI_SCAN, "coex scan");
 #endif
         u32 bcn_l = t_build_custom_beacon(bssid_mix, "KaAP", 11u, 0x0401u,
@@ -4993,6 +4995,22 @@ static void test_wifi_d352_regressions(void) {
         /* Keep g_wifi_rx_last_ms fresh with non-unicast beacon so 15s RX stall doesn't interfere */
         memcpy(g_hal_rx_buf, frame_b, bcn_l); g_hal_rx_len = bcn_l; mc_wifi_rt_poll(12000u);
 #if defined(ARCH_XTENSA)
+        static u8 data[1081] = {0x08, 1};
+        memcpy(data+4, bssid_mix, 6u);
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 360, 0), 11, "6M short grant");
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 361, 0), 15, "9M short grant");
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 720, 11), 10, "12M short grant");
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 768, 0), 14, "18M short grant");
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 1081, 0), 0, "no advertised faster rate");
+        data[4] ^= 2;
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 768, 0), 0, "different AP");
+        data[4] ^= 2;
+        CHECK(!mc_wifi_rt_short_defer(12100), "no early deferral");
+        CHECK(mc_wifi_rt_short_defer(12101), "protect imminent beacon");
+        CHECK(mc_wifi_rt_short_defer(12102), "same opportunity still deferred");
+        CHECK(!mc_wifi_rt_short_defer(12205), "no starvation at matching cadence");
+        CHECK(mc_wifi_rt_short_defer(12922), "long TX-only lookahead");
+        CHECK(!mc_wifi_rt_short_defer(13126), "expire stale timing");
         CHECK_EQ(mc_wifi_rt_coex_hint(12082u, 20u), WIFI_PTI_DATA, "100 TU exceeds 102ms");
         CHECK_EQ(mc_wifi_rt_coex_hint(12083u, 20u), WIFI_PTI_BEACON, "AP beacon expected");
         CHECK_EQ(mc_wifi_rt_coex_hint(12071u, 32u), WIFI_PTI_BEACON, "long BLE gap");

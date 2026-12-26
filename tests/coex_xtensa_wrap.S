@@ -91,6 +91,7 @@
     .globl g_s3_tdm_p0_len
     .globl g_s3_tdm_p0_grace
     .globl g_s3_tdm_sample_ms
+    .globl g_s3_tdm_observed_ms
     .globl g_s3_tdm_irq_ms
     .globl g_s3_tdm_irq_seen
     .globl g_s3_coex_et_wait_ms

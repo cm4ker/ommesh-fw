@@ -45,6 +45,10 @@ static u8 serial[128];
 
 u32 mc_wifi_rt_coex_hint(u32 time, u32 lookahead) {
     CHECK_EQ(depth, 0, "no network callback inside IRQ mask");
+    if (lookahead == 8) {
+        CHECK(g_s3_hci_conn_valid,"RX retention only on connected BLE");
+        return predict_break && time == beacon_at ? WIFI_PTI_BEACON : WIFI_PTI_DATA;
+    }
     if (lookahead == 5) {
         CHECK_EQ(time, now + 36, "check predicted handback time");
         CHECK(g_s3_hci_conn_valid, "break prediction only on links");
@@ -897,6 +901,52 @@ static void test_adv_rx(void) {
     t_pass("S3 advertising RX, event and scan isolation");
 }
 
+static void test_stalled_anchor(void) {
+    u32 t=now+200;
+    s3_coex_force_bt();
+    g_s3_hci_conn_valid=1; g_s3_ble_adv_active=0;
+    g_s3_conn_intv_ms=7;
+    g_s3_coex_last_us=t-100;
+    ++g_xt_irq_rwble;
+    g_s3_em_et[4]=8;
+    poll(t,1);
+    g_s3_em_et[4]=0;
+    poll(t+2,1);
+    poll(t+21,1);
+    poll(t+22,0);
+    CHECK_EQ(g_s3_tdm_p0_len,28,"fallback only after two periods plus 8ms");
+    s3_coex_force_bt();
+    t_pass("S3 stalled poll does not backdate fallback across fresh IRQ");
+}
+
+static void test_beacon_hold(void) {
+    u32 t = now+100;
+    s3_coex_force_bt();
+    g_s3_hci_conn_valid=1;
+    g_s3_conn_intv_ms=25;
+    g_s3_tdm_cadence=0;
+    g_s3_coex_last_us=t;
+    hint=WIFI_PTI_DATA;
+    poll(t,1);
+    CHECK(listening(),"passive RX prearmed");
+    predict_break=1;
+    beacon_at=t+1;
+    ++g_xt_irq_rwble;
+    g_s3_em_et[4]=8;
+    poll(t+1,1);
+    CHECK(listening(),"retain passive RX through beacon prediction");
+    CHECK(!s3_coex_wifi_allowed(1) && !(TIMER0>>31),"no TX or timer at BLE anchor");
+    poll(t+2,1);
+    CHECK(!listening(),"live event closes RX after anchor");
+    ++g_xt_irq_rwble;
+    beacon_at=t+3;
+    poll(t+3,1);
+    CHECK(!listening(),"no new RX on live BLE");
+    predict_break=0;
+    g_s3_em_et[4]=0;
+    t_pass("S3 predicted beacon holds existing RX only at linked anchor");
+}
+
 static void test_guard_rx(void) {
     u32 t = now+100;
     g_s3_hci_conn_valid=1; g_s3_ble_adv_active=0;
@@ -1059,18 +1109,36 @@ static void test_short_ofdm(void) {
     CHECK_EQ(g_s3_tx_pend_cnt,1,"too late for a 1ms launch");
     t+=7;
     ++g_xt_irq_rwble;
-    g_xt_irq_rwble_us=1000u*(t+1)-1250;
+    now=t;
+    g_xt_irq_rwble_us=CLOCK=1000u*t+500;
     g_s3_em_et[4]=8;
-    poll(t,1);
+    s3_ble_ctrl_poll();
+    CHECK(g_s3_coex_phase,"keep BLE during active ET");
     g_s3_em_et[4]=0;
-    poll(t+1,0);
+    now=t+1;
+    CLOCK+=1250;
+    s3_ble_ctrl_poll();
+    CHECK(!g_s3_coex_phase && START0==CLOCK,"sub-tick start");
     CHECK_EQ(TIMER0&0xffffff,1000,"single tick");
     CHECK_EQ(g_s3_tx_pend_cnt,0,"dequeue only on time");
     CHECK_EQ(TXQ0&TX_BUSY,TX_BUSY,"short OFDM armed");
     CHECK_EQ(PLCP1,0xb084,"128B saved OFDM rate");
-    TXQ0=0;
     CHECK(!s3_coex_wifi_allowed(1),"no same-tick reuse");
-    poll(t+2,1);
+    u32 aborts=g_s3_coex_tx_aborts;
+    now=t+2;
+    CLOCK+=250;
+    s3_ble_ctrl_poll();
+    CHECK_EQ(g_s3_coex_tx_aborts,aborts,"do not abort short TX at tick rollover");
+    CHECK(!g_s3_coex_phase && (TXQ0&TX_BUSY),"in-flight at 250us");
+    CHECK(!s3_coex_wifi_allowed(1),"no second grant at tick rollover");
+    CLOCK+=749;
+    s3_ble_ctrl_poll();
+    CHECK_EQ(g_s3_coex_tx_aborts,aborts,"in-flight at 999us");
+    ++CLOCK;
+    s3_ble_ctrl_poll();
+    CHECK_EQ(g_s3_coex_tx_aborts,aborts+1,"abort exactly at 1000us");
+    CHECK(!(TXQ0&TX_BUSY),"abort writes TXQ0");
+    CHECK(g_s3_coex_phase && !(TIMER0>>31) && !depth,"return at timer end");
     g_s3_conn_intv_ms=25;
     g_s3_tdm_cadence=0;
     manual_irq_time=0;
@@ -1186,6 +1254,8 @@ void test_main(void) {
     test_pll_clock_and_flash();
     test_et_without_irq();
     test_adv_rx();
+    test_stalled_anchor();
+    test_beacon_hold();
     test_guard_rx();
     test_dense_links();
     test_skew();

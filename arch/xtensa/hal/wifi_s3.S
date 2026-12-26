@@ -1949,15 +1949,17 @@ hal_wifi_poll_rx:
 /* ============================================================================
  * Internal TXQ0 hardware transmit, TDM deferred TX queue & hal_wifi_tx_raw
  * ============================================================================ */
-    /* Only the saved FIFO head can qualify for a single sub-interval
-     * launch. Do not select a different PHY rate or reorder the queue. */
+    /* Return a nonzero PLCP code for the head of the 1ms FIFO grant.
+     * The saved rate is never overwritten. Only a connected STA in
+     * automatic mode can choose a faster supported data rate. */
+    .weak mc_wifi_rt_short_rate
     .section .text.s3_wifi_short_pending, "ax", @progbits
     .align 4
     .literal_position
     .globl s3_wifi_short_pending
     .type s3_wifi_short_pending, @function
 s3_wifi_short_pending:
-    entry   sp, 16
+    entry   sp, 32
     movi    a2, 0
     .irp flag, g_s3_wifi_ch_pend, g_s3_wifi_rec_pend, g_s3_rf_asleep, g_s3_wifi_rx_quiesced
     movi    a4, \flag
@@ -1966,18 +1968,31 @@ s3_wifi_short_pending:
     .endr
     movi    a4, g_s3_tx_pend_cnt
     l32i    a4, a4, 0
-    beqz    a4, 1f
+    addi    a4, a4, -1
+    bgeui   a4, S3_TX_PEND_CNT, 1f
     movi    a4, g_s3_tx_pend_tail
     l32i    a4, a4, 0
     bgeui   a4, S3_TX_PEND_CNT, 1f
     movi    a5, g_s3_tx_pend_len
-    addx4   a4, a4, a5
-    l32i    a4, a4, 0
-    movi    a5, 0x000b0000            /* 6M OFDM, saved length in bits 15:0 */
-    sub     a4, a4, a5
-    addi    a4, a4, -1
-    bgeui   a4, 128, 1f
-    movi    a2, 1
+    addx4   a5, a4, a5
+    l32i    a5, a5, 0
+    extui   a11, a5, 0, 16
+    bltui   a11, 5, 1f
+    srli    a12, a5, 16
+    movi    a6, 11
+    bne     a12, a6, 2f
+    movi    a6, 128
+    bltu    a6, a11, 2f
+    mov     a2, a12                         /* original short 6M grant */
+    retw.n
+2:  movi    a8, mc_wifi_rt_short_rate
+    beqz    a8, 1f
+    movi    a6, S3_TX_PEND_STRIDE
+    mull    a6, a4, a6
+    movi    a10, g_s3_tx_pend_buf
+    add     a10, a10, a6
+    callx8  a8
+    mov     a2, a10
 1:  retw.n
     .size s3_wifi_short_pending, .-s3_wifi_short_pending
 
@@ -1986,25 +2001,33 @@ s3_wifi_short_pending:
     .literal_position
     .type _s3_wifi_tx_hw_now, @function
 _s3_wifi_tx_hw_now:
-    /* a2 = const u8 *frame, a3 = u32 len, a4 = u32 tx_rate (caller checked wifi_up, len<=1556, TXQ0 idle) */
+    /* a2=frame, a3=len, a4=saved rate, a5=1 only for aligned FIFO head. */
     entry   sp, 32
-    /* Phase 0 can still be set while the arbiter waits for the previous TX
-     * to finish. Check the actual deadline on both direct and FIFO sends. */
     movi    a8, s3_coex_wifi_allowed
     beqz    a8, .Ls3t_start
-    /* One attempt including preamble, ACK and tick rounding. */
-    srli    a10, a3, 7                      /* ~125 bytes/ms at 1M */
+    beqz    a5, 2f
+    movi    a7, g_s3_tdm_p0_len
+    beqz    a7, 2f
+    l32i    a7, a7, 0
+    bnei    a7, 1, 2f
+    movi    a7, g_s3_ble_running
+    beqz    a7, 2f
+    l32i    a7, a7, 0
+    beqz    a7, 2f
+    /* Re-evaluate the exact head after the handover, outside the
+     * interrupt mask. No direct send can borrow this reservation. */
+    call8   s3_wifi_short_pending
+    beqz    a10, .Ls3t_refuse
+    mov     a4, a10
+    movi    a8, s3_coex_wifi_allowed
+    movi    a10, 1
+    j       3f
+2:  srli    a10, a3, 7                      /* normal DSSS airtime */
     movi    a7, 0x0B
     bne     a4, a7, 1f
-    srli    a10, a3, 9                      /* conservative for 6M OFDM */
-    movi    a7, 128
-    bltu    a7, a3, 1f
-    movi    a7, g_s3_tdm_p0_len
-    beqz    a7, 1f
-    l32i    a7, a7, 0
-    bnei    a7, 1, 1f
-    movi    a10, -1                         /* only the short grant uses 1ms */
+    srli    a10, a3, 9                      /* normal 6M OFDM airtime */
 1:  addi    a10, a10, 2
+3:
     s32i    a10, sp, 0                      /* preserve airtime across copy */
     callx8  a8
     bnez    a10, .Ls3t_start
@@ -2013,7 +2036,20 @@ _s3_wifi_tx_hw_now:
     retw.n
 .Ls3t_start:
     movi    a10, g_s3_tx_buf
+    mov     a8, a5
     movi    a5, 0
+    beqz    a8, .Ls3t_cp
+    /* Both FIFO and DMA buffer have 16-byte alignment. No reads
+     * beyond the MPDU. Direct callers may supply unaligned pointers. */
+    addi    a8, a3, -3
+.Ls3t_words:
+    bgeu    a5, a8, .Ls3t_cp
+    add     a6, a2, a5
+    l32i    a7, a6, 0
+    add     a6, a10, a5
+    s32i    a7, a6, 0
+    addi    a5, a5, 4
+    j       .Ls3t_words
 .Ls3t_cp:
     bgeu    a5, a3, .Ls3t_fcs
     add     a6, a2, a5; l8ui a7, a6, 0
@@ -2214,9 +2250,8 @@ s3_wifi_flush_pending_tx:
     /* Peek first. Commit the dequeue only after TXQ0 has actually been armed. */
     movi    a6, g_s3_tx_pend_tail
     l32i    a7, a6, 0
-    bltui   a7, S3_TX_PEND_CNT, 1f
-    movi    a7, 0
-1:  movi    a8, S3_TX_PEND_STRIDE
+    bgeui   a7, S3_TX_PEND_CNT, .Ls3tf_done
+    movi    a8, S3_TX_PEND_STRIDE
     mull    a8, a7, a8
     movi    a10, g_s3_tx_pend_buf
     add     a10, a10, a8
@@ -2225,7 +2260,11 @@ s3_wifi_flush_pending_tx:
     add     a8, a8, a9
     l32i    a8, a8, 0
     extui   a11, a8, 0, 16                  /* a11 = len */
+    bltui   a11, 5, .Ls3tf_done
+    movi    a9, 1556
+    bltu    a9, a11, .Ls3tf_done
     extui   a12, a8, 16, 5                  /* a12 = per-frame saved tx_rate */
+    movi    a13, 1
     call8   _s3_wifi_tx_hw_now
     bnez    a10, .Ls3tf_done
     addi    a7, a7, 1
@@ -2300,6 +2339,7 @@ hal_wifi_tx_raw:
     mov     a11, a3
     movi    a12, g_s3_tx_rate
     l32i    a12, a12, 0
+    movi    a13, 0
     call8   _s3_wifi_tx_hw_now
     bnez    a10, .Ls3t_defer
     movi    a2, 0
@@ -2343,6 +2383,7 @@ hal_wifi_tx_raw:
     mov     a11, a3
     movi    a12, g_s3_tx_rate
     l32i    a12, a12, 0
+    movi    a13, 0
     call8   _s3_wifi_tx_hw_now
     movi    a2, 0
     retw.n

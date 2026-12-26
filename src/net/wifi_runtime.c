@@ -523,12 +523,63 @@ u32 mc_wifi_rt_is_awake(void) {
  * TBTT, so this is a priority hint only. Keep the 1024 us TU fractional
  * part and bound the age before converting milliseconds to microseconds. */
 static u32 g_wifi_beacon_ms, g_wifi_beacon_period_us;
+static u32 g_wifi_short_ms;
+static u8 g_wifi_short_wait;
 
 /* A passive coexistence request is useful even after the last timing
  * prediction expired. Never reopen RX for a sleeping or scanning STA. */
 u32 mc_wifi_rt_coex_rx(void) {
     return mc_wifi_rt_is_awake() && g_wifi_mac.mode == WIFI_MODE_STA &&
            g_wifi_mac.state == WIFI_ST_CONNECTED;
+}
+
+/* One queued STA data MPDU, one try. The masks follow k_std_rates
+ * (6..54 Mbps) and the codes are ESP32-S3 legacy OFDM PLCP values.
+ * At most 123 OFDM symbols incl. service, tail and FCS for each limit.
+ * 20 + 4*123 + 6 us, plus 50 DIFS, 300 initial backoff, 10 SIFS and
+ * 50 for an OFDM ACK. A 64us launch limit still fits inside 1ms.
+ * A busy channel or a hardware retry may of course take longer. */
+u32 mc_wifi_rt_short_rate(const u8 *frame, u32 len, u32 saved) {
+    static const u16 limit[] = {360, 540, 720, 1080, 1440, 1556, 1556, 1556};
+    static const u8 plcp[] = {11, 15, 10, 14, 9, 13, 8, 12};
+    static const u8 zero[6] = {0};
+    if (!frame || !mc_wifi_rt_coex_rx() || g_wifi_rate_lock || g_wifi_ofdm_fallback ||
+        (saved != WIFI_TX_RATE_1M && saved != WIFI_TX_RATE_6M) ||
+        len < 32u || len > 1556u || frame[0] != WLAN_FC_TYPE_DATA ||
+        (frame[1] & 7u) != WLAN_FC1_TODS || (frame[4] & 1u) ||
+        (frame[22] & 15u) || !memcmp(frame + 4, zero, 6u) ||
+        (!(frame[1] & WLAN_FC1_PROTECTED) && frame[30] == 0x88 && frame[31] == 0x8e) ||
+        memcmp(frame + 4, g_wifi_mac.bssid, 6u) || !wrt_ofdm_tx_supported())
+        return 0;
+    u32 rates = ((u32)g_wifi_mac.ap_supp_rates_lo >> 4) |
+                ((u32)g_wifi_mac.ap_supp_rates_hi << 4);
+    for (u32 i = 0; i < 8; ++i)
+        if ((rates & (1u << i)) && len <= limit[i]) return plcp[i];
+    return 0;
+}
+
+/* Yield one short TX opportunity if a beacon is due. Repeated polls
+ * within the same opportunity must agree. Let the next one through
+ * even if the BLE and AP periods coincide. A longer projection than
+ * the PTI hint is safe here because this can only postpone a TX. */
+u32 mc_wifi_rt_short_defer(u32 now_ms) {
+    u32 age = now_ms - g_wifi_beacon_ms, period = g_wifi_beacon_period_us;
+    if (g_wifi_short_wait) {
+        if (now_ms - g_wifi_short_ms <= 4u) return 1;
+        g_wifi_short_wait = 0;
+        if (now_ms - g_wifi_short_ms <= 4000u) return 0;
+    }
+    if (!period || age > 1024u || !g_wifi_net.ip || !mc_wifi_rt_coex_rx()) return 0;
+    age *= 1000u;
+    for (u32 due = period; due <= 10u * period; due += period) {
+        if (due > age + 2000u) break;
+        if (due + 3000u >= age) {
+            g_wifi_short_ms = now_ms;
+            g_wifi_short_wait = 1;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 u32 mc_wifi_rt_coex_hint(u32 now_ms, u32 lookahead_ms) {
@@ -629,6 +680,7 @@ static void wrt_commit_cand(u32 now_ms) {
 static void wrt_reset_session_vars(u32 ps_enable) {
 #if defined(ARCH_XTENSA)
     g_wifi_beacon_period_us = 0u;
+    g_wifi_short_wait = 0u;
 #endif
     memset(&g_wifi_cand, 0, sizeof(g_wifi_cand));
     memset(g_wifi_ban, 0, sizeof(g_wifi_ban));
@@ -3071,6 +3123,7 @@ static void wrt_on_ip_lost(u32 now_ms) {
 static void wrt_on_link_down(u32 now_ms, u32 clear_bssid) {
 #if defined(ARCH_XTENSA)
     g_wifi_beacon_period_us = 0u;
+    g_wifi_short_wait = 0u;
 #endif
     /* Must NOT touch g_wifi_tx802 (may hold pending AUTH reply from mc_wifi_handle_rx). */
     g_wifi_net.ip             = 0u;

@@ -8,6 +8,7 @@
     .equ ROM_S3_COEX_TIMER_SET,     0x40005C04
     .weak g_xt_irq_rwble_us
     .weak s3_wifi_short_pending
+    .weak mc_wifi_rt_short_defer
     .weak mc_wifi_rt_coex_hint
     .weak g_s3_wifi_queue_stats
 
@@ -365,6 +366,28 @@ _s3_coex_idle_rx:
     beqz    a8, .Lrx_close
     callx8  a8
     beqz    a10, .Lrx_close
+    /* An already armed receiver may have to span a foreground
+     * stall after an IRQ. Check the actual prediction outside the
+     * mask. This is never permission to start RX on a live ET. */
+    movi    a2, 0
+    l32i    a5, a4, 0
+    beqz    a5, 3f
+    movi    a5, g_s3_hci_conn_valid
+    l32i    a5, a5, 0
+    beqz    a5, 3f
+    movi    a5, g_s3_tdm_irq_ms
+    l32i    a5, a5, 0
+    movi    a6, g_s3_tdm_sample_ms
+    l32i    a10, a6, 0
+    bne     a5, a10, 3f
+    movi    a8, mc_wifi_rt_coex_hint
+    beqz    a8, 3f
+    movi    a11, 8
+    callx8  a8
+    movi    a6, WIFI_PTI_BEACON
+    bne     a10, a6, 3f
+    movi    a2, 1
+3:
     call8   s3_osi_int_disable
     movi    a5, g_s3_coex_grants
     l32i    a5, a5, 12
@@ -392,8 +415,21 @@ _s3_coex_idle_rx:
     movi    a6, 0xc0000000
     bany    a5, a6, .Lrx_off
     call8   _s3_et_is_active
-    bnez    a10, .Lrx_off
-    l32i    a5, a4, 0
+    beqz    a10, 4f
+    /* Do not touch the live controller. Retain the previous
+     * lower-priority request only on a predicted beacon. RFPLL
+     * and FINETGTINT still force a complete return to BLE. */
+    beqz    a2, .Lrx_off
+    movi    a5, 0x6000E168
+    memw
+    l32i    a5, a5, 0
+    bltz    a5, .Lrx_off
+    movi    a5, 0x6003100C
+    memw
+    l32i    a5, a5, 0
+    bbsi    a5, 11, .Lrx_unlock
+    j       .Lrx_off
+4:  l32i    a5, a4, 0
     bnez    a5, .Lrx_unlock
     call8   _s3_coex_link_rx
     j       .Lrx_unlock
