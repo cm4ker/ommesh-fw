@@ -153,3 +153,101 @@ s3_coex_route_bt:
     memw
     retw.n
     .size s3_coex_route_bt, .-s3_coex_route_bt
+
+/* A timeout can bypass READY only. The controller may already have
+ * pushed the next slot before its STARTED status reaches exchange RAM. */
+    .macro S3_COEX_CHECK_LIVE fail
+    movi    a8, 0x6003100C
+    memw
+    l32i    a9, a8, 0
+    bbci    a9, 11, \fail
+    call8   _s3_et_stuck
+    bnez    a10, \fail
+    .endm
+
+/* Final validation, after copying a packet or immediately before RFPLL.
+ * Returns zero on refusal, otherwise the unlock function. The caller must
+ * release after arming TXQ0 or finishing the bounded LUT transaction. */
+    .section .text.s3_coex_wifi_lock, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl s3_coex_wifi_lock
+    .type s3_coex_wifi_lock, @function
+s3_coex_wifi_lock:
+    entry   sp, 32
+    call8   s3_osi_int_disable
+    movi    a4, g_s3_ble_running
+    l32i    a4, a4, 0
+    beqz    a4, .Llock_ok
+    call8   _s3_et_is_active
+    beqz    a10, .Llock_budget
+    movi    a4, g_s3_coex_skip_pend
+    l32i    a4, a4, 0
+    beqz    a4, .Llock_no
+    movi    a4, 0x6000E168
+    memw
+    l32i    a4, a4, 0
+    bltz    a4, .Llock_no
+    S3_COEX_CHECK_LIVE .Llock_no
+.Llock_budget:
+    mov     a10, a2
+    call8   s3_coex_wifi_allowed
+    beqz    a10, .Llock_no
+.Llock_ok:
+    movi    a2, s3_osi_int_restore
+    retw.n
+.Llock_no:
+    call8   s3_osi_int_restore
+    movi    a2, 0
+    retw.n
+    .size s3_coex_wifi_lock, .-s3_coex_wifi_lock
+
+/* A cache-off flash operation may outlast a complete BLE interval.
+ * Return RF before masking interrupts. Do not start a new TX here.
+ * Wait for TXQ0 at most until its existing deadline, without recursively
+ * invoking the scheduler or entering flash again. */
+    .section .text.s3_coex_prepare_flash, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl s3_coex_prepare_flash
+    .type s3_coex_prepare_flash, @function
+s3_coex_prepare_flash:
+    entry   sp, 32
+    movi    a4, g_s3_ble_running
+    l32i    a4, a4, 0
+    beqz    a4, 9f
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a4, a4, 0
+    beqz    a4, 9f
+    movi    a4, g_s3_coex_phase
+    l32i    a4, a4, 0
+    bnez    a4, 9f
+    movi    a4, g_s3_tdm_p0_len
+    l32i    a4, a4, 0
+    movi    a5, g_s3_tdm_p0_grace
+    l32i    a5, a5, 0
+    add     a4, a4, a5
+    movi    a5, g_s3_coex_last_us
+    l32i    a5, a5, 0
+    movi    a6, 32768
+1:  movi    a8, 0x60033D08
+    memw
+    l32i    a9, a8, 0
+    movi    a8, 0xC0000000
+    bnone   a9, a8, 2f
+    movi    a8, g_s3_coex_llcp_hold_ms
+    l32i    a8, a8, 0
+    bnez    a8, 2f
+    movi    a8, g_xt_irq_rwble
+    l32i    a8, a8, 0
+    movi    a9, g_s3_coex_sw_irq
+    l32i    a9, a9, 0
+    bne     a8, a9, 2f
+    call8   hal_millis
+    sub     a10, a10, a5
+    bgeu    a10, a4, 2f
+    addi    a6, a6, -1
+    bnez    a6, 1b
+2:  call8   s3_coex_force_bt
+9:  retw.n
+    .size s3_coex_prepare_flash, .-s3_coex_prepare_flash

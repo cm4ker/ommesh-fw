@@ -29,6 +29,7 @@
 .equ ROM_I2C_WRITE_MASK,        0x40005D6C
     .weak g_s3_ble_running
     .weak hal_ble_poll
+    .weak s3_coex_prepare_flash
 
 .equ BATT_DEADBAND_MV,          25
 
@@ -1289,6 +1290,10 @@ hal_flash_write:
     retw.n
 
 .Lxfw_rom:
+    movi    a8, s3_coex_prepare_flash
+    beqz    a8, 1f
+    callx8  a8
+1:
 .Lxfw_chunk:
     beqz    a4, .Lxfw_ok0
     mov     a8, sp
@@ -1367,6 +1372,10 @@ hal_flash_erase_sector:
     retw.n
 
 .Lxfe_rom:
+    movi    a8, s3_coex_prepare_flash
+    beqz    a8, 1f
+    callx8  a8
+1:
     mov     a10, a3                 /* sector_num = addr >> 12 */
     movi    a11, g_esp_flash_unlocked
     movi    a8, _iram_rom_unlock_and_erase

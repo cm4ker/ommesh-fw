@@ -133,7 +133,7 @@ g_s3_coex_sw_ms:        .space 4            /* now_ms of last TDM switch while R
 g_s3_coex_sw_info:      .space 4            /* [new_phase | (et_skips & 0xFF)<<8 | total_forced<<16] */
     .globl g_s3_coex_et_skips
 g_s3_coex_et_skips:     .space 4            /* P1->P0 edges deferred past the 8ms ET grace (not forced) */
-g_s3_coex_skip_pend:    .space 4            /* 1 = current P1->P0 edge already counted in et_skips */
+g_s3_coex_skip_pend:    .space 4            /* P1: ET skip counted; P0: forced stale READY */
 g_s3_tdm_irq_seen:      .space 4            /* last g_xt_irq_rwble value seen by the TDM */
 g_s3_tdm_sample_ms:     .space 4            /* previous IRQ counter sample, not the last edge */
 g_s3_tdm_irq_ms:        .space 4            /* conservative estimate of last BLE IRQ time */
@@ -1491,6 +1491,7 @@ s3_ble_ctrl_start:
     movi    a4, g_s3_coex_skip_pend;               s32i a5, a4, 0
     movi    a4, g_s3_tdm_irq_seen;                 s32i a5, a4, 0
     movi    a4, g_s3_tdm_irq_ms;                   s32i a5, a4, 0
+    movi    a4, g_s3_tdm_cadence;                  s32i a5, a4, 0
     movi    a4, g_s3_tdm_p0_len;                   s32i a5, a4, 0
     movi    a4, g_s3_tdm_sleep_ms;                 s32i a5, a4, 0
     /* If Wi-Fi was already up before BLE started (e.g. watchdog BLE restart),
@@ -1652,6 +1653,11 @@ s3_coex_wifi_allowed:
     movi    a4, g_s3_coex_phase
     l32i    a4, a4, 0
     bnez    a4, .Ltx_wait
+    movi    a4, g_s3_coex_sw_irq
+    l32i    a4, a4, 0
+    movi    a5, g_xt_irq_rwble
+    l32i    a5, a5, 0
+    bne     a4, a5, .Ltx_wait               /* even before the next BLE poll */
     movi    a4, g_s3_coex_llcp_hold_ms
     l32i    a4, a4, 0
     bnez    a4, .Ltx_wait
@@ -1711,9 +1717,9 @@ s3_ble_ctrl_poll:
     /* 2. Two-phase coexistence scheduler:
      *   - Wi-Fi OFF (g_s3_wifi_up == 0): hold Phase 1 (100% pristine BLE RF).
      *   - Wi-Fi ON  (g_s3_wifi_up != 0):
-     *     * Linked, interval >=25ms: schedule Wi-Fi after a BLE event, with a
-     *       12ms guard after TX drain. Cap Wi-Fi at 28ms (36ms if urgent).
-     *     * Advertising: priority-dependent BLE dwell. Short or unknown link: 39/28ms.
+     *     * Linked: after a BLE event allow 12ms after drain, or 6ms
+     *       for a narrow or urgent slot at a confirmed cadence >=10ms.
+     *     * Advertising: priority-dependent dwell. Unsynced short link: 39/28ms.
      *     * GATT discovery boost (up to 3.5s on LE Connection Complete, cleared early on CCCD):
      *       160ms BLE / 25ms Wi-Fi.
      *     * LLCP instant/enc hold: hold Phase 1, with bounded 2ms TXQ0 busy wait if in Phase 0. */
@@ -1748,21 +1754,52 @@ s3_ble_ctrl_poll:
     movi    a11, g_s3_tdm_sample_ms
     l32i    a14, a11, 0
     s32i    a5, a11, 0
-    movi    a10, g_xt_irq_rwble
+    movi    a2, g_s3_tdm_cadence
+    sub     a3, a5, a14
+    bltui   a3, 2, 1f
+    movi    a10, 0
+    s32i    a10, a2, 0                      /* lost timing confidence even without an IRQ */
+1:  movi    a10, g_xt_irq_rwble
     l32i    a10, a10, 0
     movi    a11, g_s3_tdm_irq_seen
     l32i    a12, a11, 0
     beq     a10, a12, .Ltdm_irq_same
     s32i    a10, a11, 0
-    beqz    a7, .Ltdm_irq_same
-    sub     a12, a5, a14
-    bgeui   a12, 2, 1f
+    bnez    a7, 2f
+    /* An unexpected RWBLE IRQ revokes an outstanding Wi-Fi grant now.
+     * Returning RF to the controller cannot steal a BLE event. */
+    movi    a10, 0
+    s32i    a10, a2, 0
+    call8   s3_coex_force_bt
+    j       .Ltdm_done
+2:  sub     a12, a10, a12                   /* IRQ counter wraps */
+    bgeui   a3, 2, 3f
     mov     a14, a5
-1:
-    movi    a11, g_s3_tdm_irq_ms
+3:  movi    a11, g_s3_tdm_irq_ms
+    l32i    a10, a11, 0
     s32i    a14, a11, 0
+    sub     a10, a14, a10                   /* separation of successive samples */
+    l32i    a11, a2, 0
+    movi    a14, 0
+    s32i    a14, a2, 0
+    bgeui   a3, 2, .Ltdm_irq_same
+    bnei    a12, 1, .Ltdm_irq_same
+    bnez    a4, .Ltdm_irq_same
+    movi    a12, g_s3_hci_conn_valid
+    l32i    a12, a12, 0
+    beqz    a12, .Ltdm_irq_same
+    movi    a12, g_s3_conn_intv_ms
+    l32i    a12, a12, 0
+    abs     a11, a11
+    bne     a11, a12, 4f
+    sub     a10, a10, a12
+    bgeui   a10, 2, 4f                      /* allow floor/ceil of 1.25ms units */
+    neg     a12, a12
+4:  s32i    a12, a2, 0
 .Ltdm_irq_same:
     beqz    a4, .Ltdm_llcp_none
+    movi    a10, 0
+    s32i    a10, a2, 0
     beqz    a7, .Ltdm_llcp_p0
     movi    a10, g_s3_coex_et_wait_ms
     movi    a12, 0
@@ -1952,18 +1989,59 @@ s3_ble_ctrl_poll:
     movi    a10, g_s3_conn_intv_ms
     beqz    a10, .Ltdm_bt_fixed
     l32i    a3, a10, 0
+    /* Shorter margins require a working ROM timer and consecutive
+     * on-time IRQs. Fall back immediately on a missed poll or RF fault. */
+    movi    a12, g_s3_tdm_cadence
+    l32i    a12, a12, 0
+    neg     a12, a12
+    bne     a12, a3, .Ltdm_unlocked
+    bltui   a3, 10, .Ltdm_unlocked
+    movi    a12, g_s3_coex_grants
+    l32i    a12, a12, 12
+    bnez    a12, .Ltdm_unlocked
+    movi    a12, 1
+    j       .Ltdm_link
+.Ltdm_unlocked:
     movi    a10, 25
-    bltu    a3, a10, .Ltdm_bt_fixed         /* < 25ms interval: no room, fixed TDM */
+    bgeu    a3, a10, .Ltdm_conservative
+    bltui   a3, 10, .Ltdm_bt_fixed
+    /* At 20..24ms a late first event can put the second event beyond
+     * the 39ms fallback. Give a candidate one bounded chance to sync. */
+    neg     a12, a12
+    bne     a12, a3, .Ltdm_bt_fixed
+    add     a10, a3, a3
+    addi    a10, a10, 8
+    bltu    a9, a10, .Ltdm_bt_stay
+    j       .Ltdm_bt_fixed
+.Ltdm_conservative:
+    movi    a12, 0
+.Ltdm_link:
     bltui   a9, 2, .Ltdm_bt_stay
     movi    a10, g_s3_tdm_irq_ms
     l32i    a10, a10, 0
     sub     a2, a5, a10                     /* conservative IRQ age, modulo 2^32 */
     bgeu    a2, a9, .Ltdm_bt_sync_wait     /* need an IRQ strictly inside this BLE phase */
     bgeu    a2, a3, .Ltdm_bt_sync_wait
-    /* A completed event can leave useful airtime even after a long tail.
-     * Require at least 15ms until the next estimated anchor: a short TX
-     * needs 2ms, drain needs 1ms, and BLE needs the remaining 12ms. */
+    /* Compute remaining time to the next estimated BLE event. */
     sub     a11, a3, a2
+    beqz    a12, .Ltdm_base_margin
+    /* At a verified cadence, leave 6ms after a 1ms drain. Otherwise
+     * reserve 12ms as before. Ordinary traffic can fit a full 1M frame
+     * in 14ms. Give a predicted beacon, scan or queue a longer RX slot. */
+    bnei    a4, WIFI_PTI_DATA, .Ltdm_sync_urgent
+    movi    a12, 29
+    bgeu    a11, a12, .Ltdm_base_margin
+    movi    a12, 14
+    j       .Ltdm_sync_budget
+.Ltdm_sync_urgent:
+    movi    a12, 36
+.Ltdm_sync_budget:
+    addi    a11, a11, -7
+    blti    a11, 2, .Ltdm_bt_stay
+    min     a2, a11, a12
+    movi    a3, 1
+    j       .Ltdm_bt_check_slot
+.Ltdm_base_margin:
     addi    a11, a11, -15
     bltz    a11, .Ltdm_bt_stay
     movi    a12, 28
@@ -1990,12 +2068,19 @@ s3_ble_ctrl_poll:
     /* An isolated missing IRQ must not make us mute the following event.
      * After a known IRQ wait two intervals plus 8ms before giving up sync.
      * With no IRQ history use the normal BLE dwell timeout. */
+    bnez    a12, .Ltdm_bt_known_anchor      /* includes a wrapped IRQ counter */
     movi    a10, g_s3_tdm_irq_seen
     l32i    a10, a10, 0
     beqz    a10, .Ltdm_bt_no_anchor
+.Ltdm_bt_known_anchor:
     add     a10, a3, a3
     addi    a10, a10, 8
     bltu    a2, a10, .Ltdm_bt_stay
+    movi    a10, g_s3_tdm_cadence
+    movi    a11, 0
+    s32i    a11, a10, 0
+    movi    a10, 25
+    bltu    a3, a10, .Ltdm_bt_fixed         /* period - 15 is unsafe on short links */
 .Ltdm_bt_no_anchor:
     addi    a10, a3, 8
     movi    a11, 39
@@ -2082,17 +2167,20 @@ s3_ble_ctrl_poll:
     movi    a8, g_s3_ble_adv_active
     l32i    a9, a8, 0
     beqz    a9, 2f
-1:  call8   _s3_et_stuck
-    bnez    a10, .Ltdm_et_defer
+1:  S3_COEX_CHECK_LIVE .Ltdm_et_defer
 2:
     movi    a14, 1
 .Ltdm_enter_p0:
+    mov     a7, a14                           /* preserve forced READY flag across hal_millis */
     /* The IRQ mask was released after the initial LLCP snapshot. An ISR
      * could arm a hold or deliver another event before we took it again.
      * Revalidate under the same mask as the PTI/PHY writes. */
     movi    a8, g_s3_coex_llcp_hold_ms
     l32i    a9, a8, 0
     bnez    a9, .Ltdm_et_defer
+    call8   hal_millis
+    mov     a14, a7
+    bne     a10, a5, .Ltdm_et_defer         /* poll stalled during network callback */
     movi    a8, g_xt_irq_rwble
     l32i    a9, a8, 0
     movi    a8, g_s3_tdm_irq_seen
@@ -2127,7 +2215,7 @@ s3_ble_ctrl_poll:
     movi    a9, 0
     s32i    a9, a8, 0
     movi    a8, g_s3_coex_skip_pend
-    s32i    a9, a8, 0
+    s32i    a14, a8, 0                      /* only a forced grant may ignore stale READY */
     movi    a8, g_s3_coex_last_us
     s32i    a5, a8, 0
     movi    a7, 0
@@ -2195,6 +2283,9 @@ s3_ble_ctrl_poll:
     j       .Ltdm_done
 
 .Ltdm_bt_only:
+    movi    a4, g_s3_tdm_cadence
+    movi    a5, 0
+    s32i    a5, a4, 0
     movi    a6, g_s3_coex_phase
     l32i    a7, a6, 0
     bnez    a7, .Ltdm_done
@@ -2240,6 +2331,7 @@ s3_coex_force_bt:
     S3_COEX_ABORT_TX
 1:  movi    a4, g_s3_coex_last_us;     s32i a5, a4, 0
     movi    a6, 0
+    movi    a4, g_s3_tdm_cadence;      s32i a6, a4, 0
     movi    a4, g_s3_coex_et_wait_ms;  s32i a6, a4, 0
     movi    a4, g_s3_llcp_txq_wait_ms; s32i a6, a4, 0
     movi    a4, g_s3_coex_skip_pend;   s32i a6, a4, 0

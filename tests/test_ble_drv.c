@@ -1536,8 +1536,39 @@ static void xtensa_test_link_fixes(void) {
     adv_stops = g_s3.adv_stop_cnt;
     hal_s3_ble_flash_quiet();
     CHECK_EQ(g_s3.adv_stop_cnt, adv_stops, "quiet_noop_when_connected");
-    hal_ble_stop();
+    s3_disconnect(0x0044);
     t_pass("xtensa_s3_flash_guard_holds_advertising");
+
+    /* A delayed update must not lend a different peer our shorter RF guard. */
+    extern u32 g_s3_tdm_cadence, g_s3_conn_intv_ms;
+    for (u32 i = 0; i < 4096; ++i) {
+        u16 handle = (u16)(1u + (i & 0x7ffu));
+        u16 units = (u16)(6 + (i & 63u));
+        u8 update[13] = {4, 0x3e, 10, 3, 0, 0, 0, 20, 0, 0, 0, 0xf4, 1};
+        s3_connect(handle, peer, units);
+        CHECK_EQ(hal_ble_is_connected(), 1, "reconnected");
+        CHECK_EQ(g_s3_tdm_cadence, 0, "fresh cadence");
+        u32 period = ((u32)units * 5u) >> 2;
+        CHECK_EQ(g_s3_conn_intv_ms, period, "fractional LE period");
+        g_s3_tdm_cadence = 0u - period;
+        wr_le16(update + 5, (u16)(handle - 1));
+        s3_hci_on_rx_from_ctrl(update, sizeof(update));
+        CHECK_EQ(g_s3_tdm_cadence, 0u - period, "ignore old handle");
+        wr_le16(update + 5, handle);
+        update[4] = 0x1e;
+        s3_hci_on_rx_from_ctrl(update, sizeof(update));
+        CHECK_EQ(g_s3_tdm_cadence, 0u - period, "failed update ignored");
+        update[4] = 0;
+        s3_hci_on_rx_from_ctrl(update, sizeof(update));
+        CHECK_EQ(g_s3_tdm_cadence, 0, "confirmed update invalidates cadence");
+        CHECK_EQ(g_s3_conn_intv_ms, 25, "updated interval");
+        g_s3_tdm_cadence = 0u - 25u;
+        s3_disconnect(handle);
+        CHECK_EQ(g_s3_tdm_cadence, 0, "discard cadence at disconnect");
+        CHECK_EQ(hal_ble_is_connected(), 0, "disconnect handled");
+    }
+    hal_ble_stop();
+    t_pass("xtensa_s3_4096_reconnections_and_interval_updates");
 }
 
 #endif

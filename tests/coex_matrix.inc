@@ -3,6 +3,7 @@
  * run the production poll once per handover, and probe its read-only admission
  * function for 100 distinct (arrival time, airtime) pairs per result. */
 extern const u8 coex_worker[];
+extern u32 g_s3_tdm_cadence;
 extern u32 g_s3_tdm_irq_ms, g_s3_tdm_irq_seen, g_s3_tdm_sample_ms;
 extern u32 g_s3_coex_et_wait_ms, g_s3_tdm_p0_grace, g_s3_tx_pend_len[12];
 
@@ -23,11 +24,17 @@ static const u32 requests[] = {2, 3, 4, 5, 6, 8, 9, 10, 11, 14};
 
 /* Reference in terms of prerequisites and absolute room until a BLE anchor.
  * Independent of the assembler's phase, register values and branch order. */
-static u32 budget(u32 link, u32 age, u32 dwell, u32 mode, u32 pti, u32 *drain) {
+static u32 budget(u32 link, u32 age, u32 dwell, u32 mode, u32 pti, u32 synced, u32 *drain) {
     *drain = intervals[link] >= 25 && mode != BOOST ? 3 : 8;
     if (mode == HOLD || mode >= LATE_HOLD) return 0;
     if (mode == BOOST) return dwell >= 160 ? 25 : 0;
     u32 period = intervals[link];
+    if (synced && (period - age < 29 || pti != WIFI_PTI_DATA)) {
+        if (dwell < 2 || dwell <= age || period < age + 9) return 0;
+        *drain = 1;
+        u32 limit = pti == WIFI_PTI_DATA ? 14 : 36;
+        return period - age > limit + 7 ? limit : period - age - 7;
+    }
     if (period < 25) {
         u32 minimum = link || pti == WIFI_PTI_DATA ? 39 : pti == WIFI_PTI_BEACON ? 15 : 25;
         return dwell >= minimum ? 28 : 0;
@@ -50,6 +57,9 @@ static void run_case(u32 t, u32 link, u32 queued, u32 age, u32 dwell, u32 mode) 
     g_s3_ble_adv_active = !link;
     g_s3_hci_conn_valid = !!link;
     g_s3_conn_intv_ms = intervals[link];
+    /* Five of the ten clocks have a confirmed period for fresh samples. */
+    u32 synced = (t & 1u) && age < 8 && intervals[link] >= 10;
+    g_s3_tdm_cadence = synced ? 0u - intervals[link] : 0;
     g_s3_coex_phase = 1;
     g_s3_coex_last_us = t - dwell;
     g_s3_tdm_irq_seen = age == 9 ? 0 : 42;
@@ -69,7 +79,7 @@ static void run_case(u32 t, u32 link, u32 queued, u32 age, u32 dwell, u32 mode) 
 
     u32 pti = mode == BOOST ? WIFI_PTI_DATA :
               queued >= 2 && hint < WIFI_PTI_QUEUE ? WIFI_PTI_QUEUE : hint;
-    u32 drain, len = budget(link, age, dwell, mode, pti, &drain);
+    u32 drain, len = budget(link, age, dwell, mode, pti, synced, &drain);
     poll(t, !len);
     ++handovers;
     CHECK_EQ(g_s3_coex_grants[3], 0, "timer fault");
@@ -77,8 +87,8 @@ static void run_case(u32 t, u32 link, u32 queued, u32 age, u32 dwell, u32 mode) 
     if (len) {
         ++grants;
         CHECK_EQ(g_s3_tdm_p0_len, len, "reference budget");
-        if (mode != BOOST && intervals[link] >= 25 && age != 9)
-            CHECK((age == 8 ? 20 : age) + g_s3_tdm_p0_len + drain + 12 <= intervals[link], "BLE anchor guard");
+        if (mode != BOOST && (synced || intervals[link] >= 25) && age != 9)
+            CHECK((age == 8 ? 20 : age) + g_s3_tdm_p0_len + drain + (synced ? 6 : 12) <= intervals[link], "BLE anchor guard");
         CHECK_EQ(g_s3_tdm_p0_grace, drain, "drain");
         CHECK_EQ(TIMER0, 0xa0000000u | (pti << 24) | (1000u * len), "timer PTI/owner/force/duration");
         CHECK_EQ(START0, t * 1000u, "clock rollover");

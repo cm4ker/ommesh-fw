@@ -74,6 +74,7 @@
     .weak g_s3_ble_running
     .weak g_s3_coex_phase
     .weak s3_coex_wifi_allowed
+    .weak s3_coex_wifi_lock
     .weak g_s3_tdm_p0_len
     .weak s3_coex_route_bt
     .weak g_esp_sim_flash_ptr
@@ -689,12 +690,15 @@ s3_set_chan_freq_sw_start:
     memw
     l32i    a11, a7, 0
     movi    a12, 1000
+    movi    a13, 65536                     /* independent bound if COEX clock stalls */
 1:  memw
     l32i    a9, a6, 0
     bgez    a9, 2f
     memw
     l32i    a9, a7, 0
     sub     a9, a9, a11
+    addi    a13, a13, -1
+    beqz    a13, .Ls3sw_fail
     bgeu    a12, a9, 1b
     /* Timeout: pulse phy_freq_module_resetn (0x6000E130 bit 17) */
     movi    a9, 0x6000E130
@@ -723,12 +727,15 @@ s3_set_chan_freq_sw_start:
     memw
     l32i    a11, a7, 0
     movi    a12, 1000
+    movi    a13, 65536                     /* independent bound if COEX clock stalls */
 3:  memw
     l32i    a9, a6, 0
     bgez    a9, 4f
     memw
     l32i    a9, a7, 0
     sub     a9, a9, a11
+    addi    a13, a13, -1
+    beqz    a13, .Ls3sw_fail
     bgeu    a12, a9, 3b
     j       .Ls3sw_retry                    /* still busy, ignore any stale index */
 4:
@@ -741,6 +748,7 @@ s3_set_chan_freq_sw_start:
 .Ls3sw_retry:
     addi    a4, a4, -1
     bnez    a4, .Ls3sw_try
+.Ls3sw_fail:
     movi    a2, 0
     j       .Ls3sw_done
 .Ls3sw_locked:
@@ -796,6 +804,7 @@ hal_wifi_set_channel:
     l32i    a4, a4, 0
     beqz    a4, .Ls3c_sw_i2c
 
+    movi    a7, 0                           /* optional unlock callback */
     movi    a2, 3                           /* normal lock attempt count */
     movi    a4, g_s3_coex_phase
     beqz    a4, .Ls3c_hw_lut
@@ -815,7 +824,7 @@ hal_wifi_set_channel:
     l32i    a5, a4, 0
     movi    a6, 0xC0000000
     bany    a5, a6, .Ls3c_defer
-    movi    a8, s3_coex_wifi_allowed
+    movi    a8, s3_coex_wifi_lock
     beqz    a8, .Ls3c_hw_lut
     /* A deliberately short grant can fit one attempt (two 1ms polls
      * plus 2ms margin). Never start a full retry loop in that grant,
@@ -828,6 +837,7 @@ hal_wifi_set_channel:
     movi    a2, 1
     movi    a10, 4
 1:  callx8  a8
+    mov     a7, a10
     bnez    a10, .Ls3c_hw_lut
 .Ls3c_defer:
     movi    a4, g_s3_wifi_ch_pend
@@ -854,7 +864,10 @@ hal_wifi_set_channel:
     addi    a10, a10, 7
     mov     a11, a2
     call8   s3_set_chan_freq_sw_start
-    beqz    a10, .Ls3c_agc_restore
+    mov     a2, a10
+    beqz    a7, 1f
+    callx8  a7
+1:  beqz    a2, .Ls3c_agc_restore
     movi    a4, g_s3_wifi_ch_pend
     movi    a5, 0
     s32i    a5, a4, 0
@@ -1951,8 +1964,10 @@ _s3_wifi_tx_hw_now:
     bne     a4, a7, 1f
     srli    a10, a3, 9                      /* conservative for 6M OFDM */
 1:  addi    a10, a10, 2
+    s32i    a10, sp, 0                      /* preserve airtime across copy */
     callx8  a8
     bnez    a10, .Ls3t_start
+.Ls3t_refuse:
     movi    a2, -1                          /* caller retains the frame */
     retw.n
 .Ls3t_start:
@@ -1973,6 +1988,16 @@ _s3_wifi_tx_hw_now:
     s8i     a7, a6, 2
     s8i     a7, a6, 3
 
+    /* Keep the copy interruptible. The deadline or the radio owner can
+     * change while copying, so commit only after an atomic final check. */
+    movi    a8, s3_coex_wifi_lock
+    beqz    a8, 1f
+    l32i    a10, sp, 0
+    callx8  a8
+    beqz    a10, .Ls3t_refuse
+    mov     a8, a10
+1:  s32i    a8, sp, 0
+    movi    a10, g_s3_tx_buf
     /* DMA descriptor MUST carry len+4 in BOTH len[23:12] and size[11:0] matching PLCP1! */
     addi    a6, a3, 4                       /* a6 = total MPDU len including 4-byte FCS */
     movi    a5, g_s3_tx_desc
@@ -2038,7 +2063,10 @@ _s3_wifi_tx_hw_now:
     or      a6, a6, a7
     s32i    a6, a8, 0
     memw
-    movi    a2, 0
+    l32i    a8, sp, 0
+    beqz    a8, 1f
+    callx8  a8
+1:  movi    a2, 0
     retw.n
     .size _s3_wifi_tx_hw_now, .-_s3_wifi_tx_hw_now
 

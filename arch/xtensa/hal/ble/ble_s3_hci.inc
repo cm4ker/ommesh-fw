@@ -124,6 +124,10 @@ g_s3_bonds_dirty:       .space 4        /* 1 -> new/updated bond ready to persis
 g_s3_hci_rx_cnt:        .space 4        /* Diagnostic counter: C2H packets seen */
     .globl g_s3_supervision_ms
 g_s3_supervision_ms:    .space 4        /* Active link only, 0 = unknown */
+    .globl g_s3_tdm_cadence
+/* Signed period. A positive value is a candidate, a negative one means
+ * consecutive, promptly sampled connection events at this interval. */
+g_s3_tdm_cadence:       .space 4
     .globl g_s3_conn_intv_ms
 g_s3_conn_intv_ms:      .space 4        /* Active link interval in ms, 0 = unknown */
     .globl g_s3_link_epoch
@@ -954,6 +958,7 @@ s3_hci_on_rx_from_ctrl:
     movi    a4, 0
     movi    a5, g_s3_llc_enc_state;   s32i a4, a5, 0
     movi    a5, g_s3_supervision_ms;  s32i a4, a5, 0
+    movi    a5, g_s3_tdm_cadence;     s32i a4, a5, 0
     movi    a5, g_s3_conn_intv_ms;    s32i a4, a5, 0
     movi    a5, g_s3_ble_adv_active;  s32i a4, a5, 0
     movi    a5, g_s3_hci_conn_valid;  s32i a4, a5, 0
@@ -1555,6 +1560,9 @@ _s3_conn_intv:
 .Lci_invalid:
     movi    a4, 0
 .Lci_save:
+    movi    a5, g_s3_tdm_cadence
+    movi    a6, 0
+    s32i    a6, a5, 0
     movi    a5, g_s3_conn_intv_ms
     s32i    a4, a5, 0
     retw.n
