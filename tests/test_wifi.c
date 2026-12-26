@@ -4969,7 +4969,7 @@ static void test_wifi_d352_regressions(void) {
         CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"KaAP", 4u, (const u8 *)"", 0u), 0u, "D352-KA: start");
 #if defined(ARCH_XTENSA)
         extern u32 mc_wifi_rt_coex_hint(u32 now_ms, u32 lookahead_ms);
-        extern u32 mc_wifi_rt_short_rate(const u8 *, u32, u32);
+        extern u32 mc_wifi_rt_short_rate(const u8 *, u32, u32, u32);
         extern u32 mc_wifi_rt_short_defer(u32);
         CHECK_EQ(mc_wifi_rt_coex_hint(999u, 20u), WIFI_PTI_SCAN, "coex scan");
 #endif
@@ -4997,13 +4997,18 @@ static void test_wifi_d352_regressions(void) {
 #if defined(ARCH_XTENSA)
         static u8 data[1081] = {0x08, 1};
         memcpy(data+4, bssid_mix, 6u);
-        CHECK_EQ(mc_wifi_rt_short_rate(data, 360, 0), 11, "6M short grant");
-        CHECK_EQ(mc_wifi_rt_short_rate(data, 361, 0), 15, "9M short grant");
-        CHECK_EQ(mc_wifi_rt_short_rate(data, 720, 11), 10, "12M short grant");
-        CHECK_EQ(mc_wifi_rt_short_rate(data, 768, 0), 14, "18M short grant");
-        CHECK_EQ(mc_wifi_rt_short_rate(data, 1081, 0), 0, "no advertised faster rate");
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 360, 0, 1000), 11, "6M short grant");
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 361, 0, 1000), 15, "9M short grant");
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 720, 11, 1000), 10, "12M short grant");
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 768, 0, 1000), 14, "18M short grant");
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 1081, 0, 1000), 0, "no advertised faster rate");
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 768, 0, 556), 14, "86 symbols fit");
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 768, 0, 551), 0, "one symbol too short");
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 128, 11, 448), 14, "maximize backoff");
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 128, 11, 447), 0, "invalid short budget");
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 128, 11, ~0u), 0, "invalid long budget");
         data[4] ^= 2;
-        CHECK_EQ(mc_wifi_rt_short_rate(data, 768, 0), 0, "different AP");
+        CHECK_EQ(mc_wifi_rt_short_rate(data, 768, 0, 1000), 0, "different AP");
         data[4] ^= 2;
         CHECK(!mc_wifi_rt_short_defer(12100), "no early deferral");
         CHECK(mc_wifi_rt_short_defer(12101), "protect imminent beacon");

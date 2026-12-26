@@ -9,7 +9,7 @@ extern void s3_ble_ctrl_poll(void);
 extern void s3_coex_force_bt(void);
 extern void s3_coex_prepare_flash(void);
 extern u32 s3_coex_wifi_allowed(u32 duration_ms);
-extern u32 g_s3_coex_grants[4], g_s3_tdm_p0_grace;
+extern u32 g_s3_coex_grants[4], g_s3_tdm_p0_grace, g_s3_short_us;
 extern i32 hal_wifi_tx_raw(const u8 *frame, u32 len);
 extern void hal_wifi_set_tx_rate(u32 rate);
 extern void hal_wifi_set_channel(u32 channel);
@@ -73,7 +73,8 @@ void test_timer_set(u32 slot, u32 owner, u32 pti, u32 offset, u32 duration) {
     CHECK_EQ(slot, 0, "use only timer 0");
     CHECK_EQ(owner, 1, "Wi-Fi owner");
     CHECK_EQ(TIMER0 & 0x90000000u, 0, "unforced and disabled before programming");
-    CHECK_EQ(duration, 1000u * g_s3_tdm_p0_len, "timer matches grant");
+    CHECK_EQ(duration, g_s3_tdm_p0_len == 1 ? g_s3_short_us : 1000u * g_s3_tdm_p0_len,
+             "timer matches grant");
     CHECK_EQ(offset, 0, "immediate request");
     TIMER0 = (TIMER0 & 0x30000000u) | pti << 24 | duration;
     START0 = CLOCK + offset;
@@ -1091,6 +1092,62 @@ static void test_skew(void) {
     t_pass("S3 independent IRQ, grant and TX clock offsets");
 }
 
+/* The standalone arbiter harness has no network stack. Enable just
+ * this one rate for late-window tests. The Wi-Fi suite tests AP policy. */
+static u32 late_ofdm;
+__attribute__((weak)) u32 mc_wifi_rt_short_rate(const u8 *p, u32 len, u32 saved, u32 us) {
+    return late_ofdm && p && len == 1556 && saved == 0 && us >= 448 && us < 1000 ? 12 : 0;
+}
+
+static void test_late_ofdm(void) {
+    extern u32 g_s3_tdm_sample_ms;
+    manual_irq_time = late_ofdm = 1;
+    g_s3_conn_intv_ms = 7;
+    hal_wifi_set_tx_rate(0);
+    CHECK_EQ(hal_wifi_tx_raw(frame,1556),0,"late head");
+    CHECK_EQ(hal_wifi_tx_raw(frame,1556),0,"second late head");
+    u32 aborts = g_s3_coex_tx_aborts;
+    for (u32 n=0; n<11; ++n) {
+        now += 10;
+        g_s3_tdm_irq_ms = now-2;
+        g_s3_tdm_sample_ms = now-1;
+        g_s3_tdm_irq_seen = ++g_xt_irq_rwble;
+        g_s3_coex_last_us = now-4;
+        g_s3_tdm_cadence = 0u-(8192+7);
+        CLOCK = n==2 ? 0xffffff80u : now*1000u;
+        g_xt_irq_rwble_us = CLOCK-(n==0 ? 2021 : 2000);
+        s3_ble_ctrl_poll();
+        if (!n) {
+            CHECK(g_s3_coex_phase && !(TXQ0&TX_BUSY),"refuse outside late guard");
+            continue;
+        }
+        CHECK_EQ(START0,CLOCK,"exact late start");
+        CHECK_EQ(TIMER0&0xffffff,500,"measured setup, exact remainder");
+        CHECK_EQ(PLCP1,0xc618,"1556+4 at 54 Mbps");
+        CHECK_EQ(TXQ0&TX_BUSY,TX_BUSY,"late armed");
+        CHECK_EQ(g_s3_tx_pend_cnt,n<=2?2:1,"head reserved until release");
+        CHECK_EQ(!!(g_s3_tx_buf[1]&8),n!=1 && n!=3,"Retry only for cancelled head");
+        CHECK(!s3_coex_wifi_allowed(1),"no reuse");
+        CLOCK += 499;
+        s3_ble_ctrl_poll();
+        CHECK(!g_s3_coex_phase && (TXQ0&TX_BUSY),"drain through last us");
+        if (n==2) TXQ0=0;
+        if (n==4) ++g_xt_irq_rwble;
+        if (n==5) g_s3_em_et[4]=8;
+        if (n==6) TIMER0^=1;
+        if (n==7) g_s3_coex_llcp_hold_ms=now+10;
+        if (n<4 || n>6) ++CLOCK;
+        s3_ble_ctrl_poll();
+        g_s3_em_et[4]=g_s3_coex_llcp_hold_ms=0;
+        CHECK(g_s3_coex_phase && !(TXQ0&TX_BUSY) && !(TIMER0>>31) && !depth,"late release");
+        CHECK_EQ(g_s3_tx_pend_cnt,n==1?2:n==10?0:1,"retire on clear or retry bound");
+    }
+    CHECK_EQ(g_s3_coex_tx_aborts,aborts+9,"one completion and nine cancellations");
+    g_s3_conn_intv_ms=25;
+    g_s3_tdm_cadence=manual_irq_time=late_ofdm=0;
+    t_pass("S3 sub-ms deadline, exact 7.5ms, cancellation, FIFO retry and retirement");
+}
+
 static void test_short_ofdm(void) {
     u32 t=now+5;
     g_s3_conn_intv_ms=7;
@@ -1260,6 +1317,7 @@ void test_main(void) {
     test_dense_links();
     test_skew();
     test_short_ofdm();
+    test_late_ofdm();
     test_revalidate();
     test_long_link();
 #ifndef COEX_ROM_ELF

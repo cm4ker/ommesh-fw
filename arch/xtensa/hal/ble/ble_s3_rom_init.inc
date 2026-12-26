@@ -1676,14 +1676,10 @@ s3_coex_wifi_allowed:
     /* The timer already excludes the entire reserve. A two-tick
      * window admits at most one launch, even within the same tick. */
     bnei    a5, 1, 1f
-    movi    a6, 0x600350AC
-    memw
-    l32i    a7, a6, 0
-    movi    a6, 0x60035000
-    memw
-    l32i    a6, a6, 0
-    sub     a6, a6, a7
-    bgeui   a6, 64, .Ltx_wait               /* recheck after copying */
+    mov     a7, a10
+    call8   _s3_short_age
+    bgeui   a10, 64, .Ltx_wait              /* recheck after copying */
+    mov     a10, a7
 1:  movi    a6, g_s3_tdm_cadence
     l32i    a6, a6, 0
     beqz    a6, .Ltx_wait
@@ -1867,7 +1863,20 @@ s3_ble_ctrl_poll:
     l32i    a9, a8, 0
     sub     a9, a5, a9
 .Ltdm_check_hold:
-    beqz    a4, .Ltdm_llcp_none
+    /* TIMER0 may expire before the next millisecond, also while
+     * draining for LLCP. Do this before loading PLCP0 into a11:a12. */
+    bnez    a7, 1f
+    movi    a10, g_s3_tdm_p0_len
+    l32i    a10, a10, 0
+    bnei    a10, 1, 1f
+    movi    a10, g_s3_tdm_p0_grace
+    l32i    a10, a10, 0
+    bnez    a10, 1f
+    mov     a3, a9
+    call8   _s3_short_age
+    mov     a9, a3
+    bltz    a10, .Ltdm_short_expired
+1:  beqz    a4, .Ltdm_llcp_none
     movi    a10, 0
     s32i    a10, a2, 0
     beqz    a7, .Ltdm_llcp_p0
@@ -1951,22 +1960,7 @@ s3_ble_ctrl_poll:
      * clock cannot keep the grant past a second millisecond tick. */
     bnez    a14, 1f
     bnei    a10, 1, 1f
-    bnei    a9, 1, .Ltdm_p0_txq_ab
-    /* Preserve PLCP0 address and value in a11:a12 for ABORT_TX. */
-    movi    a8, 0x600350A8
-    memw
-    l32i    a13, a8, 0
-    bgez    a13, .Ltdm_p0_txq_ab
-    slli    a13, a13, 8
-    srli    a13, a13, 8
-    movi    a14, 1000
-    bne     a13, a14, .Ltdm_p0_txq_ab
-    l32i    a13, a8, 4
-    movi    a8, 0x60035000
-    memw
-    l32i    a10, a8, 0
-    sub     a10, a10, a13
-    bltu    a10, a14, .Ltdm_done
+    beqi    a9, 1, .Ltdm_done               /* TIMER0 checked above */
     j       .Ltdm_p0_txq_ab
 1:
     add     a14, a14, a10
@@ -1975,14 +1969,27 @@ s3_ble_ctrl_poll:
     movi    a12, 0
     s32i    a12, a10, 0
     j       .Ltdm_done
+.Ltdm_short_expired:
+    movi    a11, 0x60033D08
+    memw
+    l32i    a12, a11, 0
+    movi    a14, 0xC0000000
+    bnone   a12, a14, .Ltdm_enter_bt
 .Ltdm_p0_txq_ab:
     S3_COEX_ABORT_TX
-
+    movi    a2, 1
+    j       .Ltdm_release
 .Ltdm_enter_bt:
+    movi    a2, 0
+.Ltdm_release:
     /* Returning the radio does not retune the PLL. Never extend the
      * Wi-Fi mute past the TX deadline just because BLE needs the RF. */
     call8   s3_osi_int_disable
-    /* Drop TX permission before canceling the timer. */
+    movi    a8, s3_wifi_short_done
+    beqz    a8, 1f
+    mov     a10, a2
+    callx8  a8
+1:  /* Drop TX permission before canceling the timer. */
     movi    a4, g_s3_llcp_txq_wait_ms
     movi    a9, 0
     s32i    a9, a4, 0
@@ -2132,18 +2139,18 @@ s3_ble_ctrl_poll:
     /* Reserve 5ms for an early event and a tick for quantisation.
      * Opportunistic RX does not require extending the timer. */
     addi    a11, a11, -6
-    bltz    a11, .Ltdm_bt_stay
-    bgeui   a11, 2, 1f
-    /* An integer-only estimate cannot fit two ticks. A short queued
-     * OFDM frame can still fit if the IRQ timestamp confirms it. */
+    bgez    a11, 3f
+    /* The 7ms floor loses half a millisecond. At age 2 only the
+     * precise timestamp can distinguish a late slot from no room. */
+    bnei    a3, 7, .Ltdm_bt_stay
+    bnei    a11, -1, .Ltdm_bt_stay
+    j       4f
+3:  bgeui   a11, 2, 1f
+4:  call8   _s3_short_plan
+    beqz    a10, .Ltdm_bt_stay
     movi    a8, s3_wifi_short_pending
     beqz    a8, .Ltdm_bt_stay
     callx8  a8
-    beqz    a10, .Ltdm_bt_stay
-    movi    a8, 0x60035000
-    memw
-    l32i    a10, a8, 0
-    call8   _s3_short_on_time
     beqz    a10, .Ltdm_bt_stay
     movi    a8, mc_wifi_rt_short_defer
     beqz    a8, 2f
@@ -2559,9 +2566,14 @@ s3_coex_force_bt:
     memw
     l32i    a12, a11, 0
     movi    a14, 0xC0000000
+    movi    a10, 0
     bnone   a12, a14, 1f
     S3_COEX_ABORT_TX
-1:  movi    a4, g_s3_coex_last_us;     s32i a5, a4, 0
+    movi    a10, 1
+1:  movi    a8, s3_wifi_short_done
+    beqz    a8, 2f
+    callx8  a8
+2:  movi    a4, g_s3_coex_last_us;     s32i a5, a4, 0
     movi    a6, 0
     movi    a4, g_s3_tdm_cadence;      s32i a6, a4, 0
     movi    a4, g_s3_coex_et_wait_ms;  s32i a6, a4, 0

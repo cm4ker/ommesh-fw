@@ -539,11 +539,13 @@ u32 mc_wifi_rt_coex_rx(void) {
  * 20 + 4*123 + 6 us, plus 50 DIFS, 300 initial backoff, 10 SIFS and
  * 50 for an OFDM ACK. A 64us launch limit still fits inside 1ms.
  * A busy channel or a hardware retry may of course take longer. */
-u32 mc_wifi_rt_short_rate(const u8 *frame, u32 len, u32 saved) {
+u32 mc_wifi_rt_short_rate(const u8 *frame, u32 len, u32 saved, u32 budget_us) {
     static const u16 limit[] = {360, 540, 720, 1080, 1440, 1556, 1556, 1556};
+    static const u8 mbps[] = {6, 9, 12, 18, 24, 36, 48, 54};
     static const u8 plcp[] = {11, 15, 10, 14, 9, 13, 8, 12};
     static const u8 zero[6] = {0};
-    if (!frame || !mc_wifi_rt_coex_rx() || g_wifi_rate_lock || g_wifi_ofdm_fallback ||
+    if (budget_us < 448u || budget_us > 1000u ||
+        !frame || !mc_wifi_rt_coex_rx() || g_wifi_rate_lock || g_wifi_ofdm_fallback ||
         (saved != WIFI_TX_RATE_1M && saved != WIFI_TX_RATE_6M) ||
         len < 32u || len > 1556u || frame[0] != WLAN_FC_TYPE_DATA ||
         (frame[1] & 7u) != WLAN_FC1_TODS || (frame[4] & 1u) ||
@@ -553,9 +555,25 @@ u32 mc_wifi_rt_short_rate(const u8 *frame, u32 len, u32 saved) {
         return 0;
     u32 rates = ((u32)g_wifi_mac.ap_supp_rates_lo >> 4) |
                 ((u32)g_wifi_mac.ap_supp_rates_hi << 4);
-    for (u32 i = 0; i < 8; ++i)
-        if ((rates & (1u << i)) && len <= limit[i]) return plcp[i];
-    return 0;
+    /* A late grant has 64us to the lock, 8us for MMIO, 50 DIFS,
+     * 10 SIFS, 50 ACK and 26 preamble/extension. Round the remaining
+     * data time down to whole 4us symbols. Prefer the slowest rate
+     * allowing all 15 long slots. Otherwise maximize contention time.
+     * EDCA remains unchanged. A cancelled late MPDU stays in the FIFO. */
+    u32 data_us = (budget_us - 208u) & ~3u;
+    u32 bits = 8u * (len + 4u) + 22u;
+    u32 best = 0;
+    for (u32 i = 0; i < 8; ++i) {
+        if (!(rates & (1u << i))) continue;
+        if (budget_us == 1000u) {
+            if (len <= limit[i]) return plcp[i];
+        } else if (bits <= data_us * mbps[i]) {
+            if (data_us >= 300u && bits <= (data_us - 300u) * mbps[i])
+                return plcp[i];
+            best = plcp[i];
+        }
+    }
+    return best;
 }
 
 /* Yield one short TX opportunity if a beacon is due. Repeated polls

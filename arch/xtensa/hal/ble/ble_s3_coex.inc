@@ -8,6 +8,7 @@
     .equ ROM_S3_COEX_TIMER_SET,     0x40005C04
     .weak g_xt_irq_rwble_us
     .weak s3_wifi_short_pending
+    .weak s3_wifi_short_done
     .weak mc_wifi_rt_short_defer
     .weak mc_wifi_rt_coex_hint
     .weak g_s3_wifi_queue_stats
@@ -16,6 +17,8 @@
     .align 4
     .globl g_s3_coex_grants
 g_s3_coex_grants:       .space 16   /* granted, elevated, beacon, sticky HW failure */
+    .globl g_s3_short_us
+g_s3_short_us:          .space 4    /* actual TIMER0 duration for a one-tick grant */
     .globl g_s3_tdm_p0_grace
 g_s3_tdm_p0_grace:      .space 4    /* 0 = drain within grant, else extra wait in ms */
 
@@ -77,7 +80,10 @@ _s3_coex_grant:
     memw
     movi    a6, 1000
     mull    a6, a2, a6
-    movi    a8, ROM_S3_COEX_TIMER_SET
+    bnei    a2, 1, 3f
+    movi    a6, g_s3_short_us
+    l32i    a6, a6, 0
+3:  movi    a8, ROM_S3_COEX_TIMER_SET
     movi    a10, 0                         /* timer */
     movi    a11, 1                         /* Wi-Fi */
     mov     a12, a3                        /* PTI */
@@ -103,6 +109,23 @@ _s3_coex_grant:
     bnei    a2, 1, 2f
     call8   _s3_short_on_time
     beqz    a10, .Lgrant_done
+    /* The plan used the full idle time. Subtract the actual setup
+     * delay from TIMER0 before enabling. Never round up or extend.
+     * The FIFO checks the rate again with this smaller allowance. */
+    extui   a7, a6, 0, 16
+    beq     a10, a7, 1f
+    sub     a7, a7, a10
+    sub     a6, a6, a7
+    l32i    a8, a5, 0
+    sub     a8, a8, a7
+    s32i    a8, a5, 0
+    memw
+    l32i    a7, a5, 0
+    movi    a8, 0xDFFFFFFF
+    and     a7, a7, a8
+    bne     a7, a6, .Lgrant_fail
+    movi    a7, g_s3_short_us
+    s32i    a10, a7, 0
     j       1f
 2:  call8   _s3_coex_left_us
     extui   a7, a6, 0, 16               /* duration <= 36000us */
@@ -184,7 +207,40 @@ _s3_coex_left_us:
     retw.n
     .size _s3_coex_left_us, .-_s3_coex_left_us
 
-/* Only the 1ms grant requires an advancing clock and 250us extra. */
+/* Select a one-tick grant from the IRQ clock. Keep the existing 250us
+ * cushion for 1ms. Only the exact 7.5ms period can use the late path.
+ * Leave room for 32us of setup at the minimum. Charge the actual ROM lag. */
+    .section .text._s3_short_plan, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_short_plan, @function
+_s3_short_plan:
+    entry   sp, 32
+    movi    a4, 0x60035000
+    memw
+    l32i    a10, a4, 0
+    movi    a4, g_xt_irq_rwble_us
+    beqz    a4, 2f
+    l32i    a4, a4, 0
+    beq     a10, a4, 2f
+    call8   _s3_coex_left_us
+    movi    a2, 1000
+    movi    a4, 1250
+    bgeu    a10, a4, 1f
+    movi    a4, g_s3_conn_intv_ms
+    l32i    a4, a4, 0
+    bnei    a4, 7, 2f
+    movi    a4, 480
+    bltu    a10, a4, 2f
+    movi    a4, 992
+    min     a2, a10, a4
+1:  movi    a4, g_s3_short_us
+    s32i    a2, a4, 0
+    retw.n
+2:  movi    a2, 0
+    retw.n
+    .size _s3_short_plan, .-_s3_short_plan
+
     .section .text._s3_short_on_time, "ax", @progbits
     .align 4
     .literal_position
@@ -197,13 +253,49 @@ _s3_short_on_time:
     beq     a2, a4, 2f
     mov     a10, a2
     call8   _s3_coex_left_us
+    movi    a4, g_s3_short_us
+    l32i    a4, a4, 0
+    movi    a5, 1000
+    bne     a4, a5, 1f
     movi    a4, 1250
     bltu    a10, a4, 2f
-    movi    a2, 1
+    mov     a2, a5
+    retw.n
+1:  movi    a5, 448
+    bltu    a10, a5, 2f
+    min     a2, a10, a4
     retw.n
 2:  movi    a2, 0
     retw.n
     .size _s3_short_on_time, .-_s3_short_on_time
+
+/* Return unsigned age or UINT_MAX if the timer is invalid or expired.
+ * Both launch and drain use the same sub-ms boundary, even across wrap. */
+    .section .text._s3_short_age, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_short_age, @function
+_s3_short_age:
+    entry   sp, 16
+    movi    a4, 0x600350A8
+    memw
+    l32i    a5, a4, 0
+    bgez    a5, 1f
+    bbsi    a5, 28, 1f
+    slli    a5, a5, 8
+    srli    a5, a5, 8
+    movi    a6, g_s3_short_us
+    l32i    a6, a6, 0
+    bne     a5, a6, 1f
+    l32i    a4, a4, 4
+    movi    a6, 0x60035000
+    memw
+    l32i    a2, a6, 0
+    sub     a2, a2, a4
+    bltu    a2, a5, 2f
+1:  movi    a2, -1
+2:  retw.n
+    .size _s3_short_age, .-_s3_short_age
 
 /* A connected receiver can contend for an idle RF path without issuing
  * another timer request or suppressing a BLE packet. The WMAC and BLE
@@ -581,7 +673,10 @@ s3_coex_prepare_flash:
     movi    a9, g_s3_coex_sw_irq
     l32i    a9, a9, 0
     bne     a8, a9, 2f
-    call8   hal_millis
+    bnei    a4, 1, 3f
+    call8   _s3_short_age
+    bltz    a10, 2f
+3:  call8   hal_millis
     sub     a10, a10, a5
     bgeu    a10, a4, 2f
     addi    a6, a6, -1
