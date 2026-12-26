@@ -13,7 +13,8 @@
     .align 4
     .globl g_s3_coex_grants
 g_s3_coex_grants:       .space 16   /* granted, elevated, beacon, sticky HW failure */
-g_s3_tdm_p0_grace:      .space 4    /* TX drain only, never extends admission */
+    .globl g_s3_tdm_p0_grace
+g_s3_tdm_p0_grace:      .space 4    /* 0 = drain within grant, else extra wait in ms */
 
 /* PTI for a candidate Wi-Fi grant. Called with IRQs enabled, only in BLE
  * phase and outside LLCP/GATT priority. Never call the network stack under
@@ -183,7 +184,7 @@ s3_coex_wifi_lock:
     beqz    a10, .Llock_budget
     movi    a4, g_s3_coex_skip_pend
     l32i    a4, a4, 0
-    beqz    a4, .Llock_no
+    bbci    a4, 0, .Llock_no
     movi    a4, 0x6000E168
     memw
     l32i    a4, a4, 0
@@ -193,6 +194,17 @@ s3_coex_wifi_lock:
     mov     a10, a2
     call8   s3_coex_wifi_allowed
     beqz    a10, .Llock_no
+    /* Debit the one short launch under the same mask as the commit.
+     * TXQ0 may finish before the millisecond counter changes. */
+    movi    a4, g_s3_tdm_p0_len
+    l32i    a4, a4, 0
+    bgeui   a4, 5, .Llock_ok
+    movi    a4, g_s3_tdm_p0_grace
+    l32i    a4, a4, 0
+    bnez    a4, .Llock_ok
+    movi    a4, g_s3_coex_skip_pend
+    movi    a5, 2
+    s32i    a5, a4, 0
 .Llock_ok:
     movi    a2, s3_osi_int_restore
     retw.n

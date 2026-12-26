@@ -31,6 +31,7 @@ static u32 now, depth, inject_hold, irq_on_mask;
 static u32 busy_on_pulse, step_on_mask, step_on_hint, flash_step, flash_done;
 static u32 tunes, tuned_idx, lock_failures;
 static u32 hint = WIFI_PTI_DATA;
+static u32 predict_break, beacon_at;
 static u8 frame[1556] = { 0x08, 0x01 };
 static u8 serial[128];
 
@@ -44,6 +45,11 @@ static u8 serial[128];
 
 u32 mc_wifi_rt_coex_hint(u32 time, u32 lookahead) {
     CHECK_EQ(depth, 0, "no network callback inside IRQ mask");
+    if (lookahead == 5) {
+        CHECK_EQ(time, now + 36, "check predicted handback time");
+        CHECK(g_s3_hci_conn_valid, "break prediction only on links");
+        return predict_break && time == beacon_at ? WIFI_PTI_BEACON : WIFI_PTI_DATA;
+    }
     CHECK_EQ(time, now, "current clock for beacon prediction");
     CHECK_EQ(lookahead, g_s3_hci_conn_valid ? 32u : 20u, "beacon horizon");
     now += step_on_hint;
@@ -810,6 +816,139 @@ static void test_pll_clock_and_flash(void) {
     t_pass("S3 PLL clock stall and flash preemption after TX completion or timeout");
 }
 
+static void test_et_without_irq(void) {
+    u32 t = now + 5;
+    g_s3_hci_conn_valid = 1;
+    g_s3_ble_adv_active = 0;
+    g_s3_conn_intv_ms = 25;
+    hint = WIFI_PTI_DATA;
+    g_s3_coex_last_us = t - 8;
+    poll(t - 1, 1);
+    ++g_xt_irq_rwble;
+    poll(t, 0);
+    g_s3_em_et[60] = 8; /* STARTED before the ISR updates the counter */
+    poll(t + 1, 1);
+    g_s3_em_et[60] = 0;
+    poll(t + 24, 1);
+    ++g_xt_irq_rwble;
+    poll(t + 25, 0);
+    REG(0x6003100Cu) = 0;
+    poll(t + 26, 1);
+    REG(0x6003100Cu) = 1u << 11;
+    poll(t + 49, 1);
+    ++g_xt_irq_rwble;
+    poll(t + 50, 0);
+    g_s3_em_et[4] = 1; /* fresh READY cannot delay return beyond deadline */
+    poll(t + 60, 1);
+    g_s3_em_et[4] = 0;
+    t_pass("S3 immediate return on live BLE without IRQ, no READY overrun");
+}
+
+static void test_dense_links(void) {
+    u32 t = now + 5;
+    g_s3_tdm_cadence = 0;
+    poll(t - 1, 1);
+    for (u32 n = 0; n < 3; ++n) event_ticks(t + 25*n, 25, 18, 0);
+    event_ticks(t + 75, 25, 18, 3);
+    CHECK_EQ(g_s3_tdm_p0_grace, 0, "drain inside the grant");
+    t += 100;
+    hal_wifi_set_tx_rate(0);
+    CHECK_EQ(hal_wifi_tx_raw(frame, 768), 0, "queue slow head");
+    ++g_xt_irq_rwble;
+    for (u32 j = 0; j < 25; ++j) {
+        g_s3_em_et[4] = j < 11 ? 8 : 0;
+        poll(t + j, j < 11 || j >= 21);
+        if (j == 11) {
+            CHECK_EQ(PLCP1, 772, "8ms slow head launched in 10ms window");
+            CHECK_EQ(g_s3_tx_pend_cnt, 0, "slow head unblocks");
+            CHECK_EQ(s3_coex_wifi_allowed(9), 0, "protect RX tail");
+        }
+        if (j == 18) TXQ0 = 0;
+        if (j == 19) CHECK_EQ(s3_coex_wifi_allowed(2), 0, "no rearm in RX tail");
+    }
+    t += 25;
+    for (u32 n = 0; n < 3; ++n) event_ticks(t + 7*n, 7, 1, 0);
+    event_ticks(t + 21, 7, 1, 2);
+    t += 28;
+    ++g_xt_irq_rwble;
+    g_s3_em_et[4] = 8;
+    poll(t, 1);
+    g_s3_em_et[4] = 0;
+    poll(t + 1, 0);
+    CHECK_EQ(s3_coex_wifi_allowed(2), 1, "one short launch");
+    CHECK_EQ(s3_coex_wifi_allowed(3), 0, "no long launch");
+    CHECK_EQ(hal_wifi_tx_raw(frame, 64), 0, "start shortest frame");
+    CHECK_EQ(TXQ0 & TX_BUSY, TX_BUSY, "short frame armed");
+    TXQ0 = 0; /* Radio can finish before the coarse clock advances. */
+    CHECK_EQ(s3_coex_wifi_allowed(2), 0, "same tick does not replenish airtime");
+    poll(t + 2, 0);
+    CHECK_EQ(s3_coex_wifi_allowed(2), 0, "no second launch");
+    TXQ0 = 0;
+    poll(t + 3, 1);
+    poll(t + 6, 1); /* slow poll */
+    event_ticks(t + 7, 7, 1, 0);
+    g_s3_conn_intv_ms = 25;
+    g_s3_tdm_cadence = 0;
+    t_pass("S3 four anchors, 25ms busy tails, short frames at 7.5ms");
+}
+
+static void test_revalidate(void) {
+    u32 t = now + 5;
+    g_s3_conn_intv_ms = 25;
+    g_s3_coex_last_us = t - 3;
+    poll(t - 1, 1);
+    for (u32 n = 0; n < 3; ++n) {
+        ++g_xt_irq_rwble;
+        g_s3_em_et[4] = 8;
+        for (u32 j = 0; j < 25; ++j) poll(t + 25*n + j, 1);
+    }
+    t += 75;
+    ++g_xt_irq_rwble;
+    g_s3_em_et[4] = 0;
+    poll(t, 0);
+    CHECK_EQ(g_s3_tdm_p0_grace, 0, "internal drain active");
+    now = t + 2;
+    CHECK_EQ(s3_coex_wifi_allowed(2), 0, "late foreground cannot use stale grant");
+    poll(t + 2, 1);
+    CHECK_EQ(g_s3_tdm_cadence, 0, "slow poll revokes accelerated grant");
+    t_pass("S3 accelerated TX stops across foreground stalls");
+}
+
+static void test_long_link(void) {
+    u32 t = now + 5;
+    g_s3_conn_intv_ms = 100;
+    g_s3_coex_last_us = t - 3;
+    poll(t - 1, 1);
+    for (u32 n = 0; n < 4; ++n) {
+        ++g_xt_irq_rwble;
+        for (u32 j = 0; j < 100; ++j) {
+            g_s3_em_et[4] = j == 0 ? 8 : 0;
+            u32 wifi = n < 3 ? (j >= 1 && j < 29) :
+                (j >= 1 && j < 37) || (j >= 39 && j < 75) || (j >= 77 && j < 96);
+            poll(t + 100*n + j, !wifi);
+        }
+    }
+    t_pass("S3 long interval reused after BLE checks, bounded by one anchor");
+
+    /* Let a predicted beacon straddle the original release time.
+     * Only the first break should move. The end stays anchored. */
+    t += 400;
+    predict_break = 1;
+    beacon_at = t + 37;
+    ++g_xt_irq_rwble;
+    for (u32 j = 0; j < 100; ++j) {
+        g_s3_em_et[4] = j == 0 ? 8 : 0;
+        u32 wifi = (j >= 1 && j < 29) || (j >= 31 && j < 67) || (j >= 69 && j < 96);
+        poll(t + j, !wifi);
+    }
+    predict_break = 0;
+    t_pass("S3 beacon at handback moves the break without shifting BLE");
+    g_s3_hci_conn_valid = 0;
+    g_s3_ble_adv_active = 1;
+    hint = WIFI_PTI_SCAN;
+    g_s3_tdm_cadence = 0;
+}
+
 #ifndef COEX_ROM_ELF
 static void test_timer_rejection(void) {
     for (fault = 1; fault <= 2; ++fault) {
@@ -825,6 +964,20 @@ static void test_timer_rejection(void) {
         poll(t + 120, 1);
     }
     t_pass("S3 timer programming and enable failures fall back to software");
+    g_s3_hci_conn_valid = 1;
+    g_s3_ble_adv_active = 0;
+    g_s3_conn_intv_ms = 25;
+    extern u32 g_s3_tdm_irq_ms;
+    for (fault = 1; fault <= 2; ++fault) {
+        g_s3_coex_grants[3] = 0;
+        g_s3_coex_last_us = now - 4;
+        g_s3_tdm_irq_ms = now;
+        g_s3_tdm_cadence = 0u - (8192u + 25u);
+        poll(now + 1, 1);
+        CHECK_EQ(g_s3_coex_grants[3], 1, "failed dense grant detected");
+        CHECK_EQ(g_s3_tdm_cadence, 0, "failed dense grant revoked");
+    }
+    t_pass("S3 no accelerated service after either timer readback fault");
 }
 #endif
 
@@ -846,6 +999,10 @@ void test_main(void) {
     test_cadence();
     test_final_gate();
     test_pll_clock_and_flash();
+    test_et_without_irq();
+    test_dense_links();
+    test_revalidate();
+    test_long_link();
 #ifndef COEX_ROM_ELF
     test_timer_rejection();
 #endif

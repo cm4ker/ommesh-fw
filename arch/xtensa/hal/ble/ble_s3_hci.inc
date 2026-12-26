@@ -125,8 +125,9 @@ g_s3_hci_rx_cnt:        .space 4        /* Diagnostic counter: C2H packets seen 
     .globl g_s3_supervision_ms
 g_s3_supervision_ms:    .space 4        /* Active link only, 0 = unknown */
     .globl g_s3_tdm_cadence
-/* Signed period. A positive value is a candidate, a negative one means
- * consecutive, promptly sampled connection events at this interval. */
+/* Signed cadence. Positive = candidate. Negative magnitude =
+ * period (7..4000ms) + min(consecutive_events - 2, 2) * 4096.
+ * Losing a sample invalidates both period and run length together. */
 g_s3_tdm_cadence:       .space 4
     .globl g_s3_conn_intv_ms
 g_s3_conn_intv_ms:      .space 4        /* Active link interval in ms, 0 = unknown */

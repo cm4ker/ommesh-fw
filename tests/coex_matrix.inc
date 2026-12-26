@@ -29,6 +29,11 @@ static u32 budget(u32 link, u32 age, u32 dwell, u32 mode, u32 pti, u32 synced, u
     if (mode == HOLD || mode >= LATE_HOLD) return 0;
     if (mode == BOOST) return dwell >= 160 ? 25 : 0;
     u32 period = intervals[link];
+    if (synced == 2) {
+        if (dwell < 2 || dwell <= age || period < age + 6) return 0;
+        *drain = 0;
+        return period - age > 40 ? 36 : period - age - 4;
+    }
     if (synced && (period - age < 29 || pti != WIFI_PTI_DATA)) {
         if (dwell < 2 || dwell <= age || period < age + 9) return 0;
         *drain = 1;
@@ -57,9 +62,12 @@ static void run_case(u32 t, u32 link, u32 queued, u32 age, u32 dwell, u32 mode) 
     g_s3_ble_adv_active = !link;
     g_s3_hci_conn_valid = !!link;
     g_s3_conn_intv_ms = intervals[link];
-    /* Five of the ten clocks have a confirmed period for fresh samples. */
-    u32 synced = (t & 1u) && age < 8 && intervals[link] >= 10;
-    g_s3_tdm_cadence = synced ? 0u - intervals[link] : 0;
+    /* At a fresh anchor, five clock samples have no prior cadence,
+     * two have a matching pair and three have four regular events. */
+    u32 dense = t == 1 || t == 0xfffffffbu || t == 0xffffffffu;
+    u32 synced = (t & 1u) && age < 8 && intervals[link] >= (dense ? 7u : 10u) ?
+                 (dense ? 2u : 1u) : 0u;
+    g_s3_tdm_cadence = synced ? 0u - intervals[link] - (dense ? 8192u : 0u) : 0;
     g_s3_coex_phase = 1;
     g_s3_coex_last_us = t - dwell;
     g_s3_tdm_irq_seen = age == 9 ? 0 : 42;
@@ -88,7 +96,7 @@ static void run_case(u32 t, u32 link, u32 queued, u32 age, u32 dwell, u32 mode) 
         ++grants;
         CHECK_EQ(g_s3_tdm_p0_len, len, "reference budget");
         if (mode != BOOST && (synced || intervals[link] >= 25) && age != 9)
-            CHECK((age == 8 ? 20 : age) + g_s3_tdm_p0_len + drain + (synced ? 6 : 12) <= intervals[link], "BLE anchor guard");
+            CHECK((age == 8 ? 20 : age) + g_s3_tdm_p0_len + drain + (synced == 2 ? 4 : synced ? 6 : 12) <= intervals[link], "BLE anchor guard");
         CHECK_EQ(g_s3_tdm_p0_grace, drain, "drain");
         CHECK_EQ(TIMER0, 0xa0000000u | (pti << 24) | (1000u * len), "timer PTI/owner/force/duration");
         CHECK_EQ(START0, t * 1000u, "clock rollover");
@@ -99,8 +107,16 @@ static void run_case(u32 t, u32 link, u32 queued, u32 age, u32 dwell, u32 mode) 
     for (u32 a = 0; a < COUNT(arrivals); ++a) {
         u32 dt = arrivals[a];
         now = t + dt;
+        g_s3_tdm_sample_ms = now; /* fresh polls, stale polls tested separately */
+        u32 deadline = len;
+        if (!drain && len) {
+            deadline = len > 4 ? len - 2 : queued ? 0 : 2;
+            if (deadline > 2)
+                CHECK(deadline + age + 6 <= intervals[link], "ordinary TX guard");
+        } else if (len && drain >= 3 && dt < 2) {
+            deadline += drain;
+        }
         for (u32 r = 0; r < COUNT(requests); ++r) {
-            u32 deadline = len + (len && drain >= 3 && dt < 2 ? drain : 0);
             u32 ok = dt + requests[r] <= deadline;
             u32 got = s3_coex_wifi_allowed(requests[r]);
             CHECK_EQ(got, ok, "admission vs reference");

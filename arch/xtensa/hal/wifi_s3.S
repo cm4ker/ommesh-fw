@@ -76,6 +76,7 @@
     .weak s3_coex_wifi_allowed
     .weak s3_coex_wifi_lock
     .weak g_s3_tdm_p0_len
+    .weak g_s3_tdm_p0_grace
     .weak s3_coex_route_bt
     .weak g_esp_sim_flash_ptr
 
@@ -833,8 +834,14 @@ hal_wifi_set_channel:
     movi    a4, g_s3_tdm_p0_len
     beqz    a4, 1f
     l32i    a4, a4, 0
-    bgeui   a4, 8, 1f
-    movi    a2, 1
+    bltui   a4, 8, 2f
+    bgeui   a4, 10, 1f
+    /* With internal drain, 8..9ms grants have only 6..7ms for RFPLL. */
+    movi    a4, g_s3_tdm_p0_grace
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, 1f
+2:  movi    a2, 1
     movi    a10, 4
 1:  callx8  a8
     mov     a7, a10
