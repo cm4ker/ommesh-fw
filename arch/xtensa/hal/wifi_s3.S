@@ -73,6 +73,7 @@
     .weak hal_cpu_set_pll80
     .weak g_s3_ble_running
     .weak g_s3_coex_phase
+    .weak s3_coex_tx_allowed
     .weak g_esp_sim_flash_ptr
 
 /* --- Static DMA Descriptor Ring & Buffers in DRAM (.bss) --- */
@@ -118,8 +119,11 @@ g_s3_tx_pend_head:
     .space 4
 g_s3_tx_pend_tail:
     .space 4
+    .globl g_s3_wifi_queue_stats
+g_s3_wifi_queue_stats:              /* $OMMESH,COEX: depth, enqueues and full drops */
 g_s3_tx_pend_cnt:
     .space 4
+    .space 8                        /* cumulative since boot, including Wi-Fi restarts */
     .globl g_s3_wifi_ch_pend
 g_s3_wifi_ch_pend:
     .space 4                        /* 1 = deferred channel switch awaiting TDM Phase 0 */
@@ -1885,7 +1889,7 @@ hal_wifi_poll_rx:
     .size hal_wifi_poll_rx, .-hal_wifi_poll_rx
 
 /* ============================================================================
- * Internal TXQ0 hardware transmit, 2-slot TDM deferred TX queue & hal_wifi_tx_raw
+ * Internal TXQ0 hardware transmit, TDM deferred TX queue & hal_wifi_tx_raw
  * ============================================================================ */
     .section .text._s3_wifi_tx_hw_now, "ax", @progbits
     .align 4
@@ -1893,7 +1897,18 @@ hal_wifi_poll_rx:
     .type _s3_wifi_tx_hw_now, @function
 _s3_wifi_tx_hw_now:
     /* a2 = const u8 *frame, a3 = u32 len, a4 = u32 tx_rate (caller checked wifi_up, len<=1556, TXQ0 idle) */
-    entry   sp, 16
+    entry   sp, 32
+    /* Phase 0 can still be set while the arbiter waits for the previous TX
+     * to finish. Check the actual deadline on both direct and FIFO sends. */
+    movi    a8, s3_coex_tx_allowed
+    beqz    a8, .Ls3t_start
+    mov     a10, a3
+    mov     a11, a4
+    callx8  a8
+    bnez    a10, .Ls3t_start
+    movi    a2, -1                          /* caller retains the frame */
+    retw.n
+.Ls3t_start:
     movi    a10, g_s3_tx_buf
     movi    a5, 0
 .Ls3t_cp:
@@ -1976,6 +1991,7 @@ _s3_wifi_tx_hw_now:
     or      a6, a6, a7
     s32i    a6, a8, 0
     memw
+    movi    a2, 0
     retw.n
     .size _s3_wifi_tx_hw_now, .-_s3_wifi_tx_hw_now
 
@@ -2019,9 +2035,15 @@ _s3_wifi_tx_pend_push:
 4:  s32i    a7, a6, 0
     addi    a5, a5, 1
     s32i    a5, a4, 0
+    l32i    a5, a4, 4
+    addi    a5, a5, 1
+    s32i    a5, a4, 4
     movi    a2, 0
     retw.n
 .Ls3tp_full:
+    l32i    a5, a4, 8
+    addi    a5, a5, 1
+    s32i    a5, a4, 8
     movi    a2, -1
     retw.n
     .size _s3_wifi_tx_pend_push, .-_s3_wifi_tx_pend_push
@@ -2073,7 +2095,7 @@ s3_wifi_flush_pending_tx:
     movi    a9, 0xC0000000
     bany    a6, a9, .Ls3tf_done
 
-    /* Pop oldest pending slot (0..S3_TX_PEND_CNT-1) and transmit via TXQ0 */
+    /* Peek first. Commit the dequeue only after TXQ0 has actually been armed. */
     movi    a6, g_s3_tx_pend_tail
     l32i    a7, a6, 0
     bltui   a7, S3_TX_PEND_CNT, 1f
@@ -2088,13 +2110,14 @@ s3_wifi_flush_pending_tx:
     l32i    a8, a8, 0
     extui   a11, a8, 0, 16                  /* a11 = len */
     extui   a12, a8, 16, 5                  /* a12 = per-frame saved tx_rate */
+    call8   _s3_wifi_tx_hw_now
+    bnez    a10, .Ls3tf_done
     addi    a7, a7, 1
     bltui   a7, S3_TX_PEND_CNT, 2f
     movi    a7, 0
 2:  s32i    a7, a6, 0
     addi    a5, a5, -1
     s32i    a5, a4, 0
-    call8   _s3_wifi_tx_hw_now
 .Ls3tf_done:
     retw.n
     .size s3_wifi_flush_pending_tx, .-s3_wifi_flush_pending_tx
@@ -2162,6 +2185,7 @@ hal_wifi_tx_raw:
     movi    a12, g_s3_tx_rate
     l32i    a12, a12, 0
     call8   _s3_wifi_tx_hw_now
+    bnez    a10, .Ls3t_defer
     movi    a2, 0
     retw.n
 

@@ -1687,7 +1687,9 @@ _s3_precompute_key:
 
 /* u32 _s3_et_stuck(void) -> 1 if any used EM Exchange Table slot is STARTED (1) or
  * UNDER_PROCESS (2). READY (0) is a normally programmed future event and is ignored. */
+    .pushsection .text._s3_et_stuck, "ax", @progbits
     .align 4
+    .literal_position
     .type _s3_et_stuck, @function
 _s3_et_stuck:
     entry   sp, 16
@@ -1714,6 +1716,7 @@ _s3_et_stuck:
     bnez    a5, 1b
 9:  retw.n
     .size _s3_et_stuck, .-_s3_et_stuck
+    .popsection
 
 /* u32 _s3_wedge_check(u32 now_ms=a2) -> 1 when a link/advertising event has been stuck in
  * STARTED/UNDER_PROCESS with g_xt_irq_rwble frozen for max(500ms, 2 * interval) <= 3000ms.

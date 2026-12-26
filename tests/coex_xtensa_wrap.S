@@ -1,0 +1,41 @@
+/* Exercise the production TDM, ET check, TX FIFO and WMAC programming together.
+ * The test supplies the ROM scheduler and replaces the privileged interrupt
+ * mask functions with C hooks via weak linkage. No firmware test switches. */
+#include "ble_consts.inc"
+    .weak s3_osi_int_disable
+    .weak s3_osi_int_restore
+/* QEMU dc232b user memory ends below 0x60000000. Redirect only the
+ * peripheral address literals used by this test to offsets in a RAM array.
+ * An unexpected hardware access will still fault. */
+    .macro coex_movi dst, val:vararg
+    .set mock_reg, 0
+    .irp addr, 0x6000E168, 0x6002600C, 0x6003100C, 0x60031150, 0x6003115C, 0x60031160, \
+               0x60033CA4, 0x60033CA8, 0x60033CAC, 0x60033CB0, 0x60033D04, 0x60033D08, \
+               0x60034310, 0x60035084, 0x600350B0, 0x60035100
+    .ifc "\val","\addr"
+    .set mock_reg, 1
+    .endif
+    .endr
+    .irp field, PLCP0, PLCP1, PLCP2, CTRL2, DUR
+    .ifc "\val","(S3_WMAC_BASE+S3_WMAC_TXQ0_\field)"
+    .set mock_reg, 1
+    .endif
+    .endr
+    .if mock_reg
+    movi    \dst, (regs + (\val - 0x60000000))
+    .else
+    movi    \dst, \val
+    .endif
+    .endm
+#define movi coex_movi
+#include "../arch/xtensa/hal/ble/ble_s3_rom_init.inc"
+#include "../arch/xtensa/hal/ble/ble_s3_hci.inc"
+#include "../arch/xtensa/hal/wifi_s3.S"
+    .globl s3_ble_ctrl_poll
+    .globl g_s3_coex_last_us
+    .globl g_s3_coex_bt_boost_ms
+    .globl g_s3_coex_et_forced
+    .globl g_s3_ble_adv_active
+    .globl g_s3_tdm_p0_len
+    .globl g_s3_tx_pend_cnt
+    .globl g_s3_tx_buf
