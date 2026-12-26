@@ -56,6 +56,7 @@ extern i32  mc_wifi_unwrap_espnow(const u8 *frame80211, u32 len, u8 *out_src6,
                                   u8 *out_pay, u32 cap);
 extern u32  mc_wifi_wrap_data(void *st, const u8 *eth, u32 eth_len,
                               u8 *out80211, u32 cap);
+extern u32  mc_wifi_wrap_pair(void *st, const u8 *eth, u32 eth_len, u8 *out, u32 cap);
 extern i32  mc_wifi_unwrap_data(void *st, const u8 *frame80211, u32 len,
                                 u8 *out_eth, u32 cap);
 extern u32  mc_wifi_build_mgmt(void *st, u32 subtype, u8 *out80211);
@@ -514,6 +515,108 @@ static void test_wpa2_crypto(void) {
     }
 }
 
+static void test_wifi_pair(const u8 *sta, const u8 *ap) {
+    static u8 state[WIFI_STATE_SIZE] ALIGN4, saved[WIFI_STATE_SIZE] ALIGN4;
+    static u8 eth[1522], plain[1516], pair[1624] ALIGN4, guard[1624];
+    static const u8 llc[] = {0xaa,0xaa,3,0,0,0};
+    static const u16 lengths[] = {1201,1202,1215,1216,1368,1447,1448,1449,1548,1555,1556};
+    const u8 *tk = ap + WIFI_OFF_PTK + 32u;
+    u8 *pn = state + WIFI_OFF_TX_PN, *out = pair + 4;
+    memcpy(state, sta, sizeof(state));
+    memcpy(eth, ap + WIFI_OFF_MAC, 6);
+    eth[5] ^= 0x55; /* DA differs from RA */
+    memcpy(eth + 6, sta + WIFI_OFF_MAC, 6);
+    eth[12] = 8; eth[13] = 0;
+    for (u32 i = 14; i < sizeof(eth); i++) eth[i] = (u8)(i ^ (i >> 7));
+    memset(guard, 0xa5, sizeof(guard));
+    wr_le16(state + WIFI_OFF_SEQ, 4095);
+    wr_le32(pn, 0xfffffffeu); wr_le16(pn + 4, 0x1234);
+    for (u32 i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+        u32 total = lengths[i] + 40u, first = (total + 1u) >> 1;
+        if (first > 744) first = 744;
+        u32 second = total - first;
+        u32 sn = (4095 + i) & 4095u;
+        memcpy(pair, guard, sizeof(pair));
+        CHECK_EQ(mc_wifi_wrap_pair(state, eth, lengths[i] - 34u, out, 1616), total, "pair length");
+        CHECK_EQ(rd_le16(state + WIFI_OFF_SEQ), i, "single sequence with wrap");
+        CHECK_MEM(pair, guard, 4, "pair prefix intact");
+        CHECK_MEM(out + first, guard, 752u - first, "first MPDU end");
+        CHECK_MEM(out + 752 + second, guard, 868u - second, "second MPDU end");
+        for (u32 j = 0; j < 2; j++) {
+            u8 *h = out + 752u*j;
+            u32 n = j ? second : first;
+            u32 low = 0xffffffffu + 2u*i + j;
+            u32 high = i || j ? 0x1235u : 0x1234u;
+            CHECK_EQ(h[0], WLAN_FC_TYPE_DATA, "data fragment");
+            CHECK_EQ(h[1], j ? 0x41 : 0x45, "ToDS protected, More Fragments only on first");
+            CHECK_EQ(rd_le16(h + 2), 60, "reserve one SIFS and ACK");
+            CHECK_MEM(h + 4, sta + WIFI_OFF_BSSID, 6, "RA is AP");
+            CHECK_MEM(h + 10, sta + WIFI_OFF_MAC, 6, "TA is STA");
+            CHECK_MEM(h + 16, eth, 6, "DA preserved");
+            CHECK_EQ(rd_le16(h + 22), (sn << 4) | j, "shared SN and consecutive FN");
+            CHECK_EQ(rd_le16(h + 24), low & 65535u, "CCMP PN0..1");
+            CHECK_EQ(rd_le16(h + 26), 0x2000, "CCMP KeyID 0 with ExtIV");
+            CHECK_EQ(rd_le16(h + 28), low >> 16, "CCMP PN2..3");
+            CHECK_EQ(rd_le16(h + 30), high, "CCMP PN4..5 carry");
+            u8 *pt = plain + (j ? first - 40u : 0u);
+            if (i == 0) {
+                h[1] ^= 4u;
+                CHECK(mc_ccmp_decrypt(tk, h, h + 24, n - 24, pt) < 0, "MF authenticated");
+                h[1] ^= 4u;
+                h[22] ^= 1u;
+                CHECK(mc_ccmp_decrypt(tk, h, h + 24, n - 24, pt) < 0, "FN authenticated");
+                h[22] ^= 1u;
+                h[1] |= 8u; /* the exact encrypted bytes must survive a retry */
+            }
+            CHECK_EQ(mc_ccmp_decrypt(tk, h, h + 24, n - 24, pt), n - 40u, "AP decrypts fragment");
+        }
+        CHECK_MEM(plain, llc, 6, "single LLC prefix");
+        CHECK_MEM(plain + 6, eth + 12, lengths[i] - 46u, "reassembled EtherType and payload");
+        CHECK_EQ(rd_le32(pn), 2u*i, "both PNs consumed");
+        CHECK_EQ(rd_le16(pn + 4), 0x1235u, "PN high word");
+    }
+
+    memcpy(pair, guard, sizeof(pair));
+#define REJECT_PAIR(n, cap) do { \
+    memcpy(saved, state, sizeof(state)); \
+    CHECK_EQ(mc_wifi_wrap_pair(state, eth, (n), out, (cap)), 0, "reject ineligible pair"); \
+    CHECK_MEM(state, saved, sizeof(state), "no state change on refusal"); \
+    CHECK_MEM(pair, guard, sizeof(pair), "no partial pair on refusal"); \
+} while (0)
+    REJECT_PAIR(0, 1616);
+    REJECT_PAIR(1166, 1616);
+    REJECT_PAIR(1523, 1616);
+    REJECT_PAIR(~0u, 1616);
+    REJECT_PAIR(1522, 1615);
+    state[WIFI_OFF_MODE] = WIFI_MODE_AP; REJECT_PAIR(1522, 1616);
+    state[WIFI_OFF_MODE] = WIFI_MODE_STA;
+    state[WIFI_OFF_STATE] = WIFI_ST_AUTH; REJECT_PAIR(1522, 1616);
+    state[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+    state[WIFI_OFF_FLAGS] &= (u8)~WIFI_FLG_PTK_VALID; REJECT_PAIR(1522, 1616);
+    state[WIFI_OFF_FLAGS] |= WIFI_FLG_PTK_VALID;
+    state[WIFI_OFF_BSSID] |= 1u; REJECT_PAIR(1522, 1616);
+    memset(state + WIFI_OFF_BSSID, 0, 6); REJECT_PAIR(1522, 1616);
+    memcpy(state + WIFI_OFF_BSSID, sta + WIFI_OFF_BSSID, 6);
+    eth[0] |= 1u; REJECT_PAIR(1522, 1616);
+    eth[0] &= 0xfeu; eth[12] = 0x88; eth[13] = 0x8e; REJECT_PAIR(1522, 1616);
+    eth[12] = 8; eth[13] = 0;
+    memset(pn, 0xff, 6); pn[0] = 0xfe;
+    REJECT_PAIR(1522, 1616);
+    CHECK_EQ(mc_wifi_wrap_data(state, eth, 1522, out, 1616), 1556, "one final single PN available");
+    memcpy(pair, guard, sizeof(pair));
+    REJECT_PAIR(1522, 1616);
+    CHECK_EQ(mc_wifi_wrap_data(state, eth, 1522, out, 1616), 0, "single cannot reuse PN zero");
+    CHECK_MEM(state, saved, sizeof(state), "single exhaustion leaves counters untouched");
+    CHECK_MEM(pair, guard, sizeof(pair), "single exhaustion leaves output untouched");
+    pn[0] = 0xfd;
+    CHECK_EQ(mc_wifi_wrap_pair(state, eth, 1522, out, 1616), 1596, "last two PNs available");
+    CHECK_EQ(pn[0], 0xff, "last PN used");
+    memcpy(pair, guard, sizeof(pair));
+    REJECT_PAIR(1522, 1616);
+#undef REJECT_PAIR
+    t_pass("STA CCMP pair, independent authentication, sequence and PN limits");
+}
+
 static void test_wifi_mac(void) {
     static u8 sta[WIFI_STATE_SIZE] ALIGN4;
     static u8 ap[WIFI_STATE_SIZE] ALIGN4;
@@ -636,6 +739,7 @@ static void test_wifi_mac(void) {
     CHECK_EQ(eth_len, 42, "AP unwrapped eth len");
     CHECK_MEM(eth_buf, eth_tx, 42, "AP decrypted exact Ethernet payload");
     t_pass("802.11 AES-128-CCMP encrypted STA->AP data frame");
+    test_wifi_pair(sta, ap);
 }
 
 static void test_net_ip_tcp(void) {
@@ -4997,6 +5101,24 @@ static void test_wifi_d352_regressions(void) {
 #if defined(ARCH_XTENSA)
         static u8 data[1081] = {0x08, 1};
         memcpy(data+4, bssid_mix, 6u);
+        u8 keepalive[24] = {0x48, 1};
+        memcpy(keepalive+4, bssid_mix, 6u);
+        memcpy(keepalive+10, sta_mac, 6u);
+        memcpy(keepalive+16, bssid_mix, 6u);
+        CHECK(mc_wifi_rt_short_rate(keepalive, 24, 0, 375, 0), "allow own awake keepalive");
+        keepalive[1] = 0x11;
+        CHECK(!mc_wifi_rt_short_rate(keepalive, 24, 0, 375, 0), "no PM transition");
+        keepalive[1] = 1;
+        keepalive[16] ^= 2;
+        CHECK(!mc_wifi_rt_short_rate(keepalive, 24, 0, 375, 0), "no foreign keepalive");
+        data[1] = 5;
+        CHECK(!mc_wifi_rt_short_rate(data, 744, 0, 1000, 0), "refuse raw fragment");
+        CHECK(mc_wifi_rt_short_rate(data, 744, 32, 1000, 0), "internal first fragment");
+        data[1] = 1;
+        data[22] = 1;
+        CHECK(!mc_wifi_rt_short_rate(data, 836, 0, 1000, 0), "refuse raw suffix");
+        CHECK(mc_wifi_rt_short_rate(data, 836, 64, 1000, 0), "internal second fragment");
+        data[22] = 0;
         CHECK_EQ(mc_wifi_rt_short_rate(data, 360, 0, 1000, 0), 11, "6M short grant");
         CHECK_EQ(mc_wifi_rt_short_rate(data, 361, 0, 1000, 0), 15, "9M short grant");
         CHECK_EQ(mc_wifi_rt_short_rate(data, 720, 11, 1000, 0), 10, "12M short grant");

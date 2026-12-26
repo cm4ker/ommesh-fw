@@ -85,7 +85,12 @@ u32          g_wifi_mqtt_pub_cnt;
 
 /* Internal packet buffers & FSM state */
 static u8  g_wifi_rx802[1600]  __attribute__((aligned(4)));
-static u8  g_wifi_tx802[1600]  __attribute__((aligned(4)));
+#if defined(ARCH_XTENSA)
+#define WRT_TX_CAP 1616
+#else
+#define WRT_TX_CAP 1600
+#endif
+static u8  g_wifi_tx802[WRT_TX_CAP]  __attribute__((aligned(4)));
 static u8  g_wifi_eth_rx[1536] __attribute__((aligned(4)));
 static u8  g_wifi_eth_tx[1536] __attribute__((aligned(4)));
 static u8  g_wifi_app_rx[1536] __attribute__((aligned(4)));
@@ -415,6 +420,47 @@ static i32 wrt_tx_raw(const u8 *frame, u32 len) {
     return 0;
 }
 
+#if defined(ARCH_XTENSA)
+/* The S3 reports an established 7.5ms link. Never predict the
+ * next TX budget from the previous grant. Keep one logical FIFO entry for both independently
+ * acknowledged, non-QoS fragments. Do not modify encrypted raw frames. */
+extern u32 s3_wifi_pair_needed(void) __attribute__((weak));
+extern i32 s3_wifi_tx_pair(const u8 *, u32) __attribute__((weak));
+
+static u32 wrt_pair_link(void) {
+    u32 (*need)(void) = (u32 (*)(void))mc_weak_ptr(s3_wifi_pair_needed);
+    return need && need() && mc_wifi_rt_coex_rx() && !g_wifi_rate_lock &&
+           !g_wifi_ofdm_fallback && (g_wifi_mac.ap_supp_rates_hi & 12u) &&
+           wrt_ofdm_tx_supported();
+}
+
+/* Called with a private destination before publishing a queued slot.
+ * Only a fresh, locally originated open data frame can be divided here.
+ * Each exchange contends separately and reserves SIFS + ACK only. */
+u32 mc_wifi_rt_open_pair(const u8 *f, u32 len, u8 *dst) {
+    if (len <= 1200u || len > 1556u || f[0] != WLAN_FC_TYPE_DATA ||
+        f[1] != WLAN_FC1_TODS || (f[22] & 15u) || (f[16] & 1u) ||
+        (g_wifi_mac.flags & WIFI_FLG_PTK_VALID) || !wrt_pair_link() ||
+        !mc_wifi_rt_short_rate(f, len, 0, 1000, 0))
+        return 0;
+    for (u32 i = 0; i < 6; i++)
+        if (f[10+i] != g_wifi_mac.mac[i]) return 0;
+    u32 first = (len + 25u) >> 1;
+    /* 744 B uses 28 OFDM symbols at 54M. In 375us this leaves
+     * five long backoff slots after up to 25us before PLCP0. */
+    if (first > 744u) first = 744u;
+    u8 *second = dst + 752;
+    for (u32 i = 0; i < first; i++) dst[i] = f[i];
+    for (u32 i = 0; i < 24; i++) second[i] = f[i];
+    for (u32 i = first; i < len; i++) second[24+i-first] = f[i];
+    dst[1] |= 4u;
+    second[22] |= 1u;
+    dst[2] = second[2] = 60;
+    dst[3] = second[3] = 0;
+    return len + 24u;
+}
+#endif
+
 static i32 wrt_wrap_and_tx(const u8 *eth, u32 eth_len) {
     if (eth_len == 0u) return 0;
     if (g_wifi_rate_up_pend != 0u &&
@@ -424,6 +470,19 @@ static i32 wrt_wrap_and_tx(const u8 *eth, u32 eth_len) {
         wrt_apply_tx_rate((g_wifi_ofdm_fallback && !(g_wifi_mac.ap_caps & WIFI_APCAP_OFDM))
                           ? (u8)WIFI_TX_RATE_1M : (u8)WIFI_TX_RATE_6M);
     }
+#if defined(ARCH_XTENSA)
+    if (eth_len > 1166u && (g_wifi_mac.flags & WIFI_FLG_PTK_VALID) && wrt_pair_link()) {
+        i32 (*send_pair)(const u8 *, u32) =
+            (i32 (*)(const u8 *, u32))mc_weak_ptr(s3_wifi_tx_pair);
+        if (send_pair) {
+            u32 total = mc_wifi_wrap_pair(&g_wifi_mac, eth, eth_len, g_wifi_tx802, sizeof(g_wifi_tx802));
+            if (total) {
+                ++g_wifi_tx_cnt;
+                return send_pair(g_wifi_tx802, total);
+            }
+        }
+    }
+#endif
     u32 wlen = mc_wifi_wrap_data(&g_wifi_mac, eth, eth_len, g_wifi_tx802, sizeof(g_wifi_tx802));
     if (wlen > 0u) {
         g_wifi_tx_cnt++;
@@ -544,17 +603,32 @@ u32 mc_wifi_rt_short_rate(const u8 *frame, u32 len, u32 saved, u32 budget_us, u3
     static const u8 mbps[] = {6, 9, 12, 18, 24, 36, 48, 54};
     static const u8 plcp[] = {11, 15, 10, 14, 9, 13, 8, 12};
     const u8 *ap = g_wifi_mac.bssid;
+    /* Only the private queue can tag the first or second half. Keep
+     * rejecting raw fragments. There is no LLC header in fragment 1. */
+    u32 part = saved >> 5;
+    saved &= 31u;
     if (budget_us < 354u || budget_us > 1000u ||
         !frame || !mc_wifi_rt_coex_rx() || g_wifi_rate_lock || g_wifi_ofdm_fallback ||
         (saved != WIFI_TX_RATE_1M && saved != WIFI_TX_RATE_6M) ||
-        len < 32u || len > 1556u || frame[0] != WLAN_FC_TYPE_DATA ||
-        (frame[1] & 7u) != WLAN_FC1_TODS || (frame[4] & 1u) ||
-        (frame[22] & 15u) || !(frame[4] | frame[5] | frame[6] | frame[7] | frame[8] | frame[9]) ||
-        (!(frame[1] & WLAN_FC1_PROTECTED) && frame[30] == 0x88 && frame[31] == 0x8e) ||
+        len < 24u || len > 1556u || part > 2u || (frame[4] & 1u) ||
+        !(frame[4] | frame[5] | frame[6] | frame[7] | frame[8] | frame[9]) ||
         frame[4] != ap[0] || frame[5] != ap[1] || frame[6] != ap[2] ||
         frame[7] != ap[3] || frame[8] != ap[4] || frame[9] != ap[5] ||
         !wrt_ofdm_tx_supported())
         return 0;
+    if (len == 24u) {
+        /* Locally generated awake keepalive. It can otherwise strand
+         * all subsequent data behind it on sub-millisecond grants. */
+        if (part || frame[0] != 0x48 || (frame[1] & ~8u) != 1u || (frame[22] & 15u))
+            return 0;
+        for (u32 i = 0; i < 6; i++)
+            if (frame[10+i] != g_wifi_mac.mac[i] || frame[16+i] != ap[i]) return 0;
+    } else if (len < 32u || frame[0] != WLAN_FC_TYPE_DATA ||
+               (frame[1] & 7u) != (part == 1u ? 5u : 1u) ||
+               (frame[22] & 15u) != (part == 2u) ||
+               (part && (len > 852u || (frame[16] & 1u))) ||
+               (part != 2u && !(frame[1] & WLAN_FC1_PROTECTED) &&
+                frame[30] == 0x88 && frame[31] == 0x8e)) return 0;
     u32 rates = ((u32)g_wifi_mac.ap_supp_rates_lo >> 4) |
                 ((u32)g_wifi_mac.ap_supp_rates_hi << 4);
     /* Long-slot DIFS, SIFS, ACK at 6M, preamble, signal extension,

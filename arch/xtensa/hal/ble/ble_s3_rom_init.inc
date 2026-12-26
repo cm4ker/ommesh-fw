@@ -1521,19 +1521,11 @@ s3_ble_ctrl_stop:
     movi    a4, g_s3_ble_running
     l32i    a5, a4, 0
     beqz    a5, 1f
-    /* A stopped controller will never poll a late handback. Finish
-     * the pinned DMA before disabling BLE or retuning the Wi-Fi path.
-     * Ordinary and full-tick transmissions do not pin the FIFO. */
+    /* Any grant may hold one part of a paired transmission. Retire
+     * or abort it before disabling BLE or retuning the Wi-Fi path. */
     movi    a4, g_s3_coex_phase
     l32i    a5, a4, 0
     bnez    a5, 3f
-    movi    a4, g_s3_tdm_p0_len
-    l32i    a5, a4, 0
-    bnei    a5, 1, 3f
-    movi    a4, g_s3_short_us
-    l32i    a5, a4, 0
-    movi    a4, 1000
-    bgeu    a5, a4, 3f
     call8   s3_coex_force_bt
 3:  call8   s3_intc_disable
     call8   s3_rwble_hw_disable

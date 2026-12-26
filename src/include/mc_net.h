@@ -219,6 +219,11 @@ void mc_wifi_select_ap(WifiMacState *st, const u8 *bssid6, u8 ch, u8 group_ciphe
 u32  mc_wifi_wrap_espnow(const u8 *dst6, const u8 *src6, const u8 *payload, u32 len, u8 *out80211);
 i32  mc_wifi_unwrap_espnow(const u8 *frame80211, u32 len, u8 *out_src6, u8 *out_pay, u32 cap);
 u32  mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211, u32 cap);
+/* Connected STA, pairwise CCMP. Supply a separate 1616-byte output buffer.
+ * Returns total length without FCS or zero without consuming sequence/PN.
+ * Fragment 0 has min(744, (total+1)/2) bytes at 0. Fragment 1 follows
+ * at offset 752, with up to 852 bytes. Each has room for its own FCS. */
+u32  mc_wifi_wrap_pair(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out, u32 cap);
 i32  mc_wifi_unwrap_data(WifiMacState *st, const u8 *frame80211, u32 len, u8 *out_eth, u32 cap);
 u32  mc_wifi_build_mgmt(WifiMacState *st, u32 subtype, u8 *out80211);
 u32  mc_wifi_build_eapol(WifiMacState *st, u32 msg_num, u8 *out80211);

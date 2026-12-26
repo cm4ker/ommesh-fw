@@ -527,11 +527,18 @@ i32 mc_wifi_unwrap_espnow(const u8 *f, u32 len, u8 *out_src6, u8 *out_pay, u32 c
     return (i32)plen;
 }
 
-u32 mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211, u32 cap) {
-    if (eth_len < (u32)ETH_HDR_LEN) return 0u;
-    u32 pay_len = eth_len - (u32)ETH_HDR_LEN;
-    if (pay_len > 1520u) return 0u;
+/* CCMP transmits only the low 48 bits. Refuse exhaustion before writing
+ * anything, including when a declined pair falls back to one MPDU. */
+static u32 wmac_next_pn(u8 *out, const u8 *prev) {
+    u32 lo = mc_rd_le32(prev) + 1u;
+    u32 hi = mc_rd_le16(prev + 4u) + (lo == 0u);
+    if (hi > 0xFFFFu) return 0u;
+    mc_wr_le32(out, lo);
+    mc_wr_le16(out + 4u, (u16)hi);
+    return 1u;
+}
 
+static void wmac_data_header(WifiMacState *st, const u8 *eth, u8 *out80211) {
     out80211[0] = (u8)WLAN_FC_TYPE_DATA;
     out80211[2] = 0u; out80211[3] = 0u;
     if (st->mode == (u8)WIFI_MODE_AP) {
@@ -546,25 +553,64 @@ u32 mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211
         memcpy(out80211 + 16u, eth,       6u);
     }
     wmac_next_seq(st, out80211);
+}
+
+u32 mc_wifi_wrap_pair(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out, u32 cap) {
+    static const u8 zero[6] = {0};
+    /* A single protected MPDU would be eth_len - 14 + 8 + 24 + 16.
+     * Check the range before doing arithmetic on untrusted lengths. */
+    if (!st || !eth || !out || cap < 1616u || eth_len < 1201u - 34u || eth_len > 1556u - 34u ||
+        st->mode != WIFI_MODE_STA || st->state != WIFI_ST_CONNECTED ||
+        !(st->flags & WIFI_FLG_PTK_VALID) || ((st->bssid[0] | eth[0]) & 1u) ||
+        !memcmp(st->bssid, zero, 6u) || !memcmp(eth, zero, 6u) ||
+        mc_rd_be16(eth + 12u) == ETHERTYPE_EAPOL) return 0u;
+
+    /* Reserve both consecutive PNs before encryption. A retry will reuse
+     * the original protected MPDU, including its PN and fragment number. */
+    u8 pn0[6], pn1[6];
+    if (!wmac_next_pn(pn0, st->tx_pn) || !wmac_next_pn(pn1, pn0)) return 0u;
+    memcpy(st->tx_pn, pn1, 6u);
+    wmac_data_header(st, eth, out);
+    out[1] |= (u8)WLAN_FC1_PROTECTED;
+    mc_wr_le16(out + 2u, 60u); /* separate grants, reserve SIFS + ACK only */
+    u8 *second = out + 752u;
+    memcpy(second, out, 24u);
+    out[1] |= 4u;     /* More Fragments and the fragment number are authenticated */
+    second[22] |= 1u;
+
+    /* LLC/SNAP occurs once. Its six-byte prefix precedes the original
+     * EtherType and payload, split before either CCMP invocation. */
+    u32 bytes = eth_len - 6u;
+    u32 first = (bytes + 1u) >> 1;
+    if (first > 704u) first = 704u; /* 24-byte MAC header and 16 bytes of CCMP */
+    u8 pt[704];
+    memcpy(pt, k_llc_hdr, 6u);
+    memcpy(pt + 6u, eth + 12u, first - 6u);
+    mc_ccmp_encrypt(st->ptk + 32u, out, pn0, pt, first, out + 24u);
+    mc_ccmp_encrypt(st->ptk + 32u, second, pn1, eth + first + 6u, bytes - first, second + 24u);
+    return bytes + 80u;
+}
+
+u32 mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211, u32 cap) {
+    if (eth_len < (u32)ETH_HDR_LEN) return 0u;
+    u32 pay_len = eth_len - (u32)ETH_HDR_LEN;
+    if (pay_len > 1520u || cap < pay_len + 32u) return 0u;
+    if ((st->flags & WIFI_FLG_PTK_VALID) &&
+        (cap < pay_len + 48u || !wmac_next_pn(st->tx_pn, st->tx_pn))) return 0u;
+    wmac_data_header(st, eth, out80211);
 
     /* IEEE 802.11i: once PTK is installed, encrypt ALL unicast data frames including
      * Group Key M2 (EAPOL); 4-way M1..M4 run before WIFI_FLG_PTK_VALID is set. */
     if ((st->flags & WIFI_FLG_PTK_VALID) != 0u) {
-        if (cap < pay_len + 48u) return 0u;
         out80211[1] |= (u8)WLAN_FC1_PROTECTED;
         u8 llc_pt[1536];
         memcpy(llc_pt, k_llc_hdr, 6u);
         llc_pt[6] = eth[12]; llc_pt[7] = eth[13];
         memcpy(llc_pt + 8u, eth + ETH_HDR_LEN, pay_len);
 
-        u32 lo = mc_rd_le32(st->tx_pn) + 1u;
-        mc_wr_le32(st->tx_pn, lo);
-        if (lo == 0u) mc_wr_le32(st->tx_pn + 4u, mc_rd_le32(st->tx_pn + 4u) + 1u);
-
         return 24u + mc_ccmp_encrypt(st->ptk + 32u, out80211, st->tx_pn, llc_pt, pay_len + 8u, out80211 + 24u);
     }
 
-    if (cap < pay_len + 32u) return 0u;
     memcpy(out80211 + 24u, k_llc_hdr, 6u);
     out80211[30] = eth[12]; out80211[31] = eth[13];
     memcpy(out80211 + 32u, eth + ETH_HDR_LEN, pay_len);

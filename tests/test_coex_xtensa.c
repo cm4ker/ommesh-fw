@@ -1169,7 +1169,7 @@ static void test_late_ofdm(void) {
         CHECK_EQ(TXQ0&TX_BUSY,TX_BUSY,"late armed");
         CHECK_EQ(g_s3_tx_pend_cnt,n<=2?3:n<=42?2:1,"head reserved until release");
         u8 *dma=(u8*)g_s3_tx_desc[1];
-        CHECK(dma==g_s3_tx_pend_buf+1600*g_s3_tx_pend_tail,"pinned DMA source");
+        CHECK(dma==g_s3_tx_pend_buf+816*g_s3_tx_pend_tail,"pinned DMA source");
         CHECK_EQ(!!(dma[1]&8),n!=1 && n!=3 && n!=43,"Retry only for cancelled head");
         CHECK(!s3_coex_wifi_allowed(1),"no reuse");
         CLOCK = START0+budget-1;
@@ -1363,6 +1363,7 @@ static void test_timer_rejection(void) {
 #ifdef COEX_SWEEP
 #include "coex_matrix.inc"
 #else
+#include "coex_pairs.inc"
 void test_main(void) {
     test_handover();
     test_tx_budget();
@@ -1393,6 +1394,7 @@ void test_main(void) {
 #ifndef COEX_ROM_ELF
     test_timer_rejection();
 #endif
+    test_pair_status();
     sys_exit(0);
 }
 #endif

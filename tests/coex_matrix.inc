@@ -5,7 +5,7 @@
 extern const u8 coex_worker[];
 extern u32 g_s3_tdm_cadence;
 extern u32 g_s3_tdm_observed_ms, g_s3_tdm_irq_ms, g_s3_tdm_irq_seen, g_s3_tdm_sample_ms;
-extern u32 g_s3_coex_et_wait_ms, g_s3_tdm_p0_grace, g_s3_tx_pend_len[12];
+extern u32 g_s3_coex_et_wait_ms, g_s3_tdm_p0_grace, g_s3_tx_pend_len[24];
 
 enum { ORDINARY, HOLD, HOLD_END, BOOST, BOOST_END, LATE_HOLD, LATE_IRQ, EVENT, HOP, WIFI_OFF };
 static const u32 profiles[] = {WIFI_PTI_DATA, WIFI_PTI_SCAN, WIFI_PTI_BEACON, WIFI_PTI_JOIN};
@@ -142,7 +142,7 @@ void test_main(void) {
     hint = profiles[worker];
     g_s3_ble_running = 1;
     REG(0x6003100Cu) = 1u << 11;
-    for (u32 i = 0; i < 12; ++i) g_s3_tx_pend_len[i] = 64;
+    for (u32 i = 0; i < 24; ++i) g_s3_tx_pend_len[i] = 64;
     for (u32 t = 0; t < COUNT(clocks); ++t)
     for (u32 l = 0; l < COUNT(intervals); ++l)
     for (u32 q = 0; q < COUNT(queue); ++q)
