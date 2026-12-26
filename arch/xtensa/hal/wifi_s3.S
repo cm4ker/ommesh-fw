@@ -74,6 +74,7 @@
     .weak g_s3_ble_running
     .weak g_s3_coex_phase
     .weak s3_coex_wifi_allowed
+    .weak g_s3_tdm_p0_len
     .weak s3_coex_route_bt
     .weak g_esp_sim_flash_ptr
 
@@ -127,7 +128,7 @@ g_s3_tx_pend_cnt:
     .space 8                        /* cumulative since boot, including Wi-Fi restarts */
     .globl g_s3_wifi_ch_pend
 g_s3_wifi_ch_pend:
-    .space 4                        /* 1 = deferred channel switch awaiting TDM Phase 0 */
+    .space 4                        /* 1 = pending, 2 = lock attempts spent in this grant */
 g_s3_rf_asleep:
     .space 4                        /* 1 = RF/WMAC clocks gated by hal_wifi_rf_sleep */
 g_s3_wifi_rx_quiesced:
@@ -632,7 +633,7 @@ hal_wifi_set_bssid:
     .size hal_wifi_set_bssid, .-hal_wifi_set_bssid
 
 /* ============================================================================
- * void s3_set_chan_freq_sw_start(u32 lut_idx)
+ * u32 s3_set_chan_freq_sw_start(u32 lut_idx, u32 attempts) -> locked
  *   HW-coex-safe RFPLL channel switch using the 85-channel hardware LUT
  *   (lut_idx = freq_mhz - 2400 = 5*ch + 7 for Wi-Fi ch 1..13).
  *   Updates 0x6000E150[27:20] (Wi-Fi HW auto-hop target) and pulses
@@ -647,6 +648,7 @@ s3_set_chan_freq_sw_start:
     /* a2 = lut_idx (0..84) */
     entry   sp, 32
     extui   a2, a2, 0, 8
+    mov     a4, a3                          /* one or three bounded attempts */
     rsil    a3, 3                           /* save PS.INTLEVEL & mask BLE ISR */
     movi    a5, 0x6000E0C4
     movi    a6, 0x6000E168                  /* bit 31 = HW freq-set busy */
@@ -682,7 +684,6 @@ s3_set_chan_freq_sw_start:
     memw
     s32i    a8, a5, 0
 
-    movi    a4, 3                           /* up to 3 lock attempts */
 .Ls3sw_try:
     /* wait_freq_set_busy (timeout 1000us) */
     memw
@@ -729,16 +730,21 @@ s3_set_chan_freq_sw_start:
     l32i    a9, a7, 0
     sub     a9, a9, a11
     bgeu    a12, a9, 3b
+    j       .Ls3sw_retry                    /* still busy, ignore any stale index */
 4:
     /* Verify locked channel index in 0x6000E170[23:17] */
     movi    a9, 0x6000E170
     memw
     l32i    a8, a9, 0
     extui   a8, a8, 17, 7
-    beq     a2, a8, .Ls3sw_done
+    beq     a2, a8, .Ls3sw_locked
+.Ls3sw_retry:
     addi    a4, a4, -1
     bnez    a4, .Ls3sw_try
-
+    movi    a2, 0
+    j       .Ls3sw_done
+.Ls3sw_locked:
+    movi    a2, 1
 .Ls3sw_done:
     /* Restore ONLY PS.INTLEVEL (bits 3:0) */
     extui   a3, a3, 0, 4
@@ -790,13 +796,20 @@ hal_wifi_set_channel:
     l32i    a4, a4, 0
     beqz    a4, .Ls3c_sw_i2c
 
+    movi    a2, 3                           /* normal lock attempt count */
     movi    a4, g_s3_coex_phase
     beqz    a4, .Ls3c_hw_lut
     l32i    a4, a4, 0
     bnez    a4, .Ls3c_defer
-    /* A scan or recovery can request a new frequency while the previous
+    /* FIFO drain and direct TX may both retry the requested channel in
+     * the same tick. Only a new Wi-Fi grant resets an exhausted budget. */
+    movi    a4, g_s3_wifi_ch_pend
+    l32i    a4, a4, 0
+    bnei    a4, 2, 1f
+    retw.n
+1:  /* A scan or recovery can request a new frequency while the previous
      * frame is still on air. Keep the requested channel pending until an
-     * idle TXQ0 and enough time for 3 x two 1ms RFPLL waits plus margin. */
+     * idle TXQ0 and enough time for the RFPLL waits plus margin. */
     movi    a4, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP0)
     memw
     l32i    a5, a4, 0
@@ -804,8 +817,17 @@ hal_wifi_set_channel:
     bany    a5, a6, .Ls3c_defer
     movi    a8, s3_coex_wifi_allowed
     beqz    a8, .Ls3c_hw_lut
+    /* A deliberately short grant can fit one attempt (two 1ms polls
+     * plus 2ms margin). Never start a full retry loop in that grant,
+     * or convert the tail of a normal grant into a short one. */
     movi    a10, 8
-    callx8  a8
+    movi    a4, g_s3_tdm_p0_len
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bgeui   a4, 8, 1f
+    movi    a2, 1
+    movi    a10, 4
+1:  callx8  a8
     bnez    a10, .Ls3c_hw_lut
 .Ls3c_defer:
     movi    a4, g_s3_wifi_ch_pend
@@ -814,8 +836,9 @@ hal_wifi_set_channel:
     retw.n
 
 .Ls3c_hw_lut:
+    /* Keep FIFO and direct TX blocked until the LUT lock is confirmed. */
     movi    a4, g_s3_wifi_ch_pend
-    movi    a5, 0
+    movi    a5, 2
     s32i    a5, a4, 0
 
     /* ram_disable_wifi_agc while switching Wi-Fi channel */
@@ -829,7 +852,12 @@ hal_wifi_set_channel:
     slli    a10, a3, 2
     add     a10, a10, a3
     addi    a10, a10, 7
+    mov     a11, a2
     call8   s3_set_chan_freq_sw_start
+    beqz    a10, .Ls3c_agc_restore
+    movi    a4, g_s3_wifi_ch_pend
+    movi    a5, 0
+    s32i    a5, a4, 0
     j       .Ls3c_set_bb
 
 .Ls3c_sw_i2c:
@@ -963,6 +991,7 @@ hal_wifi_set_channel:
     movi    a10, 0
     call8   _s3_force_txrx_off
 
+.Ls3c_agc_restore:
     /* ram_enable_wifi_agc (s3/phy_reg.o): 6001C080&=~1, 6001C01C[23:16]=0x20, 6001C034|=0x80 */
     movi    a4, 0x6001C080; l32i a8, a4, 0; movi a9, -2; and a8, a8, a9; s32i a8, a4, 0
     movi    a4, 0x6001C01C; l32i a8, a4, 0; movi a9, 0xFF00FFFF; and a8, a8, a9
@@ -977,6 +1006,9 @@ hal_wifi_set_channel:
 .Ls3c_res:
     call8   _s3_mac_resume
 .Ls3c_chkq:
+    movi    a4, g_s3_wifi_ch_pend
+    l32i    a8, a4, 0
+    bnez    a8, 1f
     /* If WMAC RX was quiesced for BLE RFPLL calibration, re-enable it on Phase 0 restore */
     movi    a4, g_s3_wifi_rx_quiesced
     l32i    a8, a4, 0

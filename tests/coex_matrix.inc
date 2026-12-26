@@ -23,7 +23,8 @@ static const u32 requests[] = {2, 3, 4, 5, 6, 8, 9, 10, 11, 14};
 
 /* Reference in terms of prerequisites and absolute room until a BLE anchor.
  * Independent of the assembler's phase, register values and branch order. */
-static u32 budget(u32 link, u32 age, u32 dwell, u32 mode, u32 pti) {
+static u32 budget(u32 link, u32 age, u32 dwell, u32 mode, u32 pti, u32 *drain) {
+    *drain = intervals[link] >= 25 && mode != BOOST ? 3 : 8;
     if (mode == HOLD || mode >= LATE_HOLD) return 0;
     if (mode == BOOST) return dwell >= 160 ? 25 : 0;
     u32 period = intervals[link];
@@ -31,13 +32,16 @@ static u32 budget(u32 link, u32 age, u32 dwell, u32 mode, u32 pti) {
         u32 minimum = link || pti == WIFI_PTI_DATA ? 39 : pti == WIFI_PTI_BEACON ? 15 : 25;
         return dwell >= minimum ? 28 : 0;
     }
-    if (age <= 6 && dwell > age && dwell >= 2 && period >= age + 23) {
-        u32 cap = pti == WIFI_PTI_DATA ? 28 : 36;
-        return period > cap + age + 15 ? cap : period - age - 15;
+    if (age == 9) {
+        if (dwell < 39 || dwell < period + 8) return 0;
+        return period >= 43 ? 28 : period - 15;
     }
-    u32 since_event = age == 8 ? 20 : age == 9 ? 5000 : age;
-    if (dwell < 39 || dwell < period + 8 || since_event < period + 8) return 0;
-    return period >= 43 ? 28 : period - 15;
+    u32 elapsed = age == 8 ? 20 : age;
+    if (dwell < 2 || dwell <= elapsed || period < elapsed + 15) return 0;
+    u32 cap = pti == WIFI_PTI_DATA ? 28 : 36;
+    u32 available = period - elapsed - 12;
+    if (available < 13) *drain = 1;
+    return available - *drain > cap ? cap : available - *drain;
 }
 
 static u32 cases, admitted, handovers, grants;
@@ -48,8 +52,8 @@ static void run_case(u32 t, u32 link, u32 queued, u32 age, u32 dwell, u32 mode) 
     g_s3_conn_intv_ms = intervals[link];
     g_s3_coex_phase = 1;
     g_s3_coex_last_us = t - dwell;
-    g_s3_tdm_irq_seen = 42;
-    g_xt_irq_rwble = 42 + (age == 8);
+    g_s3_tdm_irq_seen = age == 9 ? 0 : 42;
+    g_xt_irq_rwble = g_s3_tdm_irq_seen + (age == 8);
     g_s3_tdm_irq_ms = t - (age >= 8 ? 5000 : age);
     g_s3_tdm_sample_ms = t - (age == 8 ? 20 : 1);
     g_s3_coex_et_wait_ms = 0;
@@ -65,7 +69,7 @@ static void run_case(u32 t, u32 link, u32 queued, u32 age, u32 dwell, u32 mode) 
 
     u32 pti = mode == BOOST ? WIFI_PTI_DATA :
               queued >= 2 && hint < WIFI_PTI_QUEUE ? WIFI_PTI_QUEUE : hint;
-    u32 len = budget(link, age, dwell, mode, pti);
+    u32 drain, len = budget(link, age, dwell, mode, pti, &drain);
     poll(t, !len);
     ++handovers;
     CHECK_EQ(g_s3_coex_grants[3], 0, "timer fault");
@@ -73,19 +77,21 @@ static void run_case(u32 t, u32 link, u32 queued, u32 age, u32 dwell, u32 mode) 
     if (len) {
         ++grants;
         CHECK_EQ(g_s3_tdm_p0_len, len, "reference budget");
-        if (mode != BOOST && intervals[link] >= 25 && age < 8 && dwell > age)
-            CHECK(age + g_s3_tdm_p0_len + 15 <= intervals[link], "BLE anchor guard");
-        CHECK_EQ(g_s3_tdm_p0_grace, intervals[link] >= 25 && mode != BOOST ? 3 : 8, "drain");
+        if (mode != BOOST && intervals[link] >= 25 && age != 9)
+            CHECK((age == 8 ? 20 : age) + g_s3_tdm_p0_len + drain + 12 <= intervals[link], "BLE anchor guard");
+        CHECK_EQ(g_s3_tdm_p0_grace, drain, "drain");
         CHECK_EQ(TIMER0, 0xa0000000u | (pti << 24) | (1000u * len), "timer PTI/owner/force/duration");
         CHECK_EQ(START0, t * 1000u, "clock rollover");
     }
-    u32 end = len ? len : 28;
+    /* Ten distinct ticks even when the grant is shorter than 8ms. */
+    u32 end = !len ? 28 : len < 8 ? 8 : len;
     u32 arrivals[] = {0, 1, 2, 3, end-4, end-3, end-2, end-1, end, end+1};
     for (u32 a = 0; a < COUNT(arrivals); ++a) {
         u32 dt = arrivals[a];
         now = t + dt;
         for (u32 r = 0; r < COUNT(requests); ++r) {
-            u32 ok = (len >= 10 && dt < 2) || dt + requests[r] <= len;
+            u32 deadline = len + (len && drain >= 3 && dt < 2 ? drain : 0);
+            u32 ok = dt + requests[r] <= deadline;
             u32 got = s3_coex_wifi_allowed(requests[r]);
             CHECK_EQ(got, ok, "admission vs reference");
             admitted += got;

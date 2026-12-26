@@ -137,6 +137,7 @@ g_s3_coex_skip_pend:    .space 4            /* 1 = current P1->P0 edge already c
 g_s3_tdm_irq_seen:      .space 4            /* last g_xt_irq_rwble value seen by the TDM */
 g_s3_tdm_sample_ms:     .space 4            /* previous IRQ counter sample, not the last edge */
 g_s3_tdm_irq_ms:        .space 4            /* conservative estimate of last BLE IRQ time */
+    .globl g_s3_tdm_p0_len
 g_s3_tdm_p0_len:        .space 4            /* committed Wi-Fi grant in ms, fixed until release */
 g_s3_tdm_sleep_ms:      .space 4            /* start of a Wi-Fi-asleep Phase 1 hold (0 = none) */
 g_s3_llc_enc_state:     .space 4            /* 4B LLC encryption state bitmap for ROM */
@@ -1633,9 +1634,10 @@ _s3_et_is_active:
 
 /* u32 s3_coex_wifi_allowed(u32 duration_ms). Wi-Fi supplies the requested
  * airtime or RFPLL tuning budget. Check the live deadline even if the BLE
- * poll has not yet run. Grants of 8..9ms left after a late BLE event
- * admit only operations that fit. On longer grants a long 1M frame can
- * also use TX grace if started in the first two ticks. */
+ * poll has not yet run. Short grants admit only operations that
+ * fit. A long 1M frame can use a full drain allowance (at least 3ms)
+ * in the first two ticks of a regular grant, up to the abort
+ * deadline. Check by subtraction so a large duration cannot wrap. */
     .section .text.s3_coex_wifi_allowed, "ax", @progbits
     .align 4
     .literal_position
@@ -1659,7 +1661,11 @@ s3_coex_wifi_allowed:
     movi    a5, g_s3_tdm_p0_len
     l32i    a5, a5, 0
     blti    a5, 10, .Ltx_check
-    bltui   a4, 2, .Ltx_allow
+    movi    a6, g_s3_tdm_p0_grace
+    l32i    a6, a6, 0
+    bltui   a6, 3, .Ltx_check               /* borrowed time cannot be spent twice */
+    bgeui   a4, 2, .Ltx_check
+    add     a5, a5, a6
 .Ltx_check:
     bgeu    a4, a5, .Ltx_wait
     sub     a5, a5, a4
@@ -1706,7 +1712,7 @@ s3_ble_ctrl_poll:
      *   - Wi-Fi OFF (g_s3_wifi_up == 0): hold Phase 1 (100% pristine BLE RF).
      *   - Wi-Fi ON  (g_s3_wifi_up != 0):
      *     * Linked, interval >=25ms: schedule Wi-Fi after a BLE event, with a
-     *       15ms guard before the next anchor. Cap Wi-Fi at 28ms (36ms if urgent).
+     *       12ms guard after TX drain. Cap Wi-Fi at 28ms (36ms if urgent).
      *     * Advertising: priority-dependent BLE dwell. Short or unknown link: 39/28ms.
      *     * GATT discovery boost (up to 3.5s on LE Connection Complete, cleared early on CCCD):
      *       160ms BLE / 25ms Wi-Fi.
@@ -1938,10 +1944,8 @@ s3_ble_ctrl_poll:
     l32i    a8, a8, 0
     sub     a9, a5, a8                      /* a9 = elapsed (recomputed after the call) */
 
-    /* (2) Event-synchronous Phase 0 on a live link: start the Wi-Fi window right after a
-     * BLE connection event ended and close it ~15ms before the next anchor, so routine
-     * connection events are never muted (muted events made the central's AFH thrash and
-     * send a CHANNEL_MAP_IND ~1/s, each arming a 650-800ms LLCP hold). */
+    /* (2) Schedule Wi-Fi after a BLE event. Muting the next connection
+     * event can trigger repeated channel map changes and LLCP holds. */
     movi    a10, g_s3_hci_conn_valid
     l32i    a10, a10, 0
     beqz    a10, .Ltdm_bt_advertising
@@ -1950,40 +1954,49 @@ s3_ble_ctrl_poll:
     l32i    a3, a10, 0
     movi    a10, 25
     bltu    a3, a10, .Ltdm_bt_fixed         /* < 25ms interval: no room, fixed TDM */
-    bltui   a9, 2, .Ltdm_bt_sync_wait
+    bltui   a9, 2, .Ltdm_bt_stay
     movi    a10, g_s3_tdm_irq_ms
     l32i    a10, a10, 0
-    sub     a11, a10, a8                    /* IRQ strictly after this Phase 1 began? */
-    blti    a11, 1, .Ltdm_bt_sync_wait
-    sub     a2, a5, a10                     /* a2 = ms since the last RWBLE IRQ */
-    bltui   a2, 7, .Ltdm_bt_recent
-    /* A long LLCP/ET hold can make the phase old while the newest BLE
-     * event is still recent. Only fall back after that event times out. */
-    addi    a11, a3, 8
-    bltu    a2, a11, .Ltdm_bt_stay
-    j       .Ltdm_bt_sync_wait
-.Ltdm_bt_recent:
-    addi    a11, a3, -15
-    sub     a11, a11, a2                    /* W = interval - 15 - dt */
-    /* A 25ms link with a consistent 1..2ms event tail must still get
-     * service. Eight milliseconds is the minimum safe RFPLL budget. */
-    blti    a11, 8, .Ltdm_bt_stay
+    sub     a2, a5, a10                     /* conservative IRQ age, modulo 2^32 */
+    bgeu    a2, a9, .Ltdm_bt_sync_wait     /* need an IRQ strictly inside this BLE phase */
+    bgeu    a2, a3, .Ltdm_bt_sync_wait
+    /* A completed event can leave useful airtime even after a long tail.
+     * Require at least 15ms until the next estimated anchor: a short TX
+     * needs 2ms, drain needs 1ms, and BLE needs the remaining 12ms. */
+    sub     a11, a3, a2
+    addi    a11, a11, -15
+    bltz    a11, .Ltdm_bt_stay
     movi    a12, 28
     beqi    a4, WIFI_PTI_DATA, 4f
-    movi    a12, 36                         /* only after a recent IRQ, still leave 15ms */
+    movi    a12, 36                         /* only after a recent IRQ */
 4:  bge     a12, a11, 5f
     mov     a11, a12
 5:  mov     a2, a11
     movi    a3, 3
+    /* On a narrow link, reserve 1ms for final drain instead of 3ms.
+     * Spend the difference on RX or a bounded operation. This also covers
+     * an idle queue at TBTT. The total deadline is unchanged at >=12ms
+     * before the next anchor. Never use drain again for early TX. */
+    bgeui   a2, 10, .Ltdm_bt_check_slot
+    addi    a2, a2, 2
+    movi    a3, 1
+.Ltdm_bt_check_slot:
     call8   s3_osi_int_disable
     call8   _s3_et_is_active
     bnez    a10, .Ltdm_et_defer             /* event still running: try again next poll */
     movi    a14, 0
     j       .Ltdm_enter_p0
 .Ltdm_bt_sync_wait:
-    /* No fresh event end yet: wait up to max(39, interval + 8) ms.
-     * Keep the same guard and tight TX grace even on fallback. A fixed
-     * 28+8ms grant would span an entire 25..35ms connection interval. */
+    /* An isolated missing IRQ must not make us mute the following event.
+     * After a known IRQ wait two intervals plus 8ms before giving up sync.
+     * With no IRQ history use the normal BLE dwell timeout. */
+    movi    a10, g_s3_tdm_irq_seen
+    l32i    a10, a10, 0
+    beqz    a10, .Ltdm_bt_no_anchor
+    add     a10, a3, a3
+    addi    a10, a10, 8
+    bltu    a2, a10, .Ltdm_bt_stay
+.Ltdm_bt_no_anchor:
     addi    a10, a3, 8
     movi    a11, 39
     bgeu    a10, a11, 6f
@@ -2097,7 +2110,14 @@ s3_ble_ctrl_poll:
     addi    a9, a9, 1
     s32i    a9, a8, 0
 .Ltdm_commit_p0:
-    movi    a8, g_s3_tdm_p0_len
+    /* A failed tune remains pending. Retry only on a fresh grant. */
+    movi    a8, g_s3_wifi_ch_pend
+    beqz    a8, 1f
+    l32i    a9, a8, 0
+    bnei    a9, 2, 1f
+    movi    a9, 1
+    s32i    a9, a8, 0
+1:  movi    a8, g_s3_tdm_p0_len
     s32i    a2, a8, 0
     movi    a8, g_s3_tdm_p0_grace
     s32i    a3, a8, 0
