@@ -40,7 +40,7 @@
     .weak hal_millis
     .weak s3_osi_int_disable
     .weak s3_osi_int_restore
-    .weak s3_coex_force_bt
+    .weak s3_coex_yield_bt
     .weak mc_ble_smp_precompute
     .weak mc_ble_smp_key_ready
 
@@ -1439,14 +1439,14 @@ s3_hci_on_rx_from_ctrl:
     s32i    a8, a9, 0
 .Ll2_smp_run:
     /* PUBLIC_KEY runs an ECDH (plus a key generation if none was pre-computed) inside this
-     * VHCI callback, freezing the ROM kernel and the TDM for a whole scalar multiplication
-     * at 40-80 MHz. Pin BLE on the radio first so a frozen Phase 0 cannot mute the link. */
+     * VHCI callback, freezing the ROM kernel and the TDM for a whole scalar multiplication.
+     * Withdraw Wi-Fi TX first. Keep hardware PTI and the PHY unchanged. */
     movi    a8, g_s3_l2_rx_buf
     l8ui    a8, a8, 0
     bnei    a8, 0x0C, 1f
     movi    a10, 2500
     call8   _s3_hci_arm_llcp_hold
-    movi    a8, s3_coex_force_bt
+    movi    a8, s3_coex_yield_bt
     beqz    a8, 1f
     callx8  a8
 1:  movi    a7, g_s3_ble_host
@@ -2219,9 +2219,8 @@ hal_ble_poll:
      *   - While advertising: every 15s when idle in Phase 1.
      *   - While connected:   every 60s when idle in Phase 1 with no active LLCP hold,
      *     GATT boost, pending scheduler work, or queued NUS TX, AND immediately AFTER an
-     *     RWBLE connection event completed (g_xt_irq_rwble advanced & _s3_et_is_active()==0),
-     *     guaranteeing >=12..39ms before the next scheduled slot so RFPLL tracking never
-     *     collides with RWBLE HW auto-hop or triggers FSMERROR 0x00400800! */
+     *     RWBLE activity followed by an idle ET. The final RFPLL busy
+     *     test must still succeed after pausing automatic tuning. */
     movi    a4, g_s3_rf_track_ms
     l32i    a5, a4, 0
     bnez    a5, 10f
@@ -2727,7 +2726,11 @@ hal_ble_diag:
     s32i    a5, a2, 4
     movi    a4, g_s3_hci_rx_cnt;     l32i a5, a4, 0
     slli    a5, a5, 16
-    movi    a4, g_xt_irq_cnt;        l32i a6, a4, 0
+    /* Sum the two source counters on demand instead of maintaining
+     * an additional shared total on every IRQ12 and IRQ13 entry. */
+    movi    a4, g_xt_irq_rwble;      l32i a6, a4, 0
+    movi    a4, g_xt_irq_btbb;       l32i a7, a4, 0
+    add     a6, a6, a7
     extui   a6, a6, 0, 16
     or      a5, a5, a6
     s32i    a5, a2, 8

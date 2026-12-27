@@ -76,6 +76,7 @@
     .weak s3_coex_wifi_allowed
     .weak s3_coex_wifi_lock
     .weak g_s3_tdm_p0_len
+    .weak g_xt_irq_event
     .weak g_s3_short_us
     .weak s3_coex_route_bt
     .weak g_esp_sim_flash_ptr
@@ -2097,40 +2098,66 @@ _s3_wifi_tx_hw_now:
     beqz    a5, 2f
     movi    a7, g_s3_tdm_p0_len
     beqz    a7, 2f
-    l32i    a7, a7, 0
-    bnei    a7, 1, 2f
+    l32i    a6, a7, 0
     movi    a7, g_s3_ble_running
     beqz    a7, 2f
     l32i    a7, a7, 0
     beqz    a7, 2f
+    beqi    a6, 1, .Ls3t_late
+    /* A completed BLE event admits one AP-supported unicast
+     * attempt. Retain the FIFO head for the TX result at handback.
+     * First try fits 1548 B at 24M, retry at 12M when advertised.
+     * Reserve 2ms in either case. The lock still checks IRQ,
+     * active ET and the full 5ms guard immediately before launch. */
+    movi    a7, g_xt_irq_event
+    beqz    a7, 2f
+    l32i    a7, a7, 0
+    bgez    a7, 2f
+    movi    a7, mc_wifi_rt_short_rate
+    beqz    a7, 2f
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    l8ui    a13, a2, 1
+    extui   a13, a13, 3, 1
+    movi    a14, 1800
+    movi    a8, 1100
+    movnez  a8, a14, a13
+    mov     a13, a8
+    movi    a14, 0
+    callx8  a7
+    movi    a8, s3_coex_wifi_allowed
+    beqz    a10, 2f
+    mov     a4, a10
+    movi    a10, -1
+    s32i    a10, sp, 8                       /* no sub-ms launch constraint */
+    j       .Ls3t_pin
+.Ls3t_late:
     /* Re-evaluate the exact head after the handover, outside the
      * interrupt mask. No direct send can borrow this reservation. */
     movi    a7, g_s3_short_us
     beqz    a7, .Ls3t_refuse
     l32i    a10, a7, 0
-    movi    a7, 1000
-    beq     a10, a7, 4f
+.Ls3t_pin:
     movi    a7, g_s3_tx_pend_tail
     l32i    a7, a7, 0
     bgeui   a7, S3_TX_PEND_CNT, .Ls3t_refuse
     movi    a8, g_s3_tx_pend_len
     addx4   a7, a7, a8
     s32i    a7, sp, 4
-4:  movi    a11, 0
+    bgez    a10, 4f
+    movi    a10, 2
+    j       .Ls3t_locked
+4:  movi    a11, -1                       /* 1ms path has its own 64us launch check */
     s32i    a11, sp, 8
     addi    a11, sp, 8
     call8   s3_wifi_short_pending
     beqz    a10, .Ls3t_refuse
     mov     a4, a10
     movi    a10, 1
-    /* No copy on a late launch. Let s3_coex_wifi_lock perform the
-     * only admission check, after preparing the FIFO's FCS space. */
-    l32i    a7, sp, 4
-    beqz    a7, 5f
+.Ls3t_locked:
     s32i    a10, sp, 0
     j       .Ls3t_start
-5:  movi    a8, s3_coex_wifi_allowed
-    j       3f
 2:  srli    a10, a3, 7                      /* normal DSSS airtime */
     movi    a7, 0x0B
     bne     a4, a7, 1f
@@ -2225,17 +2252,13 @@ _s3_wifi_tx_hw_now:
     beqz    a9, .Ls3t_solo
     l32i    a9, a9, 0
     beqz    a9, .Ls3t_solo
-    /* Combined mode retains the guarded PTI and the late single
-     * WDEV sample. Don't import solo contention into BLE grants. */
+    /* TIMER0 owns the grant. Use the same MPDU PTI and legacy PHY
+     * fields as lmacTxFrame, without expanding CW across BLE events. */
     movi    a11, 15
     movi    a9, 0
     s8i     a9, a8, 1
-    movi    a12, 8
-    movi    a13, 0x00888880
-    movi    a14, 0
-    l32i    a9, sp, 4
-    beqz    a9, .Ls3t_slots
-    j       .Ls3t_random
+    mov     a14, a4
+    j       .Ls3t_event
 .Ls3t_solo:
     mov     a14, a4                         /* solo legacy PHY rate for CTRL2/HTSIG */
     s8i     a11, a8, 0
@@ -2248,6 +2271,7 @@ _s3_wifi_tx_hw_now:
     l32i    a10, a8, 0
     movi    a8, g_s3_tx_stall
     s32i    a10, a8, 0
+.Ls3t_event:
     /* libnet80211 output event -> coex_pti_tab. Management defaults
      * to 1, beacons 14, null 10. Only read QoS Control if present. */
     movi    a12, 1
@@ -2381,20 +2405,23 @@ _s3_wifi_tx_hw_now:
     j       .Ls3t_refuse
     .size _s3_wifi_tx_hw_now, .-_s3_wifi_tx_hw_now
 
-/* Called with interrupts masked at handback. Only an explicit TXQ0
- * cancellation retries. Keep the sequence number, PN and saved rate,
+/* Called with interrupts masked at handback. Keep the sequence number,
+ * PN and saved rate on retry of the same protected MPDU,
  * set the 802.11 Retry bit. A 600us grant leaves at least eight long
  * slots even with a 440us attempt at 54M. Bound head-of-line blocking
  * there to 12 attempts. Tighter grants can need more chances. The
  * hardware retry limit is unchanged.
- * A clear TXQ0 is not proof of ACK. Normal WMAC failure handling stays. */
+ * a2=2 polls a pinned MPDU before any later TX can issue W1C. PLCP0
+ * can clear before CB0.0. Wait for a valid completion in this grant.
+ * a2=1 is an explicit cancellation, a2=0 is final handback. An
+ * indeterminate result at the deadline is not a reason to replay. */
     .section .text.s3_wifi_short_done, "ax", @progbits
     .align 4
     .literal_position
     .globl s3_wifi_short_done
     .type s3_wifi_short_done, @function
 s3_wifi_short_done:
-    entry   sp, 16
+    entry   sp, 32
     movi    a4, g_s3_tx_pend_cnt
     l32i    a5, a4, 0
     addi    a5, a5, -1
@@ -2406,7 +2433,28 @@ s3_wifi_short_done:
     addx4   a8, a7, a8
     l32i    a9, a8, 0
     bgez    a9, 3f
-    beqz    a2, 1f
+    beqi    a2, 1, .Ls3td_retry
+    bnei    a2, 2, 6f
+    movi    a10, 0x60033D08
+    memw
+    l32i    a10, a10, 0
+    movi    a11, 0xc0000000
+    bany    a10, a11, 3f
+6:  mov     a3, a8
+    call8   s3_wifi_tx_result
+    beqz    a10, 1f
+    beqi    a2, 2, 3f                     /* defer failures to handback */
+    beqi    a10, 4, 1f                    /* no valid completion, no blind Retry */
+    mov     a8, a3
+    l32i    a9, a8, 0
+.Ls3td_retry:
+    movi    a10, g_s3_tdm_p0_len
+    l32i    a10, a10, 0
+    beqi    a10, 1, 5f
+    extui   a10, a9, 24, 6
+    movi    a11, 3
+    j       4f
+5:
     extui   a10, a9, 24, 6
     movi    a11, 39
     movi    a12, g_s3_short_us
@@ -2625,7 +2673,25 @@ hal_wifi_tx_raw:
     l32i    a6, a8, 0
     movi    a9, 0xC0000000
     bany    a6, a9, .Ls3t_defer             /* TXQ0 busy -> non-blocking defer */
+    /* A direct data reply in an already-open window needs the same
+     * DMA lifetime and ACK handling as a deferred reply. Put it in
+     * the aligned FIFO and service it immediately if still allowed. */
+    movi    a8, g_s3_ble_running
+    beqz    a8, 6f
+    l32i    a8, a8, 0
+    beqz    a8, 6f
+    movi    a8, g_xt_irq_event
+    beqz    a8, 6f
+    l32i    a8, a8, 0
+    bgez    a8, 6f
     mov     a10, a2
+    mov     a11, a3
+    call8   _s3_wifi_tx_pend_push
+    mov     a2, a10
+    bnez    a2, .Ls3t_err
+    call8   s3_wifi_flush_pending_tx
+    retw.n
+6:  mov     a10, a2
     mov     a11, a3
     movi    a12, g_s3_tx_rate
     l32i    a12, a12, 0

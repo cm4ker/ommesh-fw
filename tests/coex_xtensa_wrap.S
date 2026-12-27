@@ -2,6 +2,10 @@
  * The test supplies the ROM scheduler and replaces the privileged interrupt
  * mask functions with C hooks via weak linkage. No firmware test switches. */
 #include "ble_consts.inc"
+    .section .bss.irq_event,"aw",@nobits
+    .align 4
+    .globl g_xt_irq_event
+g_xt_irq_event: .space 4
     .weak s3_rwble_hw_disable
     .weak s3_osi_int_disable
     .weak s3_osi_int_restore
@@ -65,8 +69,34 @@
     .endif
     .endm
 #define movi coex_movi
+#include "s3_irq_consts.inc"
+    .section .text.test_rwble_stamp,"ax",@progbits
+    .align 4
+    .literal_position
+    .globl test_rwble_stamp
+test_rwble_stamp:
+    entry   sp, 16
+    mov     a6, a2
+    mov     a7, a3
+    S3_RWBLE_STAMP
+    retw.n
 #include "../arch/xtensa/hal/ble/ble_s3_rom_init.inc"
 #include "../arch/xtensa/hal/ble/ble_s3_hci.inc"
+/* The independent busy input models a hop beginning just after
+ * _s3_et_is_active checked the actual RFPLL register. */
+#define S3_RFPLL_CTRL  0x6000E0C4
+#define S3_RFPLL_BUSY  test_rfpll_busy
+#define S3_RFPLL_READ  0x6000E0C0
+#define S3_RFPLL_WRITE 0x6000E148
+#define S3_RFPLL_DELAY ROM_S3_ETS_DELAY_US
+#define S3_RFPLL_I2CRD 0x40005D48
+#include "../arch/xtensa/hal/ble/ble_s3_rf_freq.inc"
+#undef S3_RFPLL_CTRL
+#undef S3_RFPLL_BUSY
+#undef S3_RFPLL_READ
+#undef S3_RFPLL_WRITE
+#undef S3_RFPLL_DELAY
+#undef S3_RFPLL_I2CRD
 /* Exercise the real LUT programming loop. Replace only privileged PS
  * accesses and the simulated lock response after the hardware pulse. */
     .macro test_rsil dst, level

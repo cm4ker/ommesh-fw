@@ -470,6 +470,7 @@ s3_bt_track_rfpll:
     /* 1. Pause HW auto-frequency hopping & wait until any in-flight HW hop completes */
     movi    a4, S3_RFPLL_CTRL
     l32i    a5, a4, 0
+    mov     a3, a5                          /* restore exact CTRL on busy timeout */
     movi    a6, 0x02000000
     or      a5, a5, a6
     s32i    a5, a4, 0
@@ -483,6 +484,16 @@ s3_bt_track_rfpll:
     bgez    a5, .Lrft_idle
     addi    a6, a6, -1
     bnez    a6, .Lrft_busy
+    /* Still hopping. Do not start a tune, delay, I2C or a LUT update. */
+    movi    a4, S3_RFPLL_CTRL
+    s32i    a3, a4, 0
+    memw
+    movi    a6, g_s3_rf_track_timeouts
+    l32i    a5, a6, 0
+    addi    a5, a5, 1
+    s32i    a5, a6, 0
+    call8   s3_osi_int_restore
+    retw.n
 .Lrft_idle:
 #endif
     movi    a10, 4

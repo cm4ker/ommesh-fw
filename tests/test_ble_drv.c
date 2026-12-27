@@ -937,7 +937,7 @@ u32 _s3_et_is_active(void) { return s3_et_busy; }
 static u32 s3_track_calls;
 void s3_bt_track_rfpll(void) { ++s3_track_calls; }
 u32 g_s3_ble_diag_stage = 0;
-u32 g_xt_irq_cnt = 0;
+u32 g_xt_irq_btbb = 0;
 u8  g_s3_ble_bdaddr[8] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0, 0 };
 u32 g_esp_sim_flash_ptr = 0;
 char g_comp_ble_name[32] = { 0 };

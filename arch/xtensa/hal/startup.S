@@ -124,7 +124,17 @@ _xt_vecbase:
 g_xt_isr_regs:
     .space 256                      /* 64 physical registers (16 panes x 4) */
 g_xt_isr_ctx:
-    .space 64                       /* epc1, eps1, sar, lbeg, lend, lcount, wb, ws */
+    .space 32                       /* epc1, eps1, sar, lbeg, lend, lcount, wb, ws */
+    .globl g_xt_irq_event
+    /* Four words following the save area, outside register restore.
+     * Keep the 4 KiB stack and both handler pairs at 16-byte boundaries. */
+g_xt_irq_event: .space 4
+    .globl g_xt_irq_rwble
+g_xt_irq_rwble: .space 4
+    .globl g_xt_irq_rwble_us
+g_xt_irq_rwble_us: .space 4
+    .globl g_xt_irq_btbb
+g_xt_irq_btbb:  .space 4
     .align 16
 g_xt_isr_stack:
     .space 4096
@@ -133,18 +143,10 @@ g_xt_isr_stack_top:
     .globl g_xt_irq12_arg
     .globl g_xt_irq13_fn
     .globl g_xt_irq13_arg
-    .globl g_xt_irq_cnt
 g_xt_irq12_fn:  .space 4            /* CPU IRQ 12 handler (BT_BB source 5) */
 g_xt_irq12_arg: .space 4
 g_xt_irq13_fn:  .space 4            /* CPU IRQ 13 handler (RWBLE source 8) */
 g_xt_irq13_arg: .space 4
-g_xt_irq_cnt:   .space 4            /* Diagnostic: BLE IRQ count */
-    .globl g_xt_irq_rwble
-g_xt_irq_rwble: .space 4
-    .globl g_xt_irq_rwble_us
-g_xt_irq_rwble_us: .space 4         /* COEX clock at the last IRQ 13 */
-    .globl g_xt_irq_btbb
-g_xt_irq_btbb:  .space 4
 
     .section .iram0.text, "ax"
     .align 4
@@ -338,17 +340,14 @@ _xt_irq_dispatch_c:
 15:
     /* CPU IRQ 13: RWBLE (peripheral source 8) */
     bbci    a4, 13, 2f
-    movi    a5, g_xt_irq_cnt
-    l32i    a6, a5, 0
-    addi    a6, a6, 1
-    s32i    a6, a5, 0
     /* Timestamp before publishing the count. The clock is also used
      * by the S3 reservation timer and wraps independently of millis. */
     movi    a5, 0x60035000
     memw
     l32i    a6, a5, 0
-    movi    a5, g_xt_irq_rwble_us
-    s32i    a6, a5, 0
+    movi    a7, 0x60031010
+    l32i    a7, a7, 0
+    S3_RWBLE_STAMP
     movi    a5, g_xt_irq_rwble
     l32i    a6, a5, 0
     addi    a6, a6, 1
@@ -362,10 +361,6 @@ _xt_irq_dispatch_c:
 2:
     /* CPU IRQ 12: BT_BB (peripheral source 5) */
     bbci    a4, 12, 3f
-    movi    a5, g_xt_irq_cnt
-    l32i    a6, a5, 0
-    addi    a6, a6, 1
-    s32i    a6, a5, 0
     movi    a5, g_xt_irq_btbb
     l32i    a6, a5, 0
     addi    a6, a6, 1

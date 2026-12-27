@@ -5035,7 +5035,7 @@ static void test_wifi_d352_regressions(void) {
         /* Keep g_wifi_rx_last_ms fresh with non-unicast beacon so 15s RX stall doesn't interfere */
         memcpy(g_hal_rx_buf, frame_b, bcn_l); g_hal_rx_len = bcn_l; mc_wifi_rt_poll(12000u);
 #if defined(ARCH_XTENSA)
-        static u8 data[1081] = {0x08, 1};
+        static u8 data[1556] = {0x08, 1};
         memcpy(data+4, bssid_mix, 6u);
         u8 keepalive[24] = {0x48, 1};
         memcpy(keepalive+4, bssid_mix, 6u);
@@ -5063,6 +5063,15 @@ static void test_wifi_d352_regressions(void) {
         CHECK_EQ(mc_wifi_rt_short_rate(data, 720, 11, 1000, 0), 10, "12M short grant");
         CHECK_EQ(mc_wifi_rt_short_rate(data, 768, 0, 1000, 0), 14, "18M short grant");
         CHECK_EQ(mc_wifi_rt_short_rate(data, 1081, 0, 1000, 0), 0, "no advertised faster rate");
+        u8 hi_rates = g_wifi_mac[484]; /* ap_supp_rates_hi */
+        CHECK_EQ(mc_wifi_rt_short_rate(data,1548,11,1100,0),0,"AP lacks 24M and above");
+        g_wifi_mac[484] = 15;
+        CHECK_EQ(mc_wifi_rt_short_rate(data,1548,11,1000,0),13,"tight 36M");
+        CHECK_EQ(mc_wifi_rt_short_rate(data,1548,11,1100,0),9,"24M with full backoff");
+        CHECK_EQ(mc_wifi_rt_short_rate(data,1548,11,1800,0),10,"12M with full backoff");
+        g_wifi_mac[484] = 8;
+        CHECK_EQ(mc_wifi_rt_short_rate(data,1556,11,1100,0),12,"skip absent rates");
+        g_wifi_mac[484] = hi_rates;
         CHECK_EQ(mc_wifi_rt_short_rate(data, 768, 0, 486, 0), 14, "87 symbols fit");
         CHECK_EQ(mc_wifi_rt_short_rate(data, 768, 0, 485, 0), 0, "one symbol too short");
         CHECK_EQ(mc_wifi_rt_short_rate(data, 128, 11, 448, 0), 14, "maximize backoff");

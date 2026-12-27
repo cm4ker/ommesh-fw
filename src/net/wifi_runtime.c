@@ -558,7 +558,7 @@ u32 mc_wifi_rt_short_rate(const u8 *frame, u32 len, u32 saved, u32 budget_us, u3
     static const u8 mbps[] = {6, 9, 12, 18, 24, 36, 48, 54};
     static const u8 plcp[] = {11, 15, 10, 14, 9, 13, 8, 12};
     const u8 *ap = g_wifi_mac.bssid;
-    if (budget_us < 354u || budget_us > 1000u ||
+    if (budget_us < 354u || budget_us > 1800u ||
         !frame || !mc_wifi_rt_coex_rx() || g_wifi_rate_lock || g_wifi_ofdm_fallback ||
         (saved != WIFI_TX_RATE_1M && saved != WIFI_TX_RATE_6M) ||
         len < 24u || len > 1556u || (frame[4] & 1u) ||
@@ -591,6 +591,13 @@ u32 mc_wifi_rt_short_rate(const u8 *frame, u32 len, u32 saved, u32 budget_us, u3
         first = (rates & 128u) ? 7u : 6u;
     for (u32 i = first; i < 8; ++i) {
         if (!(rates & (1u << i))) continue;
+        /* A multi-ms grant reserves 2 ms at the final lock. Use the
+         * lowest advertised rate leaving the entire slot/ACK margin.
+         * Unlike the late path, do not trade away backoff slots. */
+        if (budget_us > 1000u) {
+            if (bits <= ((budget_us - 508u) & ~3u) * mbps[i]) return plcp[i];
+            continue;
+        }
         if (budget_us == 1000u) {
             if (len <= limit[i]) return plcp[i];
             continue;
