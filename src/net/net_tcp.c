@@ -21,6 +21,8 @@ static u32 tcp_build_seg(NetState *net, TcpSock *sk, u8 flags,
     th[12] = (u8)((hdr_len >> 2) << 4);
     th[13] = flags;
     u16 wnd = (sk->rcv_wnd != 0u) ? sk->rcv_wnd : 4096u;
+    if (sk->lport == TCP_PORT_COMPANION && sk->role == TCP_ROLE_COMPANION)
+        wnd = sk->rcv_wnd;
     mc_wr_be16(th + 14u, wnd);
     th[16] = 0u;    th[17] = 0u;
     th[18] = 0u;    th[19] = 0u;
@@ -294,6 +296,8 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
     if (sk->state == (u8)TCP_ST_LISTEN) {
         if (!(rflags & (u8)TCP_FLG_SYN)) return 0;
         sk->rport    = sport;
+        if (dport == TCP_PORT_COMPANION && sk->role == TCP_ROLE_COMPANION)
+            sk->rcv_wnd = MC_TCP_COMP_WINDOW;
         sk->rip      = src_ip;
         sk->rcv_nxt  = rx_seq + 1u;
         u32 isn      = mc_net_rand32();
@@ -396,6 +400,13 @@ deliver_data:
             *tx_len_out = tcp_build_seg(net, sk, (u8)TCP_FLG_ACK, 0, 0u, tx_out);
             return 0;
         }
+    }
+    if (dport == TCP_PORT_COMPANION && sk->role == TCP_ROLE_COMPANION) {
+        if (pay_len > sk->rcv_wnd) {
+            *tx_len_out = tcp_build_seg(net, sk, (u8)TCP_FLG_ACK, 0, 0u, tx_out);
+            return 0;
+        }
+        sk->rcv_wnd -= (u16)pay_len;
     }
     memcpy(app_out, pay, pay_len);
     *app_len_out = pay_len;

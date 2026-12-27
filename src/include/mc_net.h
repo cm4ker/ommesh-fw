@@ -380,7 +380,12 @@ u32  mc_wifi_rt_is_active(void);
 void mc_wifi_rt_get_mqtt_info(u32 out5[5]);
 u32  mc_wifi_rt_get_mqtt_broker_state(u32 idx);
 u32  mc_wifi_rt_pick_sntp_ip(u32 attempt);
+#define MC_TCP_COMP_WINDOW 512u
 void mc_wifi_rt_set_node(void *node);
+typedef u32 (*McWifiCompHandler)(const u8 *in, u32 len, u8 *out);
+void mc_wifi_rt_comp_bind(McWifiCompHandler handler);
+u32  mc_wifi_rt_comp_send(const u8 *frame, u32 len);
+void mc_wifi_rt_comp_push(const u8 *frame, u32 len);
 u32  mc_wifi_rt_is_awake(void);
 #if defined(ARCH_XTENSA)
 u32  mc_wifi_rt_coex_rx(void);

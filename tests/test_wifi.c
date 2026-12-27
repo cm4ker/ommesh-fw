@@ -133,7 +133,14 @@ extern i32  mc_wifi_rt_timefetch_take(u8 *out_nonce8, u8 *out_tok85);
 extern void mc_wifi_rt_set_node(void *node);
 /* Exercise the device query fallback without starting the MQTT poller. */
 NodeState g_node_state;
-CliPrefs  g_cli_prefs;
+extern u32 mc_companion_handle_tcp(NodeState *, const u8 *, u32, u8 *);
+extern u32 g_comp_ble_pin, g_comp_app_ver;
+extern u8 g_comp_active_link;
+extern void mc_wifi_rt_comp_bind(u32 (*handler)(const u8 *, u32, u8 *));
+extern void mc_wifi_rt_comp_push(const u8 *, u32);
+static u32 test_comp_dispatch(const u8 *in, u32 len, u8 *out) {
+    return mc_companion_handle_tcp(&g_node_state, in, len, out);
+}
 const McBoardDesc g_board_desc = {
     .board_id = BOARD_HELTEC_V4, .mcep_board_id = MCEP_BOARD_HELTEC_V4,
     .name_ptr = "Heltec V4", .mfr_ptr = "ommesh-fw ESP32-S3",
@@ -154,10 +161,12 @@ extern u32  mc_wifi_rt_fwfetch_progress(u32 *out_done, u32 *out_total);
 extern u32  mc_tcp_tick(void *net, u32 now_ms, u32 comp_idle_ms, u8 *tx_out);
 extern u32  mc_tcp_take_rst(void *net, u8 *tx_out);
 extern u32  g_wifi_mqtt_pub_cnt;
-u32         g_rptr_mqtt_brokers = 0x08u;
-u32         g_rptr_wifi_ps      = 0u;
-static u32  g_test_mqtt_flags = 0x07u;
-u32         mc_cli_get_mqtt_flags(void) { return g_test_mqtt_flags; }
+static void test_mqtt_flags(u32 flags) {
+    g_cli_prefs.mqtt_status_cfg = flags & 1u;
+    g_cli_prefs.mqtt_packets = (flags >> 1) & 1u;
+    g_cli_prefs.mqtt_tx = (flags >> 2) & 1u;
+    g_cli_prefs.mqtt_raw = (flags >> 3) & 1u;
+}
 extern u32  mc_mqtt_format_topic(const u8 *iata, const u8 *pub32, const u8 *leaf, u8 *out, u32 cap);
 extern u32  mc_mqtt_format_packet_json(const u8 *node, const u8 *raw, u32 raw_len, u32 rx_meta, u8 *out, u32 cap);
 extern u32  mc_mqtt_format_status_json(const u8 *node, const u8 *model, i32 nf, u32 online, u8 *out, u32 cap);
@@ -1306,12 +1315,88 @@ static void test_wifi_apps(void) {
         g_node_state.board_id = BOARD_HELTEC_V4;
         g_fem_kind = 1u; /* KCT8103L */
         const u8 pipe[9] = { '<', 2, 0, 22, 3, '<', 1, 0, 0xF5 };
+        mc_wifi_rt_comp_bind(test_comp_dispatch);
+        g_comp_ble_pin = 1u;
+        g_comp_active_link = 2u;  /* preserve the other transport's context */
+        g_comp_app_ver = 2u;
+        /* A complete request is held until the preceding reply is ACKed. */
+        for (u32 pass = 0u; pass < 2u; ++pass) {
+            if (pass) {
+                i32 next = mc_tcp_connect(ap_net, 0x0204A8C0u, TCP_PORT_COMPANION,
+                                          TCP_ROLE_COMPANION, eth_rep, &syn_len);
+                CHECK(next >= 0, "fresh TCP client");
+                g_hal_tx_qn = 0;
+                g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, syn_len, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+                mc_wifi_rt_poll(2016u);
+                u32 last = g_hal_tx_qn ? g_hal_tx_qn - 1u : 0u;
+                el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[last], g_hal_tx_ql[last], eth_tmp, sizeof(eth_tmp));
+                mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2016u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+                CHECK_EQ(tx_l, 54u, "replacement SYN+ACK");
+                g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+                mc_wifi_rt_poll(2017u);
+                cli_sk = next;
+            }
+            u8 hello[5u + sizeof(start)];
+            memcpy(hello, pipe, 5u);
+            memcpy(hello + 5u, start, sizeof(start));
+            u32 seg = mc_tcp_send(ap_net, (u32)cli_sk, hello, sizeof(hello), eth_rep);
+            for (u32 part = 0u; part < 3u; ++part) {
+                g_hal_tx_qn = 0u;
+                g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, seg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+                mc_wifi_rt_poll(2013u + 4u * pass + part);
+                CHECK_EQ(g_hal_tx_qn, 1u, "one framed reply per ACK");
+                el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+                mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2015u, eth_rep, &seg, app_in, &app_l, &app_sk);
+                CHECK(app_l >= 4u && app_in[0] == '>' && app_in[1] + 3u == app_l,
+                      "TCP companion framing");
+                CHECK_EQ(app_in[3], part == 0 ? RESP_CODE_DEVICE_INFO :
+                         part == 1 ? RESP_CODE_SELF_INFO : 0x83u, "query, start, push");
+                CHECK_EQ(g_comp_active_link, 2u, "TCP restores BLE owner");
+                CHECK_EQ(g_comp_app_ver, 2u, "TCP restores BLE protocol version");
+                if (!part) CHECK_EQ(rd_le32(app_in + 7u), 0u, "mask configured PIN");
+                if (part == 1u) {
+                    const u8 push[] = { '>', 1u, 0u, 0x83u };
+                    mc_wifi_rt_comp_push(push, sizeof(push));
+                }
+            }
+        }
+        t_pass("TCP :5000 handshake, ACK pacing, push and replacement client");
+        /* Exercise Ommesh's tracked channel send in the simulated radio only.
+         * The same token cannot enqueue twice after a client-side timeout. */
+        const u8 tracked[] = { '<', 14u, 0u, MCEP_OPCODE, MCEP_SUB_TX_QUEUE_SEND,
+            1u, 0u, 0u, 0u, CMD_SEND_CHANNEL_TXT_MSG, 0u, 0u, 1u, 0u, 0u, 0u, 'T' };
+        const u8 status[] = { '<', 8u, 0u, MCEP_OPCODE, MCEP_SUB_TX_QUEUE,
+            1u, 0u, 1u, 0u, 0u, 0u };
+        for (u32 j = 0u; j < 4u; j++) {
+            u32 seg = mc_tcp_send(ap_net, (u32)cli_sk, j & 1u ? tracked : status,
+                                  j & 1u ? sizeof(tracked) : sizeof(status), eth_rep);
+            g_hal_tx_qn = 0u;
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, seg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(2019u);
+            CHECK_EQ(g_hal_tx_qn, 1u, "queue command has one reply");
+            el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+            app_l = 0u;
+            mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2019u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+            if (!(j & 1u)) {
+                CHECK_EQ(app_l, 12u, "MCEP queue status reached through TCP");
+                CHECK_MEM(app_in + 3u, status + 3u, 8u, "MCEP queue token echoed");
+                CHECK_EQ(app_in[11], j ? MC_COMP_TX_WAITING : MC_COMP_TX_UNKNOWN, "tracked state");
+            } else if (j == 1u) {
+                CHECK(app_l == 4u && app_in[3] == RESP_CODE_OK, "tracked channel message queued");
+            } else {
+                CHECK(app_l == 5u && app_in[3] == RESP_CODE_ERR, "duplicate token refused");
+            }
+        }
+        t_pass("TCP :5000 tracked MCEP queue send, status and deduplication");
+        g_comp_ble_pin = 0u;
+        g_comp_active_link = 1u;
+        g_comp_app_ver = 0u;
         u32 pseg = mc_tcp_send(ap_net, (u32)cli_sk, pipe, sizeof(pipe), eth_rep);
         g_hal_tx_qn = 0; g_hal_tx_len = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, pseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
         mc_wifi_rt_poll(2020u);
         /* Expect 2 TX frames: RESP_DEVICE_INFO (> 52 00 0D ...) + OTA_INFO (> .. .. F5 01 ...), piggybacking TCP ACK */
-        CHECK_EQ(g_hal_tx_qn, 2u, "STA sent piggybacked DEVICE_INFO + OTA_INFO");
+        CHECK_EQ(g_hal_tx_qn, 1u, "hold OTA_INFO until DEVICE_INFO ACK");
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
         app_l = 0;
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2025u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
@@ -1329,6 +1414,9 @@ static void test_wifi_apps(void) {
         u32 version_len = sizeof(OMMESH_FW_VER_RS) - 1u;
         memcpy(version, OMMESH_FW_VER_RS, version_len < sizeof(version) ? version_len : sizeof(version));
         CHECK_MEM(app_in + 63u, version, 20u, "TCP version field with padding");
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(2025u);
+        CHECK_EQ(g_hal_tx_qn, 2u, "ACK releases OTA_INFO");
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[1], g_hal_tx_ql[1], eth_tmp, sizeof(eth_tmp));
         app_l = 0;
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2026u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
@@ -1596,7 +1684,7 @@ static void test_wifi_apps(void) {
         u32 cseg = mc_tcp_send(ap_net, (u32)brk_sk, connack, 4, eth_rep);
         g_hal_tx_qn = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, cseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
-        g_test_mqtt_flags = 0x06u; /* automatic status off, packet uplink still enabled */
+        test_mqtt_flags(0x06u); /* automatic status off, packet uplink still enabled */
         CHECK_EQ((u32)mc_wifi_rt_mqtt_push(raw_rx, 5, rx_meta), 1u,
                  "LoRa packet queued before first MQTT CONNACK");
         mc_wifi_rt_poll(3030u);
@@ -1610,7 +1698,7 @@ static void test_wifi_apps(void) {
         g_hal_tx_qn = 0; g_hal_rx_len = 0;
         mc_wifi_rt_poll(3040u);
         CHECK_EQ(g_hal_tx_qn, 1u, "manual status works with mqtt.status off");
-        g_test_mqtt_flags = 0x07u;
+        test_mqtt_flags(0x07u);
         /* Simulate 1st status frame lost in Wi-Fi air -> push LoRa pkt -> ARQ must hold pkt & retransmit status at +650ms! */
         CHECK_EQ((u32)mc_wifi_rt_mqtt_push(raw_rx, 5, rx_meta), 1u, "LoRa RX packet queued for MQTT");
         g_hal_tx_qn = 0; g_hal_rx_len = 0;
@@ -1669,7 +1757,7 @@ static void test_wifi_apps(void) {
         mc_net_init(ap_net, ap_mac, 1);
         brk_sk = mc_tcp_listen(ap_net, TCP_PORT_MQTT, TCP_ROLE_MQTT1);
         CHECK(brk_sk >= 0, "Mock broker listens again");
-        g_test_mqtt_flags = 0x06u; /* no retained status in this replay check */
+        test_mqtt_flags(0x06u); /* no retained status in this replay check */
         g_hal_tx_qn = 0; g_hal_rx_len = 0;
         mc_wifi_rt_poll(13810u);
         CHECK_EQ(g_hal_tx_qn, 1u, "MQTT reconnects with fresh TCP SYN after backoff");
@@ -1724,7 +1812,7 @@ static void test_wifi_apps(void) {
             }
         }
         CHECK_EQ(resumed, 32u, "MQTT reconnect delivered 32 queued reports");
-        g_test_mqtt_flags = 0x07u;
+        test_mqtt_flags(0x07u);
         t_pass("Wi-Fi Runtime End-to-End MQTT Publisher + TCP ARQ Retransmit Loopback");
 
         /* 10. Dual-Broker MQTT (meshcoretel.ru DNS + plain meshcore/meshcore auth + concurrent fan-out) */
@@ -1929,12 +2017,12 @@ static void test_wifi_apps(void) {
         t_pass("Dual-MQTT FLOOD paths and shared packet hash on RX and TX");
 
         /* Preference gating: mqtt_tx=0 blocks TX (bit 16) while allowing RX; mqtt_packets=0 blocks all */
-        g_test_mqtt_flags = 0x03u; /* status=1, packets=1, tx=0 */
+        test_mqtt_flags(0x03u); /* status=1, packets=1, tx=0 */
         CHECK_EQ(mc_wifi_rt_mqtt_push(raw_fwd, sizeof(raw_fwd), 1u << 16), 0u, "Dual-MQTT: mqtt.tx=off blocks TX push");
         CHECK_EQ(mc_wifi_rt_mqtt_push(raw_dual, sizeof(raw_dual), rx_meta), 1u, "Dual-MQTT: mqtt.tx=off allows RX push");
-        g_test_mqtt_flags = 0x01u; /* status=1, packets=0, tx=0 */
+        test_mqtt_flags(0x01u); /* status=1, packets=0, tx=0 */
         CHECK_EQ(mc_wifi_rt_mqtt_push(raw_dual, sizeof(raw_dual), rx_meta), 0u, "Dual-MQTT: mqtt.packets=off blocks RX push");
-        g_test_mqtt_flags = 0x07u;
+        test_mqtt_flags(0x07u);
 
         /* Disabling ommesh drops ONLY ommesh while meshcoretel stays UP */
         g_rptr_mqtt_brokers = 0x01u;
@@ -5404,6 +5492,11 @@ static void test_wifi_d352_regressions(void) {
 }
 
 int test_main(void) {
+    mc_cli_prefs_ensure_init();
+    g_rptr_mqtt_brokers = 0x08u;
+    memcpy(g_rptr_mqtt_iata, "OMS", 4u);
+    g_rptr_wifi_ps = 0u;
+    test_mqtt_flags(7u);
     t_puts("=== MeshCore Pure-ASM Lightweight Wi-Fi Stack Tests ===\n");
     test_wpa2_crypto();
     test_wifi_mac();

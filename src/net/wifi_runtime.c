@@ -253,7 +253,7 @@ static u8  g_tf_dns_saved;
 static u32 g_tf_saved_dns_ip;
 static u32 g_tf_dns_tries;
 static u32 g_tf_tx_ms;
-static u8  g_wifi_comp_rx[512];
+static u8  g_wifi_comp_rx[MC_TCP_COMP_WINDOW];
 static u32 g_wifi_comp_rx_len;
 static u32 g_wifi_tcp_ota_until;
 
@@ -265,6 +265,27 @@ static u8  g_comp_rtx_sk;
 static u8  g_comp_rtx_try;
 static u32 g_comp_rtx_seq;
 static u32 g_comp_rtx_ms;
+
+#if !defined(ROLE_REPEATER)
+static McWifiCompHandler g_comp_dispatch;
+static u8 g_comp_started;
+static u16 g_comp_push_len;
+static u8 g_comp_push[260];
+
+void mc_wifi_rt_comp_bind(McWifiCompHandler handler) {
+    g_comp_dispatch = handler;
+}
+#endif
+
+static void wrt_comp_reset(void) {
+    g_wifi_comp_rx_len = 0u;
+    g_comp_rtx_len = 0u;
+#if !defined(ROLE_REPEATER)
+    g_comp_started = 0u;
+    g_comp_push_len = 0u;
+    if (g_comp_dispatch) g_comp_dispatch(NULL, 0u, NULL);
+#endif
+}
 
 /* AP HTTP OTA (/update) streaming state */
 static u8  g_apota_st;        /* 0=idle, 1=hdr, 2=data, 3=err */
@@ -801,9 +822,8 @@ static void wrt_reset_session_vars(u32 ps_enable) {
     g_wifi_ps_wake_until  = 0u;
     g_wifi_ps_wake_valid  = 0u;
     g_wifi_last_now_ms    = 0u;
-    g_wifi_comp_rx_len    = 0u;
     g_wifi_tcp_ota_until  = 0u;
-    g_comp_rtx_len        = 0u;
+    wrt_comp_reset();
     g_apota_st            = 0u;
     g_fwf_st              = FWF_IDLE;
     g_fwf_sock            = 0xFFu;
@@ -960,7 +980,7 @@ void mc_wifi_rt_stop(void) {
     g_wifi_bound_ms       = 0u;
     g_wifi_tcp_tick_ms    = 0u;
     g_wifi_tcp_ota_until  = 0u;
-    g_comp_rtx_len        = 0u;
+    wrt_comp_reset();
     g_apota_st            = 0u;
     g_fwf_st              = FWF_IDLE;
     g_fwf_sock            = 0xFFu;
@@ -1860,6 +1880,7 @@ static void wrt_tf_rx(const u8 *data, u32 len) {
 static void wrt_ensure_comp_listen(void) {
     if (g_wifi_app.comp_listen_sock >= TCPSOCK_MAX ||
         g_wifi_net.socks[g_wifi_app.comp_listen_sock].state == TCP_ST_CLOSED) {
+        wrt_comp_reset();
         i32 lsk = mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
         if (lsk >= 0) g_wifi_app.comp_listen_sock = (u8)lsk;
     }
@@ -1880,6 +1901,25 @@ static void wrt_comp_tx(u32 sock, const u8 *buf, u32 len, u32 now_ms) {
     }
 }
 
+#if !defined(ROLE_REPEATER)
+/* Never advance a contact cursor unless the replay slot accepted the frame.
+ * Short pushes may be coalesced, but never overtake a request or a retry. */
+u32 mc_wifi_rt_comp_send(const u8 *frame, u32 len) {
+    u32 sock = g_wifi_app.comp_listen_sock;
+    if (!g_comp_started || sock >= TCPSOCK_MAX || g_comp_rtx_len ||
+        g_wifi_comp_rx_len || len == 0u || len > sizeof(g_comp_rtx) ||
+        g_wifi_net.socks[sock].state != TCP_ST_ESTABLISHED) return 0u;
+    wrt_comp_tx(sock, frame, len, g_wifi_last_now_ms);
+    return 1u;
+}
+
+void mc_wifi_rt_comp_push(const u8 *frame, u32 len) {
+    if (!g_comp_started || len < 4u || len > sizeof(g_comp_push) - g_comp_push_len) return;
+    memcpy(g_comp_push + g_comp_push_len, frame, len);
+    g_comp_push_len += (u16)len;
+}
+#endif
+
 static void wrt_comp_rtx_poll(u32 now_ms) {
     if (g_comp_rtx_len == 0u) return;
     if (g_comp_rtx_sk >= TCPSOCK_MAX) { g_comp_rtx_len = 0u; return; }
@@ -1894,7 +1934,11 @@ static void wrt_comp_rtx_poll(u32 now_ms) {
     }
     if ((u32)(now_ms - g_comp_rtx_ms) < (u32)g_comp_rtx_iv) return;
     if (++g_comp_rtx_try >= 8u) {
-        g_comp_rtx_len = 0u;
+        /* Do not silently skip an unacknowledged hole in the TCP stream. */
+        u32 n = mc_tcp_close(&g_wifi_net, g_comp_rtx_sk, g_wifi_eth_tx);
+        if (n) wrt_wrap_and_tx(g_wifi_eth_tx, n);
+        sk->state = TCP_ST_CLOSED;
+        wrt_ensure_comp_listen();
         return;
     }
     if (g_comp_rtx_try >= 2u) (void)wrt_send_null(0u);
@@ -1916,119 +1960,148 @@ static u32 wrt_tcp_ota_open(u32 now_ms) {
 
 static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem, u32 now_ms) {
     u32 replied = 0u;
-    while (rem > 0u) {
-        u32 cur = g_wifi_comp_rx_len;
-        u32 space = (u32)sizeof(g_wifi_comp_rx) - cur;
-        if (space == 0u) { cur = 0u; space = (u32)sizeof(g_wifi_comp_rx); }
-        u32 take = (rem < space) ? rem : space;
-        memcpy(g_wifi_comp_rx + cur, data, take);
-        cur  += take;
-        data += take;
-        rem  -= take;
+    TcpSock *sk = &g_wifi_net.socks[sock];
+    if (sk->snd_una == sk->snd_nxt) g_comp_rtx_len = 0u;
+    u32 cur = g_wifi_comp_rx_len;
+    if (rem > sizeof(g_wifi_comp_rx) - cur) return 0u;
+    if (rem) memcpy(g_wifi_comp_rx + cur, data, rem);
+    cur += rem;
+    while (!g_comp_rtx_len) {
+        if (cur < 3u) break;
+        u32 need = 1u;
+        if (g_wifi_comp_rx[0] == COMP_FRAME_IN) {
+            u32 flen = (u32)g_wifi_comp_rx[1] | ((u32)g_wifi_comp_rx[2] << 8);
+            if (flen > 0u && flen <= 300u) {
+                need = flen + 3u;
+                if (cur < need) break;
 
-        for (;;) {
-            if (cur < 3u) break;
-            u32 need = 1u;
-            if (g_wifi_comp_rx[0] == COMP_FRAME_IN) {
-                u32 flen = (u32)g_wifi_comp_rx[1] | ((u32)g_wifi_comp_rx[2] << 8);
-                if (flen > 0u && flen <= 300u) {
-                    need = flen + 3u;
-                    if (cur < need) break;
-
-                    u8 cmd = g_wifi_comp_rx[3];
-                    if (cmd == CMD_DEVICE_QUERY) {
-                        u8 *body = g_wifi_app_tx + 3u;
-                        memset(body, 0, 82u);
-                        body[0] = RESP_CODE_DEVICE_INFO;
-                        body[1] = 14u;
-                        NodeState *nd = g_wifi_node_ptr ? g_wifi_node_ptr
-                                                        : (NodeState *)mc_weak_ptr(&g_node_state);
-                        bool companion = nd && nd->role == MC_ADV_TYPE_CHAT;
-                        body[2] = companion ? COMP_MAX_CONTACTS / 2u : 100u;
-                        body[3] = companion ? COMP_MAX_CHANNELS : 8u;
-                        /* Match the serial metadata for this role. Leave the pairing field zero. */
-                        const char *date = companion ? OMMESH_COMP_BUILD : OMMESH_ESP_RPTR_BUILD;
-                        for (u32 k = 0u; k < 12u && date[k]; k++) body[8u + k] = (u8)date[k];
-                        const char *mname = wrt_board_model(companion);
-                        for (u32 k = 0u; k < 40u && mname[k]; k++) body[20u + k] = (u8)mname[k];
-                        for (u32 k = 0u; k < 20u && k_fw_ver[k]; k++) body[60u + k] = (u8)k_fw_ver[k];
-                        body[80] = nd ? (u8)(nd->flags & 1u) : 0u;
-                        body[81] = nd ? (u8)((nd->flags >> NODE_FLAG_HASH_MODE_SHIFT) & 3u)
-                                      : (u8)MC_DEFAULT_PATH_HASH_MODE;
-                        g_wifi_app_tx[0] = COMP_FRAME_OUT;
-                        g_wifi_app_tx[1] = 82u;
-                        g_wifi_app_tx[2] = 0u;
-                        wrt_comp_tx(sock, g_wifi_app_tx, 85u, now_ms);
+                sk->rcv_wnd = (u16)(sizeof(g_wifi_comp_rx) - cur + need);
+                u8 cmd = g_wifi_comp_rx[3];
+#if !defined(ROLE_REPEATER)
+                NodeState *peer = g_wifi_node_ptr ? g_wifi_node_ptr
+                                                 : (NodeState *)mc_weak_ptr(&g_node_state);
+                /* MCEP INFO advertises tracked text. Route sends and token
+                 * lookups through the same Companion context as normal frames.
+                 * Keep maintenance/OTA dispatch and its access checks below. */
+                u8 sub = flen > 1u ? g_wifi_comp_rx[4] : 0u;
+                bool messaging = sub == MCEP_SUB_TX_QUEUE || sub == MCEP_SUB_TX_QUEUE_SEND ||
+                                 sub == MCEP_SUB_SEND_PEER_DATA || sub == MCEP_SUB_SYNC_PEER_DATA;
+                if (g_comp_dispatch && peer && peer->role == MC_ADV_TYPE_CHAT &&
+                    (cmd != MCEP_OPCODE || messaging) &&
+                    (cmd < REQ_TYPE_OTA_BEGIN || cmd > REQ_TYPE_OTA_MANIFEST) &&
+                    (cmd == CMD_DEVICE_QUERY || cmd == CMD_APP_START || g_comp_started)) {
+                    u32 n = g_comp_dispatch(g_wifi_comp_rx, need, g_wifi_app_tx);
+                    if (n >= 4u && n <= sizeof(g_comp_rtx)) {
+                        if (cmd == CMD_APP_START && g_wifi_app_tx[3] == RESP_CODE_SELF_INFO)
+                            g_comp_started = 1u;
+                        wrt_comp_tx(sock, g_wifi_app_tx, n, now_ms);
                         replied = 1u;
-                    } else if (cmd == MCEP_OPCODE) {
-                        u32 (*mcep_fn)(void *, const u8 *, u32, u8 *, u32) =
-                            (u32 (*)(void *, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_mcep_handle_cmd);
-                        NodeState *nd = g_wifi_node_ptr ? g_wifi_node_ptr
-                                                        : (NodeState *)mc_weak_ptr(&g_node_state);
-                        if (mcep_fn && nd && flen >= 2u
-                            && (g_wifi_comp_rx[4] == MCEP_SUB_INFO || g_wifi_comp_rx[4] == MCEP_SUB_SCREEN)) {
-                            u32 rlen = mcep_fn(nd, g_wifi_comp_rx + 3u, flen, g_wifi_app_tx + 3u, 255u);
-                            if (rlen > 0u) {
-                                g_wifi_app_tx[0] = COMP_FRAME_OUT;
-                                g_wifi_app_tx[1] = (u8)(rlen & 0xFFu);
-                                g_wifi_app_tx[2] = (u8)(rlen >> 8);
-                                wrt_comp_tx(sock, g_wifi_app_tx, rlen + 3u, now_ms);
-                                replied = 1u;
-                            }
-                        }
-                    } else if (cmd == CMD_APP_START) {
-                        /* This socket provides maintenance commands only. Let a companion
-                         * client stop its handshake instead of repeatedly timing out. */
-                        static const u8 unsupported[] = {
-                            COMP_FRAME_OUT, 2u, 0u, RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD
-                        };
-                        wrt_comp_tx(sock, unsupported, sizeof(unsupported), now_ms);
-                        replied = 1u;
-                    } else if (cmd >= REQ_TYPE_OTA_BEGIN && cmd <= REQ_TYPE_OTA_MANIFEST &&
-                               cmd != REQ_TYPE_OTA_INFO && !wrt_tcp_ota_open(now_ms)) {
-                        /* The socket has no authentication: only the owner's "fw tcp" opens it. */
-                        if (cmd != REQ_TYPE_OTA_DATA) {
-                            const u8 closed[] = { COMP_FRAME_OUT, 4u, 0u, cmd, OTA_ERR_NO_SESSION, 0u, 0u };
-                            wrt_comp_tx(sock, closed, sizeof(closed), now_ms);
+                    }
+                } else
+#endif
+                if (cmd == CMD_DEVICE_QUERY) {
+                    u8 *body = g_wifi_app_tx + 3u;
+                    memset(body, 0, 82u);
+                    body[0] = RESP_CODE_DEVICE_INFO;
+                    body[1] = 14u;
+                    NodeState *nd = g_wifi_node_ptr ? g_wifi_node_ptr
+                                                    : (NodeState *)mc_weak_ptr(&g_node_state);
+                    bool companion = nd && nd->role == MC_ADV_TYPE_CHAT;
+                    body[2] = companion ? COMP_MAX_CONTACTS / 2u : 100u;
+                    body[3] = companion ? COMP_MAX_CHANNELS : 8u;
+                    /* Match the serial metadata for this role. Leave the pairing field zero. */
+                    const char *date = companion ? OMMESH_COMP_BUILD : OMMESH_ESP_RPTR_BUILD;
+                    for (u32 k = 0u; k < 12u && date[k]; k++) body[8u + k] = (u8)date[k];
+                    const char *mname = wrt_board_model(companion);
+                    for (u32 k = 0u; k < 40u && mname[k]; k++) body[20u + k] = (u8)mname[k];
+                    for (u32 k = 0u; k < 20u && k_fw_ver[k]; k++) body[60u + k] = (u8)k_fw_ver[k];
+                    body[80] = nd ? (u8)(nd->flags & 1u) : 0u;
+                    body[81] = nd ? (u8)((nd->flags >> NODE_FLAG_HASH_MODE_SHIFT) & 3u)
+                                  : (u8)MC_DEFAULT_PATH_HASH_MODE;
+                    g_wifi_app_tx[0] = COMP_FRAME_OUT;
+                    g_wifi_app_tx[1] = 82u;
+                    g_wifi_app_tx[2] = 0u;
+                    wrt_comp_tx(sock, g_wifi_app_tx, 85u, now_ms);
+                    replied = 1u;
+                } else if (cmd == MCEP_OPCODE) {
+                    u32 (*mcep_fn)(void *, const u8 *, u32, u8 *, u32) =
+                        (u32 (*)(void *, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_mcep_handle_cmd);
+                    NodeState *nd = g_wifi_node_ptr ? g_wifi_node_ptr
+                                                    : (NodeState *)mc_weak_ptr(&g_node_state);
+                    if (mcep_fn && nd && flen >= 2u
+                        && (g_wifi_comp_rx[4] == MCEP_SUB_INFO || g_wifi_comp_rx[4] == MCEP_SUB_SCREEN)) {
+                        u32 rlen = mcep_fn(nd, g_wifi_comp_rx + 3u, flen, g_wifi_app_tx + 3u, 255u);
+                        if (rlen > 0u) {
+                            g_wifi_app_tx[0] = COMP_FRAME_OUT;
+                            g_wifi_app_tx[1] = (u8)(rlen & 0xFFu);
+                            g_wifi_app_tx[2] = (u8)(rlen >> 8);
+                            wrt_comp_tx(sock, g_wifi_app_tx, rlen + 3u, now_ms);
                             replied = 1u;
                         }
-                    } else if (cmd >= REQ_TYPE_OTA_BEGIN && cmd <= REQ_TYPE_OTA_MANIFEST) {
-                        u32 (*ota_fn)(u8, const u8 *, u32, u8 *, u32) =
-                            (u32 (*)(u8, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_ota_dispatch_active);
-                        if (ota_fn) {
-                            wrt_ota_set_src((u8)OTA_SRC_TCP);
-                            u32 rlen = ota_fn(cmd, g_wifi_comp_rx + 4u, flen - 1u, g_wifi_app_tx + 4u, 255u);
-                            if (rlen > 0u) {
-                                u32 tot = rlen + 1u;
-                                g_wifi_app_tx[0] = COMP_FRAME_OUT;
-                                g_wifi_app_tx[1] = (u8)(tot & 0xFFu);
-                                g_wifi_app_tx[2] = (u8)(tot >> 8);
-                                g_wifi_app_tx[3] = cmd;
-                                wrt_comp_tx(sock, g_wifi_app_tx, rlen + 4u, now_ms);
-                                replied = 1u;
-                            }
+                    }
+                } else if (cmd == CMD_APP_START) {
+                    /* Repeater is a maintenance endpoint only. */
+                    static const u8 unsupported[] = {
+                        COMP_FRAME_OUT, 2u, 0u, RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD
+                    };
+                    wrt_comp_tx(sock, unsupported, sizeof(unsupported), now_ms);
+                    replied = 1u;
+                } else if (cmd >= REQ_TYPE_OTA_BEGIN && cmd <= REQ_TYPE_OTA_MANIFEST &&
+                           cmd != REQ_TYPE_OTA_INFO && !wrt_tcp_ota_open(now_ms)) {
+                    /* The socket has no authentication: only the owner's "fw tcp" opens it. */
+                    if (cmd != REQ_TYPE_OTA_DATA) {
+                        const u8 closed[] = { COMP_FRAME_OUT, 4u, 0u, cmd, OTA_ERR_NO_SESSION, 0u, 0u };
+                        wrt_comp_tx(sock, closed, sizeof(closed), now_ms);
+                        replied = 1u;
+                    }
+                } else if (cmd >= REQ_TYPE_OTA_BEGIN && cmd <= REQ_TYPE_OTA_MANIFEST) {
+                    u32 (*ota_fn)(u8, const u8 *, u32, u8 *, u32) =
+                        (u32 (*)(u8, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_ota_dispatch_active);
+                    if (ota_fn) {
+                        wrt_ota_set_src((u8)OTA_SRC_TCP);
+                        u32 rlen = ota_fn(cmd, g_wifi_comp_rx + 4u, flen - 1u, g_wifi_app_tx + 4u, 255u);
+                        if (rlen > 0u) {
+                            u32 tot = rlen + 1u;
+                            g_wifi_app_tx[0] = COMP_FRAME_OUT;
+                            g_wifi_app_tx[1] = (u8)(tot & 0xFFu);
+                            g_wifi_app_tx[2] = (u8)(tot >> 8);
+                            g_wifi_app_tx[3] = cmd;
+                            wrt_comp_tx(sock, g_wifi_app_tx, rlen + 4u, now_ms);
+                            replied = 1u;
                         }
                     }
                 }
             }
-            u32 left = cur - need;
-            if (left > 0u) memmove(g_wifi_comp_rx, g_wifi_comp_rx + need, left);
-            cur = left;
         }
-        g_wifi_comp_rx_len = cur;
+        u32 left = cur - need;
+        if (left > 0u) memmove(g_wifi_comp_rx, g_wifi_comp_rx + need, left);
+        cur = left;
     }
-
+    g_wifi_comp_rx_len = cur;
+    sk->rcv_wnd = (u16)(sizeof(g_wifi_comp_rx) - cur);
     if (sock < TCPSOCK_MAX && g_wifi_net.socks[sock].state == TCP_ST_CLOSE_WAIT) {
         u32 clen = mc_tcp_close(&g_wifi_net, sock, g_wifi_eth_tx);
         if (clen > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, clen);
     }
     if (sock < TCPSOCK_MAX && g_wifi_net.socks[sock].state == TCP_ST_CLOSED) {
-        g_wifi_comp_rx_len = 0u;
-        g_comp_rtx_len     = 0u;
+        wrt_comp_reset();
         i32 lsk = mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
         if (lsk >= 0) g_wifi_app.comp_listen_sock = (u8)lsk;
     }
     return replied;
+}
+
+static void wrt_comp_drain(u32 now_ms) {
+    u32 sock = g_wifi_app.comp_listen_sock;
+    if (sock >= TCPSOCK_MAX || g_wifi_net.socks[sock].state != TCP_ST_ESTABLISHED) return;
+    if (g_comp_rtx_len && g_wifi_net.socks[sock].snd_una == g_wifi_net.socks[sock].snd_nxt)
+        g_comp_rtx_len = 0u;
+    if (!g_comp_rtx_len && g_wifi_comp_rx_len >= 3u)
+        (void)wrt_comp_rx(sock, NULL, 0u, now_ms);
+#if !defined(ROLE_REPEATER)
+    if (g_comp_push_len && mc_wifi_rt_comp_send(g_comp_push, g_comp_push_len))
+        g_comp_push_len = 0u;
+#endif
 }
 
 /* ============================================================================
@@ -3183,7 +3256,7 @@ static void wrt_on_ip_lost(u32 now_ms) {
         }
     }
     if (wrt_tf_busy()) wrt_tf_fail();
-    g_comp_rtx_len = 0u;
+    wrt_comp_reset();
     g_fwf_sync_ms  = 0u;
     void (*sync_fn)(u32, const char *, u32) =
         (void (*)(u32, const char *, u32))mc_weak_ptr(mc_fwstore_sync);
@@ -3338,6 +3411,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
     /* Poll TCP :5000 stop-and-wait TX retransmit & reap stuck TCP sockets whenever IP is up */
     if (mc_wifi_rt_get_ip() != 0u) {
         wrt_comp_rtx_poll(now_ms);
+        wrt_comp_drain(now_ms);
         if (g_wifi_tcp_tick_ms == 0u || (u32)(now_ms - g_wifi_tcp_tick_ms) >= 1000u) {
             g_wifi_tcp_tick_ms = now_ms ? now_ms : 1u;
             u32 comp_idle = wrt_tcp_ota_open(now_ms) ? 900000u : 60000u;
@@ -3346,6 +3420,14 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                            g_wifi_net.socks[http].role == TCP_ROLE_HTTP_OTA &&
                            g_wifi_net.socks[http].state == TCP_ST_ESTABLISHED) ? 1u : 0u;
             u32 tlen = mc_tcp_tick(&g_wifi_net, now_ms, comp_idle, g_wifi_eth_tx);
+            u32 cs = g_wifi_app.comp_listen_sock;
+            if (cs < TCPSOCK_MAX && g_wifi_net.socks[cs].state == TCP_ST_LISTEN &&
+                (g_wifi_comp_rx_len || g_comp_rtx_len
+#if !defined(ROLE_REPEATER)
+                 || g_comp_started
+#endif
+                )) wrt_comp_reset();
+            wrt_ensure_comp_listen();
             if (http_up && g_wifi_net.socks[http].state != TCP_ST_ESTABLISHED) {
                 /* The upload was abandoned: the next client starts from a clean state */
                 mc_wapp_ota_abort_conn(&g_wifi_app);
@@ -4066,8 +4148,7 @@ rx_poll:;
         if (ev == 1 && app_sock == (u32)g_wifi_app.comp_listen_sock) {
             if (app_sock < TCPSOCK_MAX && (g_wifi_net.socks[app_sock].flags & 0x01u)) {
                 g_wifi_net.socks[app_sock].flags &= (u8)~0x01u;
-                g_wifi_comp_rx_len = 0u;
-                g_comp_rtx_len     = 0u;
+                wrt_comp_reset();
             }
             if (!wrt_comp_rx(app_sock, g_wifi_app_rx, app_len, now_ms) && net_tx_len > 0u) {
                 wrt_wrap_and_tx(g_wifi_eth_tx, net_tx_len);
@@ -4103,8 +4184,9 @@ rx_poll:;
         }
 
         if (ev == 3 && app_sock == (u32)g_wifi_app.comp_listen_sock) {
-            g_wifi_comp_rx_len = 0u;
-            g_comp_rtx_len     = 0u;
+            wrt_comp_reset();
+        } else if (ev == 0 && app_sock == (u32)g_wifi_app.comp_listen_sock) {
+            wrt_comp_drain(now_ms);
         } else if (ev == 2) {
             u32 handled = 0u;
 #if !defined(ROLE_COMPANION)
@@ -4132,8 +4214,7 @@ rx_poll:;
             } else if (g_fwf_st != FWF_IDLE && app_sock == (u32)g_fwf_sock) {
                 wrt_fwfetch_closed(now_ms);
             } else if (app_sock == (u32)g_wifi_app.comp_listen_sock) {
-                g_wifi_comp_rx_len = 0u;
-                g_comp_rtx_len     = 0u;
+                wrt_comp_reset();
                 i32 lsk = mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
                 if (lsk >= 0) g_wifi_app.comp_listen_sock = (u8)lsk;
             } else if (app_sock == (u32)g_wifi_app.ota_sock) {

@@ -9,6 +9,9 @@
 #include "app_runtime.h"
 #include "mc_alerts.h"
 #include "mc_spooler.h"
+#if MC_HAS_WIFI
+#include "mc_net.h"
+#endif
 
 #define UI_PREFS_MAGIC 0x4955434Du /* "MCUI" LE */
 
@@ -169,6 +172,9 @@ static void comp_send_reply(const u8 *frame, u32 total_len) {
 
 static void comp_send_push(const u8 *frame, u32 total_len) {
     hal_serial_write(frame, total_len);
+#if MC_HAS_WIFI
+    mc_wifi_rt_comp_push(frame, total_len);
+#endif
     if (total_len > 3u && app_plat_ble_link_ready() != 0u) {
         hal_ble_send_frame(frame + 3, total_len - 3u);
     }
@@ -757,6 +763,20 @@ static void comp_post_cmd_sync(void) {
     comp_flush_pending_tx();
 }
 
+#if MC_HAS_WIFI
+/* The runtime reserves its replay slot before dispatch, so a destructive
+ * SYNC_NEXT_MESSAGE read always has space for its complete response. */
+static u32 comp_tcp_dispatch(const u8 *in, u32 len, u8 *out) {
+    if (!in) return mc_companion_handle_tcp(&g_node_state, NULL, 0u, NULL);
+    comp_flush_pending_tx();
+    u32 n = mc_companion_handle_tcp(&g_node_state, in, len, out);
+    (void)mc_comp_txq_capture_pending(&g_comp_txq, &g_node_state, &g_comp_tx_pkt);
+    comp_post_cmd_sync();
+    if (g_node_state.flags & NODE_FLAG_ADVERT) comp_send_advert();
+    return n;
+}
+#endif
+
 static u32 comp_force_save(u32 for_reboot) {
     return role_force_save(for_reboot);
 }
@@ -1165,6 +1185,10 @@ void role_tick_loop(u32 now_ms, u32 *active_net) {
             } else if (hal_ble_tx_has_room() != 0u) {
                 (void)mc_companion_poll_iter_for_link(COMP_LINK_BLE, g_frm_out, comp_iter_send_ble);
             }
+#if MC_HAS_WIFI
+        } else if (g_comp_iter_owner == COMP_LINK_TCP) {
+            (void)mc_companion_poll_iter_for_link(COMP_LINK_TCP, g_frm_out, mc_wifi_rt_comp_send);
+#endif
         } else {
             (void)mc_companion_poll_iter_for_link(COMP_LINK_SERIAL, g_frm_out, hal_serial_try_write);
         }
@@ -1292,6 +1316,9 @@ u32 role_is_busy(u32 now_ms, u32 *out_arm_ms, u32 *out_arm_alert_hold) {
  * Role Boot Callbacks
  * ============================================================================ */
 void role_init_defaults(NodeState *n) {
+#if MC_HAS_WIFI
+    mc_wifi_rt_comp_bind(comp_tcp_dispatch);
+#endif
     n->advert_loc_policy = ADVERT_LOC_NONE; /* Companion location is opt-in */
     n->role              = MC_ADV_TYPE_CHAT;
     n->max_hops          = 64u;

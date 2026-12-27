@@ -274,10 +274,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             ("ui-ota", f"{arch}-ui-ota", arch, [*xt_div, *proto_ui, *crt, "tests/test_ui_ota.c"]),
             ("wifi", f"{arch}-wifi", arch, [
                 *crypto,
-                *xt_div,
-                _rel_mod(arch, "core", "packet"),
-                _rel_mod(arch, "core", "mesh"),
-                _rel_mod(arch, "core", "radio_math"),
+                *core, _rel_mod(arch, "proto", "mcep_ext"),
                 _rel_mod(arch, "proto", "bridge_net"),
                 _rel_mod(arch, "proto", "timesync"),
                 _rel_mod(arch, "proto", "timeserve"),
