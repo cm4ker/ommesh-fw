@@ -1184,7 +1184,7 @@ static void test_late_ofdm(void) {
         }
         u32 budget=n<=2?375:n<=42?599:600;
         CHECK_EQ(TIMER0&0xffffff,budget,"measured setup, exact remainder");
-        CHECK_EQ(g_s3_short_hint,budget,"hint tracks actual enabled budget");
+        CHECK_EQ(g_s3_short_hint&1023u,budget,"hint tracks actual enabled budget");
         CHECK_EQ(REG(0x60033D04u),0x820000ffu|((n&15u)<<12),"all 16 EDCA draws with PTI, AIFS and timeout");
         CHECK_EQ(PLCP1,0xc618,"1556+4 at 54 Mbps");
         CHECK_EQ(TXQ0&TX_BUSY,TX_BUSY,"late armed");

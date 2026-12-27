@@ -226,18 +226,18 @@ u32  mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out8021
 static inline u32 mc_wifi_pair_offset(u32 total) {
     return total <= 820u ? 416u : 800u;
 }
-/* For three MPDUs, tag the total, use fixed first and middle lengths
- * and keep the last length immediately before its header. Each offset
- * includes a private FCS gap. Keep in sync with wifi_s3.S. */
-#define MC_WIFI_TRIPLE 0x4000u
-/* A balanced triple moves both later headers 96 bytes earlier.
- * This flag may accompany a three-part request or its tagged total. */
+/* Private tags passed to the S3 FIFO. Bits 10:0 hold the length.
+ * A reservation occupies the last eight bytes of one or two cells.
+ * Only the encoder uses SINGLE, before publication. */
+#define MC_WIFI_PLAN 0x0800u
+#define MC_WIFI_SINGLE 0x1000u
 #define MC_WIFI_BALANCED 0x2000u
-#define MC_WIFI_SHIFT 96u
-#define MC_WIFI_FIRST 648u
-#define MC_WIFI_MIDDLE 552u
-#define MC_WIFI_MID_OFF 656u
-#define MC_WIFI_LAST_OFF 1216u
+#define MC_WIFI_TRIPLE 0x4000u
+#include "mc_wifi_layout.h"
+static inline const u16 *mc_wifi_triple_lengths(const u8 *buf, u32 parts) {
+    return mc_wifi_layout[parts & MC_WIFI_PLAN ? buf[MC_WIFI_PAIR_BUF-1u] >> 4 :
+                          !!(parts & MC_WIFI_BALANCED)];
+}
 static inline u32 mc_wifi_slow_ack48(const WifiMacState *st) {
     return (st->ap_supp_rates_hi & 12u) == 4u && !(st->ap_basic_rates & 256u);
 }

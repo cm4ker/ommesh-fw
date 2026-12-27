@@ -651,17 +651,27 @@ static void test_wifi_pair(const u8 *sta, const u8 *ap) {
 #undef REJECT_TRIPLE
     CHECK_EQ(mc_wifi_wrap_fragments(state, eth, 1522, out, 1664, 3), 0x4000u|1636, "last three PNs");
     CHECK_EQ(pn[0], 255, "final PN");
-    for (u32 balanced = 0; balanced <= 1; balanced++) {
+    static const u16 layouts[16][2] = {
+        {648,552},{568,568},{648,436},{436,648},{436,552},{552,436},{552,648},
+        {792,552},{792,312},{552,792},{552,312},{312,792},{312,552},
+        {792,432},{432,792},{432,432}
+    };
+    for (u32 k = 0; k < 18; k++) {
+        u32 id = k < 2 ? k : k-2;
+        u32 tags = (id == 1 ? 0x2000u : 0u) | (k >= 2 ? 0x800u : 0u);
         memset(pn, 0, 6);
         wr_le16(state + WIFI_OFF_SEQ, 4095);
         for (u32 n = 1481; n <= 1556; n++) {
-            u32 shift = balanced ? 96u : 0u;
-            const u32 offset[] = {0, 656-shift, 1216-shift};
-            const u32 sizes[] = {648-shift, 552, n - 1120+shift};
+            u32 a = layouts[id][0], b = layouts[id][1];
+            const u32 offset[] = {0, a+8, a+b+16};
+            const u32 sizes[] = {a, b, n+80-a-b};
             u32 pos = 0;
             memcpy(pair, guard, sizeof(pair));
-            CHECK_EQ(mc_wifi_wrap_fragments(state, eth, n-34, out, 1664, 3u | (balanced<<13)),
-                     0x4000u | (balanced<<13) | (n + 80u), "tagged triple");
+            out[1663] = (u8)((id << 4) | 14u);
+            CHECK_EQ(mc_wifi_wrap_fragments(state, eth, n-34, out, 1664, 3u | tags),
+                     0x4000u | tags | (n + 80u), "tagged triple");
+            CHECK_EQ(out[1663], (id << 4) | 14u, "layout and draws intact");
+            CHECK_MEM(out+1656, guard, 7, "reserved CW intact");
             CHECK_EQ(rd_le16(out+offset[2]-2), sizes[2], "stored last length");
             for (u32 j = 0; j < 3; j++) {
                 u8 *h = out + offset[j];
@@ -678,6 +688,32 @@ static void test_wifi_pair(const u8 *sta, const u8 *ap) {
             CHECK_MEM(plain+6, eth+12, n-46, "triple reassembly");
             CHECK_MEM(pair, guard, 4, "triple prefix");
             CHECK_MEM(out+1664, guard, 4, "triple end");
+        }
+    }
+    for (u32 count=1; count<=2; count++) {
+        for (u32 n=690; n<=768; n++) {
+            memcpy(pair, guard, sizeof(pair));
+            out[831]=14;
+            memset(pn, 0xff, 4);
+            pn[4]=pn[5]=0;
+            u32 tag=count==1 ? 0x1800u : 0x800u;
+            u32 total=n+40u*(count-1u);
+            CHECK_EQ(mc_wifi_wrap_fragments(state, eth, n-34, out, 1664, 0x800u|count),
+                     tag|total, "planned medium single or pair");
+            CHECK_EQ(pn[4],1,"carry to fifth PN byte");
+            CHECK_EQ(pn[0],count-1,"one PN per fragment");
+            CHECK_MEM(out+824,guard,7,"medium prefix intact");
+            CHECK_EQ(out[831],14,"medium draw count intact");
+            CHECK_MEM(out+832,guard,832,"single-cell bound");
+            u32 pos=0;
+            for (u32 j=0; j<count; j++) {
+                u8 *h=out+j*416;
+                u32 len=count==1?n:j?total/2:(total+1)/2;
+                CHECK_EQ(mc_ccmp_decrypt(tk,h,h+24,len-24,plain+pos),len-40,"medium authentication");
+                pos+=len-40;
+            }
+            CHECK_EQ(pos,n-40,"medium payload length");
+            CHECK_MEM(plain+6,eth+12,n-46,"medium payload intact");
         }
     }
     t_pass("STA three-part CCMP, complete length range, PN exhaustion and wrap");

@@ -17,6 +17,11 @@
 #endif
     .endm
     .macro coex_movi dst, val:vararg
+    /* Supply consecutive samples from the same WDEV register. */
+    .ifc "\val","S3_WDEV_NEXT"
+    movi    \dst, (regs + 0x35080)
+    .exitm
+    .endif
     .ifc "\val","ROM_S3_COEX_TIMER_SET"
     coex_timer \dst, \val, test_timer_set
     .exitm

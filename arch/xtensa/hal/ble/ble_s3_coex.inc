@@ -23,7 +23,7 @@ g_s3_coex_grants:       .space 16   /* granted, elevated, beacon, sticky HW fail
  * A new connection can discard the hint without changing handback. */
 g_s3_short_us:          .space 2
     .globl g_s3_short_hint
-g_s3_short_hint:        .space 2
+g_s3_short_hint:        .space 2    /* 9:0 duration, 15:10 narrow launches */
     .globl g_s3_tdm_p0_grace
 g_s3_tdm_p0_grace:      .space 4    /* 0 = drain within grant, else extra wait in ms */
 
@@ -156,13 +156,23 @@ _s3_coex_grant:
     memw
     l32i    a7, a5, 0
     bgez    a7, .Lgrant_fail
+    movi    a8, 0x5FFFFFFF
+    and     a7, a7, a8
+    bne     a7, a6, .Lgrant_fail
     /* Only the enabled TIMER0 can replace the last usable hint.
      * A normal (multi-ms) grant clears any pressure indication. */
     movi    a6, 0
     bnei    a2, 1, 2f
     extui   a6, a7, 0, 16
 2:  movi    a7, g_s3_short_hint
-    s16i    a6, a7, 0
+    beqz    a6, 3f
+    movi    a8, 448
+    bgeu    a6, a8, 3f
+    l16ui   a8, a7, 0
+    movi    a9, -1024
+    and     a8, a8, a9
+    or      a6, a6, a8
+3:  s16i    a6, a7, 0
     l32i    a6, a4, 0
     addi    a6, a6, 1
     s32i    a6, a4, 0

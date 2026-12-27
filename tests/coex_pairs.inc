@@ -62,7 +62,7 @@ static void test_pair_status(void) {
         CHECK_EQ(g_s3_tx_pend_tail,1,"pair retired together");
         s3_wifi_flush_pending_tx();
         CHECK_EQ(PLCP1&4095,816,"successor can run");
-        CHECK_EQ(REG(0x60033D04u),0x8200f0ffu,"Wi-Fi alone retains ordinary EDCA");
+        CHECK_EQ(REG(0x60033D04u),0x820000ffu|((REG(0x6003507Cu)&15u)<<12),"Wi-Fi alone uses WDEV CWmin");
         CHECK(!g_s3_tx_pend_cnt,"drained at stop");
         TXQ0=0;
         g_s3_ble_running=g_s3_coex_phase=1;
@@ -122,7 +122,7 @@ static void test_pair_status(void) {
     CHECK(!g_s3_tx_pend_cnt && g_s3_tx_pend_tail==1,"only the last ACK releases cells");
     t_pass("S3 three-part DMA, wrap, malformed length and independent retries");
 
-    g_s3_short_hint=375;
+    g_s3_short_hint=375|(4u<<10);
     g_s3_tx_pend_cnt=6;
     for (u32 bytes=689; bytes<=690; ++bytes)
         for (u32 tag=0; tag<8; ++tag) {
@@ -131,22 +131,59 @@ static void test_pair_status(void) {
         }
     g_s3_tx_pend_cnt=0;
     g_s3_tx_pend_head=g_s3_tx_pend_tail=27;
-    pair[1118]=0x13; pair[1119]=2;
+    pair[1150]=0xf3; pair[1151]=1;
     CHECK(s3_wifi_tx_pair(pair,0x6000u|1636)<0,"reject wrong balanced suffix");
     CHECK(s3_wifi_tx_pair(pair,0x2000u|1636)<0,"balance bit requires triple");
     CHECK(s3_wifi_tx_pair(pair,0xe000u|1636)<0,"reject external allocation bit");
     CHECK(!g_s3_tx_pend_cnt && g_s3_tx_pend_head==27,"no partial publication");
-    pair[1118]=0x14;
+    pair[1150]=0xf4;
     CHECK_EQ(s3_wifi_tx_pair(pair,0x6000u|1636),0,"admit balanced triple");
     for(u32 j=0;j<3;j++) {
         u32 *meta=&g_s3_tx_pend_len[27];
         CHECK_EQ(*meta&0xe000u,0xe000u,"preserve layout flags");
-        CHECK_EQ(*meta&0x1fffu,j==2?532:552,"current balanced MPDU length");
+        CHECK_EQ(*meta&0x1fffu,j==2?500:568,"current balanced MPDU length");
         *meta|=0x80000000u;
         s3_wifi_short_done(0);
     }
     CHECK(!g_s3_tx_pend_cnt && g_s3_tx_pend_tail==1,"balanced triple retires both cells");
     t_pass("S3 balanced triple threshold, flags, lengths and wrap");
+
+    /* The ring wraps at 27. Make the live sample disagree with every
+     * reserved nibble, stop BLE, and cross both fragment boundaries. */
+    g_s3_tx_pend_head=g_s3_tx_pend_tail=27;
+    for (u32 j=0; j<1664; j++) pair[j]=0;
+    for (u32 j=0; j<3; j++) {
+        pair[440*j]=8;
+        pair[440*j+1]=j==2?0x41:0x45;
+        pair[440*j+22]=(u8)j;
+    }
+    pair[878]=4; pair[879]=3; /* 772 bytes */
+    for (u32 j=0; j<7; j++) pair[1656+j]=(u8)(0x10+0x22*j);
+    pair[1663]=0xfd;
+    CHECK(s3_wifi_tx_pair(pair,0x4800u|1636)<0,"reject incomplete CW prefix");
+    pair[1663]=0xfe;
+    CHECK(s3_wifi_tx_pair(pair,0x6800u|1636)<0,"reject inconsistent layout id");
+    CHECK_EQ(s3_wifi_tx_pair(pair,0x4800u|1636),0,"admit planned triple");
+    g_s3_ble_running=g_s3_coex_phase=0;
+    REG(0x6003507Cu)=15;
+    for (u32 j=0; j<16; j++) {
+        u32 part=j<8?0:j<15?1:2;
+        s3_wifi_flush_pending_tx();
+        CHECK_EQ(TXQ0&TX_BUSY,TX_BUSY,"ordinary planned launch");
+        CHECK_EQ(REG(0x60033D04u),0x820000ffu|((j<14?j:15u)<<12),"ordered CW then live WDEV");
+        CHECK_EQ(g_s3_tx_buf[22],part,"immutable triple index after draw 14");
+        CHECK_EQ(PLCP1&4095,part==2?776:436,"no plan bytes on air");
+        CHECK_EQ(g_s3_tx_pend_buf[27*832+1663],0xf0u|(j<14?13-j:0u),"consume exactly once");
+        s3_wifi_flush_pending_tx();
+        CHECK_EQ(g_s3_tx_pend_buf[27*832+1663],0xf0u|(j<14?13-j:0u),"busy consumes no CW");
+        TXQ0=0;
+        REG(0x60033CB0u)=j==7||j>=14;
+        s3_wifi_flush_pending_tx();
+        CHECK_EQ(g_s3_tx_pend_cnt,j==15?0:1,"no overtaking after BLE stop");
+    }
+    CHECK_EQ(g_s3_tx_pend_tail,1,"planned triple frees both cells");
+    g_s3_ble_running=g_s3_coex_phase=1;
+    t_pass("S3 ordered CW prefix, retries, BLE stop and live fallback");
 
     /* Pre-existing ineligible MPDU at a link change must not pin all
      * later traffic forever. Include a wrapping COEX clock. */
