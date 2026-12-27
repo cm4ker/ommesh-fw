@@ -302,6 +302,7 @@
 | `get batt.sleep` / `set batt.sleep <val>` | `r, m, c` | `5..120` мин (допустимы суффиксы `m`, `min`) или `default` (`30`) | `30 min` | Нет | **ADC.** Интервал пробуждения для проверки АКБ во сне разряда |
 | `power` | `r, m` | — | — | Нет | Выводит `batt:<mv> mV usb:n/a solar_chg:n/a ext:no charger:no` |
 | `powersaving [on\|off\|stats]` | `r, m, c` | без арг. (статус) \| `on` \| `off` \| `stats` | `off` | Нет | Энергосбережение в простое и статистика сна |
+| `cpu diag` | `u, c` | — | — | Нет | Диагностика авторазгона CPU ESP32-S3: текущая/базовая частота (`40/80/160 MHz`), глубина вложенности, число бустов и пиковый снимок регистров |
 | `get pwrmgt.support` | `r, m` | — | `not supported` | Нет | Заглушка совместимости |
 | `get pwrmgt.source` *(алиас `get pwrmgt.bootmv`)* | `r, m` | — | `not supported` | Нет | Заглушка совместимости |
 | `get pwrmgt.bootreason` | `r, m` | — | `unknown` | Нет | Заглушка совместимости |

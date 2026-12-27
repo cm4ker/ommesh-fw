@@ -51,6 +51,22 @@ extern void hal_power_off(void);
 extern u32  hal_deep_sleep_sec(u32 secs);
 extern u32  hal_woke_from_low_batt(void);
 
+/* Optional on-demand CPU boost hooks (weak; ESP32-S3 boosts 40/80 -> 160 MHz) */
+extern void hal_cpu_boost_enter(void)                 __attribute__((weak));
+extern void hal_cpu_boost_exit(void)                  __attribute__((weak));
+extern u32  hal_cpu_freq_mhz(void)                    __attribute__((weak));
+extern void hal_cpu_diag(u32 out4[4])                 __attribute__((weak));
+
+static inline void mc_cpu_boost_enter(void) {
+    void (*fn)(void) = (void (*)(void))mc_weak_ptr((void *)hal_cpu_boost_enter);
+    if (fn) fn();
+}
+
+static inline void mc_cpu_boost_exit(void) {
+    void (*fn)(void) = (void (*)(void))mc_weak_ptr((void *)hal_cpu_boost_exit);
+    if (fn) fn();
+}
+
 /* ---- Battery ADC & Internal Die Temperature ---- */
 extern u32  hal_read_batt_mv(void);
 extern void hal_batt_ema_reset(void);

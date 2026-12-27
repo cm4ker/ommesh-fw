@@ -30,7 +30,24 @@
 .Lsc_l:      MC_ED25519_SC_L
 .Lsc_l_shl3: MC_ED25519_SC_L_SHL3
 
+    .weak hal_cpu_boost_enter
+    .weak hal_cpu_boost_exit
+
     .text
+
+.macro S3_BOOST_ENTER
+    movi    a8, hal_cpu_boost_enter
+    beqz    a8, 98f
+    callx8  a8
+98:
+.endm
+
+.macro S3_BOOST_EXIT
+    movi    a8, hal_cpu_boost_exit
+    beqz    a8, 99f
+    callx8  a8
+99:
+.endm
 
 /* Helper: load effective stack address (sp + off) safely for any offset */
 .macro LEA_SP reg, off
@@ -1341,6 +1358,7 @@
     .type mc_ed25519_derive_pub, @function
 mc_ed25519_derive_pub:
     entry   sp, 320
+    S3_BOOST_ENTER
 
     LEA_SP  a10, 0
     mov     a11, a2
@@ -1358,6 +1376,7 @@ mc_ed25519_derive_pub:
     LEA_SP  a11, 160
     call8   .Led_encode
 
+    S3_BOOST_EXIT
     retw.n
     .size mc_ed25519_derive_pub, .-mc_ed25519_derive_pub
 
@@ -1411,6 +1430,7 @@ mc_ed25519_from_seed:
     .type mc_ed25519_sign, @function
 mc_ed25519_sign:
     entry   sp, 672
+    S3_BOOST_ENTER
 
     /* r = SHA-512(prv64[32..64] || msg) mod L */
     LEA_SP  a10, 0
@@ -1486,6 +1506,7 @@ mc_ed25519_sign:
     LEA_SP  a13, 288
     call8   .Lsc_muladd
 
+    S3_BOOST_EXIT
     retw.n
     .size mc_ed25519_sign, .-mc_ed25519_sign
 
@@ -1512,7 +1533,9 @@ mc_ed25519_verify:
     /* Reject S >= L */
     addi    a10, a5, 32
     call8   .Lsc_is_canonical
-    beqz    a10, .Led_ver_fail
+    beqz    a10, .Led_ver_fail_nb
+
+    S3_BOOST_ENTER
 
     /* Decompress pub32 -> A */
     LEA_SP  a10, 352
@@ -1599,10 +1622,13 @@ mc_ed25519_verify:
     bnez    a9, .Led_ver_cmp
 
     bnez    a8, .Led_ver_fail
+    S3_BOOST_EXIT
     movi    a2, 1
     retw.n
 
 .Led_ver_fail:
+    S3_BOOST_EXIT
+.Led_ver_fail_nb:
     movi    a2, 0
     retw.n
     .size mc_ed25519_verify, .-mc_ed25519_verify
@@ -1688,6 +1714,8 @@ mc_ed25519_key_exchange:
     addi    a5, a5, 100
     addi    a6, a6, -1
     bnez    a6, .Lkex_cscan
+
+    S3_BOOST_ENTER
 
     /* Validate other_pub32 is a valid Edwards curve point */
     LEA_SP  a10, 0
@@ -1942,10 +1970,12 @@ mc_ed25519_key_exchange:
     addi    a8, a8, -1
     bnez    a8, .Lkex_cs3
 
+    S3_BOOST_EXIT
     movi    a2, 1
     retw.n
 
 .Lkex_fail:
+    S3_BOOST_EXIT
     movi    a2, 0
     retw.n
     .size mc_ed25519_key_exchange, .-mc_ed25519_key_exchange

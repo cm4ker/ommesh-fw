@@ -5,6 +5,7 @@
  * ============================================================================ */
 #include "mc_core.h"
 #include "mc_board.h"
+#include "mc_hal.h"
 
 extern u8   g_ui_gps_valid __attribute__((weak));
 extern u8   g_ui_gps_sats __attribute__((weak));
@@ -58,7 +59,8 @@ bool mc_cli_ts_plausible(const NodeState *node, u32 sender_ts) {
  * a flash write. Anything not listed counts as a change. */
 bool mc_cli_is_read_only(const u8 *cmd, u32 len) {
     static const char *const k_ro[] = { "stats", "stats-core", "stats-radio", "stats-packets",
-                                        "clock", "ver", "board", "neighbors", "wifi status" };
+                                        "clock", "ver", "board", "neighbors", "wifi status",
+                                        "cpu diag" };
     while (len > 0u && cmd[0] == ' ') { cmd++; len--; }
     if (len > 3u && cmd[2] == '|') { cmd += 3u; len -= 3u; }    /* "NN|" app prefix */
     while (len > 0u && cmd[0] == ' ') { cmd++; len--; }
@@ -1295,4 +1297,29 @@ u32 mc_cli_build_discover_pkt(const NodeState *node, u32 tag, Packet *out_pkt) {
     mc_wr_le32(&out_pkt->payload[6], 0u);
     out_pkt->payload_len = 10u;
     return 1u;
+}
+
+u32 mc_cli_fmt_cpu_diag(u8 *out, u32 cap) {
+    u32 pos = 0u;
+    void (*diag_fn)(u32 *) = (void (*)(u32 *))mc_weak_ptr((void *)hal_cpu_diag);
+    if (!diag_fn) {
+        mc_buf_puts(out, cap, &pos, "> cpu diag unavailable");
+        return pos;
+    }
+    static const char k_hex[] = "0123456789ABCDEF";
+    u32 w[4] = { 0u, 0u, 0u, 0u };
+    diag_fn(w);
+    mc_buf_puts(out, cap, &pos, "> cpu=");
+    mc_buf_put_u32(out, cap, &pos, w[0]);
+    mc_buf_puts(out, cap, &pos, "MHz base=");
+    mc_buf_put_u32(out, cap, &pos, w[1] & 0xFFFFu);
+    mc_buf_puts(out, cap, &pos, "MHz depth=");
+    mc_buf_put_u32(out, cap, &pos, w[1] >> 16);
+    mc_buf_puts(out, cap, &pos, " boosts=");
+    mc_buf_put_u32(out, cap, &pos, w[2]);
+    mc_buf_puts(out, cap, &pos, " peak=");
+    for (u32 j = 0u; j < 8u; j++) {
+        mc_buf_putc(out, cap, &pos, (u8)k_hex[(w[3] >> (28u - j * 4u)) & 0xFu]);
+    }
+    return pos;
 }

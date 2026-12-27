@@ -71,6 +71,7 @@
 
     .weak hal_cpu_set_xtal40
     .weak hal_cpu_set_pll80
+    .weak hal_cpu_set_pll160
     .weak g_s3_ble_running
     .weak g_s3_coex_phase
     .weak g_esp_sim_flash_ptr
@@ -1660,6 +1661,11 @@ _s3_wifi_wmac_init:
 hal_wifi_init:
     entry   sp, 32
     call8   hal_s3_phy_bringup
+    /* Run steady 160 MHz PLL while Wi-Fi is awake (APB stays 80 MHz, zero per-packet LDO chatter) */
+    movi    a8, hal_cpu_set_pll160
+    beqz    a8, 10f
+    callx8  a8
+10:
 
     /* Clear deferred coex TX queue, sleep/recovery state & cache MAC0 */
     movi    a5, 0
@@ -2174,10 +2180,10 @@ hal_wifi_tx_raw:
 
 .Ls3t_wifi_only:
     /* Wait briefly for any previous TXQ0 frame to finish before touching g_s3_tx_buf
-     * (1M DSSS with HW retries takes ~15-20ms; 600k spins prevents spurious recover mid-TX) */
+     * (1M DSSS with HW retries takes ~15-20ms; 1.2M spins matches ~20ms at 160 MHz) */
     movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP0)
     movi    a9, 0xC0000000
-    movi    a5, 600000
+    movi    a5, 1200000
 .Ls3t_wait:
     l32i    a6, a8, 0
     bnone   a6, a9, .Ls3t_idle_ok
@@ -2248,7 +2254,7 @@ hal_wifi_tx_wait_ack:
     memw
     l32i    a5, a4, 0
     bnone   a5, a6, .Ls3ta_chk
-    beqz    a2, .Ls3ta_fail
+    beqz    a2, .Ls3ta_timeout
     movi    a7, 10
     bgeu    a2, a7, 3f
     mov     a7, a2
@@ -2257,6 +2263,11 @@ hal_wifi_tx_wait_ack:
     movi    a8, ROM_S3_ETS_DELAY_US
     callx8  a8
     j       .Ls3ta_lp
+
+.Ls3ta_timeout:
+    /* Disarm still-pending TXQ0 so an aborted Null(PM=1) cannot fire late and put the AP in PS! */
+    call8   _s3_txq0_abort
+    j       .Ls3ta_fail
 
 .Ls3ta_chk:
     /* TXQ0 hardware finished (PLCP0[31:30]==0): fail iff TXQ0 timeout (0x60033CA8[16])
@@ -2537,7 +2548,7 @@ hal_wifi_rf_sleep:
     /* 1. Wait briefly for any in-flight TXQ0 frame; if still busy, disarm via _s3_txq0_abort! */
     movi    a4, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP0)
     movi    a6, 0xC0000000
-    movi    a5, 200000
+    movi    a5, 400000
 .Ls3slp_txw:
     memw
     l32i    a8, a4, 0
@@ -2643,10 +2654,12 @@ hal_wifi_rf_wake:
     memw
     retw.n
 .Ls3wk_full:
-    /* 1. Raise CPU/APB back to 80 MHz PLL & re-enable Wi-Fi/PHY clocks */
+    /* 1. Raise CPU to steady 160 MHz PLL (APB=80 MHz) & re-enable Wi-Fi/PHY clocks */
+    movi    a8, hal_cpu_set_pll160
+    bnez    a8, 11f
     movi    a8, hal_cpu_set_pll80
     beqz    a8, 1f
-    callx8  a8
+11: callx8  a8
 1:  movi    a4, S3_APB_CTRL
     l32i    a5, a4, S3_APB_WIFI_CLK_EN
     movi    a6, 0x00FB9FCF
@@ -2851,6 +2864,10 @@ hal_wifi_deinit:
     or      a6, a6, a8
     wsr     a6, ps
     rsync
+    /* Wi-Fi is now stopped while BLE stays active -> drop steady clock back to 80 MHz PLL */
+    movi    a8, hal_cpu_set_pll80
+    beqz    a8, .Ls3de_done
+    callx8  a8
 .Ls3de_done:
     retw.n
     .size hal_wifi_deinit, .-hal_wifi_deinit

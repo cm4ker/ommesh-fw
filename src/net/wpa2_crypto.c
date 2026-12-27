@@ -6,6 +6,7 @@
  * Reuses arch/<isa>/crypto/aes128.S and sha256.S.
  * ============================================================================ */
 #include "mc_net.h"
+#include "mc_hal.h"
 
 extern void mc_sha256(const u8 *data, u32 len, u8 *out32);
 extern void hal_wdt_feed(void)     __attribute__((weak));
@@ -141,6 +142,7 @@ static void sha1_hmac_20_fast(const u32 ipad_st[5], const u32 opad_st[5],
 void mc_pbkdf2_sha1(const u8 *pass, u32 pass_len, const u8 *salt, u32 salt_len,
                     u32 iter, u8 *out32) {
     if (salt_len > 60u) salt_len = 60u;
+    mc_cpu_boost_enter();
 
     /* Precompute SHA-1 states after ipad and opad blocks once (halves SHA-1 calls) */
     u8 kpad[64];
@@ -176,6 +178,7 @@ void mc_pbkdf2_sha1(const u8 *pass, u32 pass_len, const u8 *salt, u32 salt_len,
         if (blk == 1u) memcpy(out32, t, 20u);
         else           memcpy(out32 + 20u, t, 12u);
     }
+    mc_cpu_boost_exit();
 }
 
 void mc_wpa2_prf512(const u8 *pmk32, const u8 *data, u32 data_len, u8 *out, u32 out_len) {

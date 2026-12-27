@@ -282,6 +282,9 @@ void role_ble_watch(u32 now_ms) {
 
 static u32 rep_handle_ble_cli(const u8 *cmd, u32 len, u32 now_ms, u8 *resp, u32 cap) {
     u32 pos = 0u;
+    if (app_rt_eq_str(cmd, len, "cpu diag")) {
+        return mc_cli_fmt_cpu_diag(resp, cap);
+    }
     if (app_rt_eq_str(cmd, len, "ble on")) {
         rep_start_ble(rep_ble_pin(), 0u, 0xFFFFFFFFu);
         mc_buf_puts(resp, cap, &pos, "OK BLE ON  PIN: ");

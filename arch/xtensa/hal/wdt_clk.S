@@ -28,7 +28,7 @@
 .equ SYSTIMER_UNIT0_LO_OFF,     0x44
 
 .equ SYSTEM_BASE_CLK,           0x600C0000
-.equ SYSTEM_CPU_PER_CONF_OFF,   0x08
+.equ SYSTEM_CPU_PER_CONF_OFF,   0x10
 .equ SYSTEM_PERIP_CLK_EN0_OFF,  0x18
 .equ SYSTEM_PERIP_CLK_EN1_OFF,  0x1C
 .equ SYSTEM_SYSCLK_CONF_OFF,    0x60
@@ -82,6 +82,13 @@
     .bss
     .align 4
 g_s3_pre_idle_mhz: .space 4
+    .global g_s3_base_mhz
+g_s3_base_mhz:     .space 4
+    .global g_s3_boost_depth
+g_s3_boost_depth:  .space 4
+    .global g_s3_boost_count
+g_s3_boost_count:  .space 4
+g_s3_boost_hw_snap:.space 4
 
     .text
 
@@ -264,23 +271,20 @@ hal_reboot:
 
 
 /* ----------------------------------------------------------------------------
- * void hal_cpu_set_xtal40(void) / void hal_cpu_set_pll80(void)
- *   Switches ESP32-S3 CPU/APB between 40 MHz XTAL (idle / Wi-Fi asleep) and
- *   80 MHz PLL (Wi-Fi active) while keeping BBPLL running so USB-Serial/JTAG
- *   48 MHz stays live. Also scales LDO slave count (RTC_CNTL_SLAVE_PD: 7 at
- *   40 MHz = 3 slaves on; 3 at 80 MHz = 4 slaves on). No-op under QEMU.
+ * Internal ESP32-S3 hardware clock-switch helpers (caller holds PS.INTLEVEL>=3
+ * and has already bypassed QEMU simulation).
+ *   - LDO slaves (RTC_CNTL_DATE_REG[18:13]): 7=3 slaves (40M), 3=4 slaves (80M),
+ *     1=5 slaves (160M). Raise slaves BEFORE raising clock; lower AFTER.
+ *   - SYSTEM_CPU_PER_CONF_REG (0x600C0010): modify CPUPERIOD_SEL[1:0] ONLY;
+ *     preserve PLL_FREQ_SEL[2] (480 MHz BBPLL -> USB 48 MHz) and
+ *     CPU_WAIT_MODE_FORCE_ON[3] (=1 so CCOUNT/CCOMPARE0 runs during waiti 0).
+ *   - No I2C_DIG_REG bias change is required up to 160 MHz (ESP-IDF rtc_clk.c).
  * ---------------------------------------------------------------------------- */
     .align 4
-    .global hal_cpu_set_xtal40
-    .type hal_cpu_set_xtal40, @function
-hal_cpu_set_xtal40:
+    .type _s3_hw_set_xtal40, @function
+_s3_hw_set_xtal40:
     entry   sp, 32
-    movi    a4, g_esp_sim_flash_ptr
-    beqz    a4, 1f
-    l32i    a4, a4, 0
-    bnez    a4, .Lxt40_done
-1:
-    /* Switch SOC_CLK_SEL[11:10] = 0 (XTAL) & PRE_DIV_CNT[9:0] = 0 (div 1 = 40 MHz) */
+    /* 1. Switch SOC_CLK_SEL[11:10] = 0 (XTAL) & PRE_DIV_CNT[9:0] = 0 (40 MHz) */
     movi    a4, SYSTEM_BASE_CLK
     l32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
     movi    a6, ~0x0FFF
@@ -288,7 +292,14 @@ hal_cpu_set_xtal40:
     s32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
     memw
 
-    /* Reduce LDO slaves to 3 (SLAVE_PD[18:13] = 7) AFTER lowering clock */
+    /* 2. Reset CPUPERIOD_SEL[1:0] = 0, preserving PLL_FREQ_SEL[2] & WAIT_MODE_FORCE_ON[3] */
+    l32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
+    movi    a6, ~0x03
+    and     a5, a5, a6
+    s32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
+    memw
+
+    /* 3. Reduce LDO slaves to 3 (SLAVE_PD[18:13] = 7) AFTER lowering clock */
     movi    a4, RTC_CNTL_BASE
     l32i    a5, a4, RTC_CNTL_DATE_OFF
     movi    a6, ~0x0007E000
@@ -301,7 +312,149 @@ hal_cpu_set_xtal40:
     movi    a10, 40
     movi    a8, ROM_ETS_UPDATE_CPU_FREQ
     callx8  a8
-.Lxt40_done:
+    retw.n
+    .size _s3_hw_set_xtal40, .-_s3_hw_set_xtal40
+
+    .align 4
+    .type _s3_hw_set_pll80, @function
+_s3_hw_set_pll80:
+    entry   sp, 32
+    /* 1. If < 4 LDO slaves active (SLAVE_PD > 3, e.g. from 40 MHz), raise to 4 BEFORE clock bump */
+    movi    a4, RTC_CNTL_BASE
+    l32i    a5, a4, RTC_CNTL_DATE_OFF
+    extui   a7, a5, 13, 6
+    bltui   a7, 4, 1f
+    movi    a6, ~0x0007E000
+    and     a5, a5, a6
+    movi    a6, (3 << 13)
+    or      a5, a5, a6
+    s32i    a5, a4, RTC_CNTL_DATE_OFF
+    memw
+1:
+    /* 2. Set CPUPERIOD_SEL[1:0] = 0 (80 MHz), preserve PLL_FREQ_SEL[2] & WAIT_MODE_FORCE_ON[3] */
+    movi    a4, SYSTEM_BASE_CLK
+    l32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
+    movi    a6, ~0x03
+    and     a5, a5, a6
+    s32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
+
+    /* 3. Switch SOC_CLK_SEL[11:10] = 1 (PLL) & PRE_DIV_CNT[9:0] = 0 -> 80 MHz */
+    l32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
+    movi    a6, ~0x0FFF
+    and     a5, a5, a6
+    movi    a6, 0x0400
+    or      a5, a5, a6
+    s32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
+    memw
+
+    /* 4. If > 4 LDO slaves active (SLAVE_PD < 3, coming down from 160 MHz), drop to 4 AFTER clock drop */
+    bgeui   a7, 3, 2f
+    movi    a4, RTC_CNTL_BASE
+    l32i    a5, a4, RTC_CNTL_DATE_OFF
+    movi    a6, ~0x0007E000
+    and     a5, a5, a6
+    movi    a6, (3 << 13)
+    or      a5, a5, a6
+    s32i    a5, a4, RTC_CNTL_DATE_OFF
+    memw
+2:
+    movi    a10, 80
+    movi    a8, ROM_ETS_UPDATE_CPU_FREQ
+    callx8  a8
+    retw.n
+    .size _s3_hw_set_pll80, .-_s3_hw_set_pll80
+
+    .align 4
+    .type _s3_hw_set_pll160, @function
+_s3_hw_set_pll160:
+    entry   sp, 32
+    /* 1. Raise LDO slaves to 5 (SLAVE_PD[18:13] = 1) BEFORE raising clock to 160 MHz */
+    movi    a4, RTC_CNTL_BASE
+    l32i    a5, a4, RTC_CNTL_DATE_OFF
+    movi    a6, ~0x0007E000
+    and     a5, a5, a6
+    movi    a6, (1 << 13)
+    or      a5, a5, a6
+    s32i    a5, a4, RTC_CNTL_DATE_OFF
+    memw
+
+    /* 2. Set CPUPERIOD_SEL[1:0] = 1 (160 MHz), preserve PLL_FREQ_SEL[2] & WAIT_MODE_FORCE_ON[3] */
+    movi    a4, SYSTEM_BASE_CLK
+    l32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
+    movi    a6, ~0x03
+    and     a5, a5, a6
+    movi    a6, 1
+    or      a5, a5, a6
+    s32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
+
+    /* 3. Switch SOC_CLK_SEL[11:10] = 1 (PLL) & PRE_DIV_CNT[9:0] = 0 -> 160 MHz */
+    l32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
+    movi    a6, ~0x0FFF
+    and     a5, a5, a6
+    movi    a6, 0x0400
+    or      a5, a5, a6
+    s32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
+    memw
+
+    /* 4. Update ROM ticks/us for ets_delay_us() */
+    movi    a10, 160
+    movi    a8, ROM_ETS_UPDATE_CPU_FREQ
+    callx8  a8
+
+    /* 5. Capture live silicon clock register snapshot for hal_cpu_diag() */
+    movi    a4, SYSTEM_BASE_CLK
+    l32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
+    extui   a5, a5, 0, 8
+    l32i    a6, a4, SYSTEM_SYSCLK_CONF_OFF
+    extui   a6, a6, 0, 12
+    slli    a6, a6, 8
+    or      a5, a5, a6
+    movi    a4, RTC_CNTL_BASE
+    l32i    a6, a4, RTC_CNTL_DATE_OFF
+    extui   a6, a6, 13, 6
+    slli    a6, a6, 20
+    or      a5, a5, a6
+    movi    a4, g_s3_boost_hw_snap
+    s32i    a5, a4, 0
+    retw.n
+    .size _s3_hw_set_pll160, .-_s3_hw_set_pll160
+
+/* ----------------------------------------------------------------------------
+ * void hal_cpu_set_xtal40(void) / hal_cpu_set_pll80(void) / hal_cpu_set_pll160(void)
+ *   Sets the desired base clock (40 MHz XTAL, 80 MHz PLL, or 160 MHz PLL).
+ *   If an on-demand 160 MHz boost is currently active (g_s3_boost_depth > 0),
+ *   updates g_s3_base_mhz only and defers any drop until hal_cpu_boost_exit().
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_cpu_set_xtal40
+    .type hal_cpu_set_xtal40, @function
+hal_cpu_set_xtal40:
+    entry   sp, 32
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, .Lxt40_hw
+    l32i    a4, a4, 0
+    beqz    a4, .Lxt40_hw
+    movi    a4, g_s3_base_mhz
+    movi    a5, 40
+    s32i    a5, a4, 0
+    retw.n
+.Lxt40_hw:
+    rsil    a5, 3
+    movi    a4, g_s3_base_mhz
+    movi    a6, 40
+    s32i    a6, a4, 0
+    movi    a4, g_s3_boost_depth
+    l32i    a6, a4, 0
+    bnez    a6, .Lxt40_unmask
+    call8   _s3_hw_set_xtal40
+.Lxt40_unmask:
+    extui   a5, a5, 0, 4
+    rsr     a8, ps
+    movi    a9, ~0xF
+    and     a8, a8, a9
+    or      a8, a8, a5
+    wsr     a8, ps
+    rsync
     retw.n
     .size hal_cpu_set_xtal40, .-hal_cpu_set_xtal40
 
@@ -311,42 +464,270 @@ hal_cpu_set_xtal40:
 hal_cpu_set_pll80:
     entry   sp, 32
     movi    a4, g_esp_sim_flash_ptr
-    beqz    a4, 1f
+    beqz    a4, .Lpl80_hw
     l32i    a4, a4, 0
-    bnez    a4, .Lpl80_done
-1:
-    /* Raise LDO slaves to 4 (SLAVE_PD[18:13] = 3) BEFORE raising clock */
-    movi    a4, RTC_CNTL_BASE
-    l32i    a5, a4, RTC_CNTL_DATE_OFF
-    movi    a6, ~0x0007E000
-    and     a5, a5, a6
-    movi    a6, (3 << 13)
-    or      a5, a5, a6
-    s32i    a5, a4, RTC_CNTL_DATE_OFF
-    memw
-
-    /* Ensure CPUPERIOD_SEL[1:0] = 0 (80 MHz), CPU_WAIT_MODE_FORCE_ON = 0 */
-    movi    a4, SYSTEM_BASE_CLK
-    l32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
-    movi    a6, ~0xFB
-    and     a5, a5, a6
-    s32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
-
-    /* Switch SOC_CLK_SEL[11:10] = 1 (PLL) & PRE_DIV_CNT[9:0] = 0 -> 80 MHz */
-    l32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
-    movi    a6, ~0x0FFF
-    and     a5, a5, a6
-    movi    a6, 0x0400
-    or      a5, a5, a6
-    s32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
-    memw
-
-    movi    a10, 80
-    movi    a8, ROM_ETS_UPDATE_CPU_FREQ
-    callx8  a8
-.Lpl80_done:
+    beqz    a4, .Lpl80_hw
+    movi    a4, g_s3_base_mhz
+    movi    a5, 80
+    s32i    a5, a4, 0
+    retw.n
+.Lpl80_hw:
+    rsil    a5, 3
+    movi    a4, g_s3_base_mhz
+    movi    a6, 80
+    s32i    a6, a4, 0
+    movi    a4, g_s3_boost_depth
+    l32i    a6, a4, 0
+    bnez    a6, .Lpl80_unmask
+    call8   _s3_hw_set_pll80
+.Lpl80_unmask:
+    extui   a5, a5, 0, 4
+    rsr     a8, ps
+    movi    a9, ~0xF
+    and     a8, a8, a9
+    or      a8, a8, a5
+    wsr     a8, ps
+    rsync
     retw.n
     .size hal_cpu_set_pll80, .-hal_cpu_set_pll80
+
+    .align 4
+    .global hal_cpu_set_pll160
+    .type hal_cpu_set_pll160, @function
+hal_cpu_set_pll160:
+    entry   sp, 32
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, .Lpl160_hw
+    l32i    a4, a4, 0
+    beqz    a4, .Lpl160_hw
+    movi    a4, g_s3_base_mhz
+    movi    a5, 160
+    s32i    a5, a4, 0
+    retw.n
+.Lpl160_hw:
+    rsil    a5, 3
+    movi    a4, g_s3_base_mhz
+    movi    a6, 160
+    s32i    a6, a4, 0
+    movi    a4, g_s3_boost_depth
+    l32i    a6, a4, 0
+    bnez    a6, .Lpl160_unmask
+    call8   _s3_hw_set_pll160
+.Lpl160_unmask:
+    extui   a5, a5, 0, 4
+    rsr     a8, ps
+    movi    a9, ~0xF
+    and     a8, a8, a9
+    or      a8, a8, a5
+    wsr     a8, ps
+    rsync
+    retw.n
+    .size hal_cpu_set_pll160, .-hal_cpu_set_pll160
+
+/* ----------------------------------------------------------------------------
+ * void hal_cpu_boost_enter(void) / void hal_cpu_boost_exit(void)
+ *   Refcounted on-demand ESP32-S3 CPU boost to 160 MHz PLL (APB stays 80 MHz,
+ *   BBPLL stays 480 MHz, zero I2C_DIG_REG writes). Restores g_s3_base_mhz
+ *   (40 or 80 MHz) when nesting depth returns to 0.
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_cpu_boost_enter, "ax", @progbits
+    .align 4
+    .literal_position
+    .global hal_cpu_boost_enter
+    .type hal_cpu_boost_enter, @function
+hal_cpu_boost_enter:
+    entry   sp, 32
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, .Lbe_hw
+    l32i    a4, a4, 0
+    beqz    a4, .Lbe_hw
+    /* QEMU simulation: track refcount & stats without privileged rsil/MMIO */
+    movi    a4, g_s3_boost_depth
+    l32i    a6, a4, 0
+    addi    a7, a6, 1
+    s32i    a7, a4, 0
+    bnez    a6, .Lbe_done
+    movi    a4, g_s3_boost_count
+    l32i    a6, a4, 0
+    addi    a6, a6, 1
+    s32i    a6, a4, 0
+    movi    a4, g_s3_base_mhz
+    l32i    a6, a4, 0
+    bnez    a6, .Lbe_done
+    movi    a6, 40
+    s32i    a6, a4, 0
+    retw.n
+.Lbe_hw:
+    rsil    a5, 3
+    movi    a4, g_s3_boost_depth
+    l32i    a6, a4, 0
+    addi    a7, a6, 1
+    s32i    a7, a4, 0
+    bnez    a6, .Lbe_unmask
+    movi    a4, g_s3_boost_count
+    l32i    a6, a4, 0
+    addi    a6, a6, 1
+    s32i    a6, a4, 0
+    movi    a4, g_s3_base_mhz
+    l32i    a6, a4, 0
+    bnez    a6, 1f
+    movi    a6, 40
+    s32i    a6, a4, 0
+1:  movi    a7, 160
+    beq     a6, a7, .Lbe_unmask     /* already steady at 160 MHz: zero MMIO/LDO switch */
+    call8   _s3_hw_set_pll160
+.Lbe_unmask:
+    extui   a5, a5, 0, 4
+    rsr     a8, ps
+    movi    a9, ~0xF
+    and     a8, a8, a9
+    or      a8, a8, a5
+    wsr     a8, ps
+    rsync
+.Lbe_done:
+    retw.n
+    .size hal_cpu_boost_enter, .-hal_cpu_boost_enter
+
+    .section .text.hal_cpu_boost_exit, "ax", @progbits
+    .align 4
+    .literal_position
+    .global hal_cpu_boost_exit
+    .type hal_cpu_boost_exit, @function
+hal_cpu_boost_exit:
+    entry   sp, 32
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, .Lbx_hw
+    l32i    a4, a4, 0
+    beqz    a4, .Lbx_hw
+    /* QEMU simulation */
+    movi    a4, g_s3_boost_depth
+    l32i    a6, a4, 0
+    beqz    a6, .Lbx_done
+    addi    a6, a6, -1
+    s32i    a6, a4, 0
+    retw.n
+.Lbx_hw:
+    rsil    a5, 3
+    movi    a4, g_s3_boost_depth
+    l32i    a6, a4, 0
+    beqz    a6, .Lbx_unmask
+    addi    a6, a6, -1
+    s32i    a6, a4, 0
+    bnez    a6, .Lbx_unmask
+    movi    a4, g_s3_base_mhz
+    l32i    a6, a4, 0
+    movi    a7, 160
+    beq     a6, a7, .Lbx_unmask     /* base is 160 MHz: stay at 160 MHz with zero MMIO */
+    movi    a7, 80
+    beq     a6, a7, 1f
+    call8   _s3_hw_set_xtal40
+    j       .Lbx_unmask
+1:  call8   _s3_hw_set_pll80
+.Lbx_unmask:
+    extui   a5, a5, 0, 4
+    rsr     a8, ps
+    movi    a9, ~0xF
+    and     a8, a8, a9
+    or      a8, a8, a5
+    wsr     a8, ps
+    rsync
+.Lbx_done:
+    retw.n
+    .size hal_cpu_boost_exit, .-hal_cpu_boost_exit
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_cpu_freq_mhz(void) / void hal_cpu_diag(u32 out4[4])
+ *   Reads actual silicon clock registers on hardware (QEMU returns model state).
+ *   hal_cpu_diag: [0]=cur_mhz, [1]=base_mhz|(boost_depth<<16), [2]=boost_cnt,
+ *                 [3]=peak_hw_snap ([7:0]=cpu_per, [19:8]=sysclk, [25:20]=slave_pd).
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_cpu_freq_mhz, "ax", @progbits
+    .align 4
+    .literal_position
+    .global hal_cpu_freq_mhz
+    .type hal_cpu_freq_mhz, @function
+hal_cpu_freq_mhz:
+    entry   sp, 32
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, .Lfm_hw
+    l32i    a4, a4, 0
+    beqz    a4, .Lfm_hw
+    movi    a4, g_s3_boost_depth
+    l32i    a5, a4, 0
+    bnez    a5, .Lfm_160
+    movi    a4, g_s3_base_mhz
+    l32i    a2, a4, 0
+    bnez    a2, .Lfm_ret
+    movi    a2, 40
+.Lfm_ret:
+    retw.n
+.Lfm_hw:
+    movi    a4, SYSTEM_BASE_CLK
+    l32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
+    extui   a6, a5, 10, 2           /* SOC_CLK_SEL: 0=XTAL, 1=PLL */
+    movi    a7, 1
+    bne     a6, a7, .Lfm_xtal
+    l32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
+    extui   a6, a5, 0, 2            /* CPUPERIOD_SEL: 0=80, 1=160, 2=240 */
+    beqz    a6, .Lfm_80
+    beq     a6, a7, .Lfm_160
+    movi    a2, 240
+    retw.n
+.Lfm_160:
+    movi    a2, 160
+    retw.n
+.Lfm_80:
+    movi    a2, 80
+    retw.n
+.Lfm_xtal:
+    extui   a6, a5, 0, 10           /* PRE_DIV_CNT */
+    beqz    a6, .Lfm_40
+    movi    a7, 3
+    beq     a6, a7, .Lfm_10
+    movi    a10, 0
+    movi    a11, 40
+    addi    a12, a6, 1
+    call8   xt_udiv64_32
+    mov     a2, a10
+    retw.n
+.Lfm_40:
+    movi    a2, 40
+    retw.n
+.Lfm_10:
+    movi    a2, 10
+    retw.n
+    .size hal_cpu_freq_mhz, .-hal_cpu_freq_mhz
+
+    .section .text.hal_cpu_diag, "ax", @progbits
+    .align 4
+    .literal_position
+    .global hal_cpu_diag
+    .type hal_cpu_diag, @function
+hal_cpu_diag:
+    entry   sp, 32
+    beqz    a2, .Lcd_ret
+    call8   hal_cpu_freq_mhz
+    s32i    a10, a2, 0
+    movi    a4, g_s3_base_mhz
+    l32i    a5, a4, 0
+    bnez    a5, 1f
+    movi    a5, 40
+1:  movi    a4, g_s3_boost_depth
+    l32i    a6, a4, 0
+    slli    a6, a6, 16
+    or      a5, a5, a6
+    s32i    a5, a2, 4
+    movi    a4, g_s3_boost_count
+    l32i    a5, a4, 0
+    s32i    a5, a2, 8
+    movi    a4, g_s3_boost_hw_snap
+    l32i    a5, a4, 0
+    s32i    a5, a2, 12
+.Lcd_ret:
+    retw.n
+    .size hal_cpu_diag, .-hal_cpu_diag
+
+    .text
 
 
 /* ----------------------------------------------------------------------------
@@ -364,6 +745,11 @@ hal_cpu_set_pll80:
     .type hal_cpu_power_init, @function
 hal_cpu_power_init:
     entry   sp, 32
+    movi    a5, 0
+    movi    a4, g_s3_boost_depth;   s32i a5, a4, 0
+    movi    a4, g_s3_boost_count;   s32i a5, a4, 0
+    movi    a4, g_s3_boost_hw_snap; s32i a5, a4, 0
+    movi    a4, g_s3_base_mhz; movi a5, 40; s32i a5, a4, 0
     movi    a4, g_esp_sim_flash_ptr
     beqz    a4, 1f
     l32i    a4, a4, 0
@@ -371,10 +757,13 @@ hal_cpu_power_init:
 1:
     movi    a4, SYSTEM_BASE_CLK
     l32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
-    /* Clear CPUPERIOD_SEL[1:0]=0 (80MHz), CPU_WAIT_MODE_FORCE_ON[3]=0,
-     * CPU_WAITI_DELAY_NUM[7:4]=0; preserve PLL_FREQ_SEL[2] and upper bits */
-    movi    a6, ~0xFB
+    /* Clear CPUPERIOD_SEL[1:0]=0 (80MHz) & CPU_WAITI_DELAY_NUM[7:4]=0;
+     * preserve PLL_FREQ_SEL[2] and keep CPU_WAIT_MODE_FORCE_ON[3]=1 so
+     * Xtensa CCOUNT/CCOMPARE0 (TIMER0) continues ticking during `waiti 0`! */
+    movi    a6, ~0xF3
     and     a5, a5, a6
+    movi    a6, (1 << 3)
+    or      a5, a5, a6
     s32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
 
     /* Gate unused peripheral clocks in PERIP_CLK_EN0/EN1:
@@ -539,6 +928,9 @@ hal_cpu_set_xtal10:
     l32i    a4, a4, 0
     bnez    a4, .Lxt10_done
 1:
+    movi    a4, g_s3_boost_depth
+    l32i    a4, a4, 0
+    bnez    a4, .Lxt10_done
     movi    a4, g_s3_ble_running
     beqz    a4, 2f
     l32i    a4, a4, 0
@@ -556,6 +948,7 @@ hal_cpu_set_xtal10:
     bnez    a10, .Lxt10_done
 35:
     /* Remember pre-idle CPU MHz (40 or 80) so hal_cpu_restore_clock() restores accurately */
+    rsil    a5, 3
     movi    a8, ROM_ETS_GET_CPU_FREQ
     callx8  a8
     bnez    a10, 4f
@@ -565,17 +958,24 @@ hal_cpu_set_xtal10:
 
     /* SOC_CLK_SEL[11:10] = 0 (XTAL), PRE_DIV_CNT[9:0] = 3 -> 40 MHz / 4 = 10 MHz */
     movi    a4, SYSTEM_BASE_CLK
-    l32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
-    movi    a6, ~0x0FFF
-    and     a5, a5, a6
-    movi    a6, 3
-    or      a5, a5, a6
-    s32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
+    l32i    a6, a4, SYSTEM_SYSCLK_CONF_OFF
+    movi    a7, ~0x0FFF
+    and     a6, a6, a7
+    movi    a7, 3
+    or      a6, a6, a7
+    s32i    a6, a4, SYSTEM_SYSCLK_CONF_OFF
     memw
 
     movi    a10, 10
     movi    a8, ROM_ETS_UPDATE_CPU_FREQ
     callx8  a8
+    extui   a5, a5, 0, 4
+    rsr     a8, ps
+    movi    a9, ~0xF
+    and     a8, a8, a9
+    or      a8, a8, a5
+    wsr     a8, ps
+    rsync
 .Lxt10_done:
     retw.n
     .size hal_cpu_set_xtal10, .-hal_cpu_set_xtal10
@@ -596,12 +996,17 @@ hal_cpu_restore_clock:
     beqz    a5, .Lrc_done
     movi    a6, 0
     s32i    a6, a4, 0
+    movi    a8, 160
+    beq     a5, a8, .Lrc_pll160
     movi    a8, 80
     beq     a5, a8, .Lrc_pll80
     call8   hal_cpu_set_xtal40
     retw.n
 .Lrc_pll80:
     call8   hal_cpu_set_pll80
+    retw.n
+.Lrc_pll160:
+    call8   hal_cpu_set_pll160
 .Lrc_done:
     retw.n
     .size hal_cpu_restore_clock, .-hal_cpu_restore_clock
@@ -963,6 +1368,9 @@ hal_power_off:
 
 .Lxpo_sleep:
     /* 3. Switch CPU to 40 MHz XTAL before RTC sleep FSM transition */
+    movi    a4, g_s3_boost_depth
+    movi    a6, 0
+    s32i    a6, a4, 0
     call8   hal_cpu_set_xtal40
 
     /* 4. Configure EXT0 wake on BTN (RTC_GPIO0..21) LOW level */
@@ -1190,6 +1598,9 @@ hal_deep_sleep_sec:
 
 .Lxds_sleep:
     /* 3. Switch CPU to 40 MHz XTAL */
+    movi    a4, g_s3_boost_depth
+    movi    a6, 0
+    s32i    a6, a4, 0
     call8   hal_cpu_set_xtal40
 
     /* 4. Configure EXT0 wake on BTN (RTC_GPIO0..21) LOW + TIMER wake (bit 18) */

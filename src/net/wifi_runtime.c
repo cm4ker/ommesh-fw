@@ -469,6 +469,52 @@ static i32 wrt_send_null(u32 pm_bit) {
     return wrt_tx_raw(f, 24u);
 }
 
+static i32 wrt_send_null_acked(u32 pm_bit, u32 max_tries, u32 timeout_us) {
+    i32 (*wait_ack)(u32)  = (i32 (*)(u32))mc_weak_ptr(hal_wifi_tx_wait_ack);
+    void (*dly)(u32)      = (void (*)(u32))mc_weak_ptr(hal_delay_ms);
+    void (*set_rate)(u32) = (void (*)(u32))mc_weak_ptr(hal_wifi_set_tx_rate);
+    u8 saved_rate = g_wifi_mac.tx_rate;
+    u8 basic      = wrt_basic_rate();
+    for (u32 attempt = 0u; attempt < max_tries; attempt++) {
+        /* Try current rate first; drop to AP basic rate (1M on mixed APs) on retries */
+        u32 drop = (attempt > 0u && set_rate && saved_rate != basic) ? 1u : 0u;
+        if (drop) set_rate((u32)basic);
+        i32 rc = wrt_send_null(pm_bit);
+        if (drop) set_rate((u32)saved_rate);
+        if (rc < 0) {
+            if (!wait_ack) return -1;
+            continue;
+        }
+        if (!wait_ack) {
+            if (dly) dly(4u);
+            return 1;
+        }
+        if (wait_ack(timeout_us) > 0) return 1;
+    }
+    return 0;
+}
+
+static u32 wrt_beacon_tim_has_aid(const u8 *frame, u32 len, u16 aid) {
+    if (aid == 0u || len < 38u || frame[0] != (u8)WLAN_SUB_BEACON) return 0u;
+    if (memcmp(frame + 16u, g_wifi_mac.bssid, 6u) != 0) return 0u;
+    u32 off = 36u;
+    while (off + 2u <= len) {
+        u8 id = frame[off], ilen = frame[off + 1u];
+        if (off + 2u + (u32)ilen > len) break;
+        if (id == 5u && ilen >= 4u) {
+            u32 n1     = (u32)(frame[off + 4u] & 0xFEu); /* Bitmap Offset * 2 */
+            u32 pv_len = (u32)ilen - 3u;
+            u32 bidx   = (u32)aid >> 3;
+            if (bidx >= n1 && (bidx - n1) < pv_len) {
+                return (frame[off + 5u + (bidx - n1)] & (u8)(1u << (aid & 7u))) ? 1u : 0u;
+            }
+            return 0u;
+        }
+        off += 2u + (u32)ilen;
+    }
+    return 0u;
+}
+
 static u32 wrt_ps_wake(u32 now_ms, u32 listen_only) {
     u32 t = wrt_now_ms(now_ms);
     if (g_wifi_ps_asleep) {
@@ -480,8 +526,8 @@ static u32 wrt_ps_wake(u32 now_ms, u32 listen_only) {
             if (dly) dly(1u);
         }
         if (g_wifi_mac.mode == (u8)WIFI_MODE_STA && g_wifi_mac.state == (u8)WIFI_ST_CONNECTED) {
-            (void)wrt_send_null(0u);
-            if (dly) dly(4u);
+            /* Confirm AP ACKed Null(PM=0) so it immediately flushes buffered downlink frames */
+            (void)wrt_send_null_acked(0u, 3u, 12000u);
         }
         u32 (*ms_fn)(void) = (u32 (*)(void))mc_weak_ptr(hal_millis);
         if (ms_fn && now_ms != 0u) {
@@ -3122,6 +3168,8 @@ static void wrt_hard_reinit(u32 now_ms) {
     }
 }
 
+static i32 wrt_process_rx_frame(u32 now_ms, u32 rx_len);
+
 /* ============================================================================
  * Main Wi-Fi Runtime Poll Loop
  * ============================================================================ */
@@ -3694,20 +3742,17 @@ rx_poll:;
         }
         if ((i32)(now_ms - g_wifi_ps_wake_until) < 0) return 0;
 
-        if (wrt_send_null(1u) < 0) {
+        if (wrt_send_null_acked(1u, 2u, 15000u) <= 0) {
+            /* AP did not ACK Null(PM=1) (and TXQ0 was aborted on timeout): stay awake */
             wrt_ps_hold_awake(now_ms, 200u);
             return 0;
         }
-        i32 (*wait_ack)(u32) = (i32 (*)(u32))mc_weak_ptr(hal_wifi_tx_wait_ack);
-        if (wait_ack) {
-            if (wait_ack(8000u) <= 0) {
-                /* AP did not ACK Null(PM=1): stay awake to avoid AP disconnect-timeout eviction */
-                wrt_ps_hold_awake(now_ms, 200u);
-                return 0;
-            }
-        } else {
-            void (*dly)(u32) = (void (*)(u32))mc_weak_ptr(hal_delay_ms);
-            if (dly) dly(4u);
+        /* Drain any inbound frame that arrived during the Null(PM=1) handshake before sleeping! */
+        rx_len = poll_rx ? poll_rx(g_wifi_rx802, sizeof(g_wifi_rx802)) : 0u;
+        if (rx_len > 0u) {
+            (void)wrt_send_null_acked(0u, 2u, 10000u);
+            wrt_ps_hold_awake(now_ms, 150u);
+            return wrt_process_rx_frame(now_ms, rx_len);
         }
         rf_sleep();
         g_wifi_ps_asleep     = 1u;
@@ -3717,9 +3762,21 @@ rx_poll:;
         return 0;
     }
 
+    return wrt_process_rx_frame(now_ms, rx_len);
+}
+
+static i32 wrt_process_rx_frame(u32 now_ms, u32 rx_len) {
     g_wifi_rx_cnt++;
     g_wifi_rx_last_ms = now_ms ? now_ms : 1u;
     g_wifi_rx_stalls  = 0u;
+
+    /* Self-healing PS: if AP Beacon TIM still marks our AID buffered while awake, re-send Null(PM=0) */
+    if (g_wifi_ps_en && g_wifi_mac.mode == (u8)WIFI_MODE_STA &&
+        g_wifi_mac.state == (u8)WIFI_ST_CONNECTED &&
+        wrt_beacon_tim_has_aid(g_wifi_rx802, rx_len, g_wifi_mac.aid)) {
+        (void)wrt_send_null_acked(0u, 2u, 10000u);
+        wrt_ps_hold_awake(now_ms, 200u);
+    }
 
     i32 (*rssi_fn)(void) = (i32 (*)(void))mc_weak_ptr(hal_wifi_last_rssi);
     i32 rx_rssi = rssi_fn ? rssi_fn() : 0;

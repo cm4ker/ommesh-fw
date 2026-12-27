@@ -328,6 +328,15 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             arch_suites.append(("esp-ota", f"{arch}-esp-ota", arch, [
                 *crt, "tests/test_esp_ota_health.c",
             ]))
+        if arch == "xtensa":
+            arch_suites.append(("s3-cpu-boost", "xtensa-s3-cpu-boost", arch, [
+                *crypto, *xt_div,
+                _rel_mod(arch, "ble", "p256"),
+                "src/net/wpa2_crypto.c",
+                "src/ota/inflate.c",
+                "arch/xtensa/hal/wdt_clk.S",
+                *crt, "tests/test_s3_boost.c",
+            ]))
         for short_name, full_name, a, srcs in arch_suites:
             if suite_filter and short_name not in suite_filter and full_name not in suite_filter:
                 continue
