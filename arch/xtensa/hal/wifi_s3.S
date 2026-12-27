@@ -1843,7 +1843,10 @@ hal_wifi_poll_rx:
     memw
     l32i    a5, a4, 0
     srli    a5, a5, 30
-    beqz    a5, 3f
+    bnez    a5, 4f
+    call8   _s3_solo_finish
+    bnei    a10, 4, 3f
+4:  /* PLCP0 idle with a missing completion is also a stalled TX. */
     movi    a4, 0x60035000
     l32i    a5, a4, 0
     movi    a4, g_s3_tx_stall
@@ -2039,9 +2042,10 @@ s3_wifi_short_pending:
 1:  retw.n
     .size s3_wifi_short_pending, .-s3_wifi_short_pending
 
-/* Non-AMPDU TXQ0, libpp lmacProcessTxComplete. A disabled PLCP0
- * alone never proves an ACK. Return 0 success, 1 collision, 2 no ACK,
- * 3 other error, 4 no completion. CA8[16] is a transmitter timeout. */
+/* Non-AMPDU TXQ0. CA8[0] collision, CA8[16] TX timeout. Only CB0[0]
+ * validates PMD[15:12] (0 success, 5 ACK timeout). PLCP0 may clear
+ * milliseconds earlier, while PMD still describes the previous MPDU.
+ * Return 0 success, 1 collision, 2 no ACK, 3 other error, 4 pending. */
     .section .text.s3_wifi_tx_result, "ax", @progbits
     .align 4
     .literal_position
@@ -2058,6 +2062,7 @@ s3_wifi_tx_result:
     movi    a2, 4
     bbci    a4, 0, .Ls3tx_ret
     movi    a4, 0x60034320
+    memw
     l32i    a4, a4, 0
     extui   a2, a4, 12, 4
     beqz    a2, .Ls3tx_ret
@@ -2083,6 +2088,73 @@ s3_wifi_tx_result:
 .Ls3tx_ret:
     retw.n
     .size s3_wifi_tx_result, .-s3_wifi_tx_result
+
+/* Call only after PLCP0 goes idle. Keep the solo DMA buffer and W1C
+ * status owned until the result is final. Consume each unicast once,
+ * including the last frame before sleep. Return 4 while still owned. */
+    .section .text._s3_solo_finish, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_solo_finish, @function
+_s3_solo_finish:
+    entry   sp, 32
+    movi    a4, g_s3_tx_cw
+    l8ui    a5, a4, 1
+    movi    a2, 3
+    beqz    a5, .Ls3sf_ret
+    /* A BLE start hands recovery to TIMER0. Do not retain a stale
+     * solo ACK owner after the radio has switched modes. */
+    movi    a5, g_s3_ble_running
+    beqz    a5, 1f
+    l32i    a5, a5, 0
+    bnez    a5, .Ls3sf_consume
+1:
+    call8   s3_wifi_tx_result
+    mov     a2, a10
+    beqi    a2, 4, .Ls3sf_ret
+.Ls3sf_consume:
+    movi    a5, 0
+    s8i     a5, a4, 1
+    beqi    a2, 3, .Ls3sf_ret
+    movi    a5, 15
+    beqz    a2, .Ls3sf_cw
+    l8ui    a5, a4, 0
+    add     a5, a5, a5
+    addi    a5, a5, 1                      /* byte store saturates 255 -> 255 */
+.Ls3sf_cw:
+    s8i     a5, a4, 0
+    /* One retry for a confirmed ACK timeout on an uplink data MPDU.
+     * Reuse the exact DMA bytes, sequence, PN and rate. No Null,
+     * management, group, unknown outcome or coex retransmission. */
+    bnei    a2, 2, .Ls3sf_ret
+    movi    a5, 0x60034320
+    l32i    a5, a5, 0
+    extui   a5, a5, 12, 4
+    bnei    a5, 5, .Ls3sf_ret
+    movi    a10, g_s3_tx_buf
+    l8ui    a5, a10, 0
+    bnei    a5, 8, .Ls3sf_ret
+    l8ui    a5, a10, 1
+    bbci    a5, 0, .Ls3sf_ret
+    bbsi    a5, 3, .Ls3sf_ret
+    movi    a6, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP1)
+    l32i    a6, a6, 0
+    extui   a11, a6, 0, 12
+    addi    a11, a11, -4
+    movi    a7, 1556
+    bltu    a7, a11, .Ls3sf_ret
+    movi    a7, 24
+    bltu    a11, a7, .Ls3sf_ret
+    addi    a5, a5, 8
+    s8i     a5, a10, 1
+    extui   a12, a6, 12, 5
+    movi    a13, 0
+    call8   _s3_wifi_tx_hw_now
+    bnez    a10, .Ls3sf_ret
+    movi    a2, 4
+.Ls3sf_ret:
+    retw.n
+    .size _s3_solo_finish, .-_s3_solo_finish
 
     .section .text._s3_wifi_tx_hw_now, "ax", @progbits
     .align 4
@@ -2177,6 +2249,7 @@ _s3_wifi_tx_hw_now:
     mov     a10, a2
     bnez    a8, .Ls3t_fcs
     movi    a10, g_s3_tx_buf
+    beq     a10, a2, .Ls3t_fcs              /* solo retry already in DMA RAM */
     mov     a8, a5
     movi    a5, 0
     beqz    a8, .Ls3t_cp
@@ -2228,26 +2301,10 @@ _s3_wifi_tx_hw_now:
     movi    a8, 0; s32i a8, a5, 8
     memw
 
-    /* The previous MPDU is complete. Consume its status exactly once,
-     * before W1C. Hardware owns retries. Only contention and missing ACK
-     * expand the next draw, never an arbiter cancellation or group TX. */
-    call8   s3_wifi_tx_result
     movi    a8, g_s3_tx_cw
     l8ui    a9, a8, 0
     movi    a11, 15
     movnez  a11, a9, a9
-    l8ui    a9, a8, 1
-    beqz    a9, .Ls3t_class
-    beqz    a10, .Ls3t_reset
-    bgeui   a10, 4, .Ls3t_class
-    beqi    a10, 3, .Ls3t_class
-    add     a11, a11, a11
-    addi    a11, a11, 1                     /* 2*CW + 1, saturates at 255 */
-    extui   a11, a11, 0, 8
-    j       .Ls3t_class
-.Ls3t_reset:
-    movi    a11, 15
-.Ls3t_class:
     movi    a9, g_s3_ble_running
     beqz    a9, .Ls3t_solo
     l32i    a9, a9, 0
@@ -2489,8 +2546,15 @@ s3_wifi_short_done:
     .literal_position
     .type _s3_wifi_tx_pend_push, @function
 _s3_wifi_tx_pend_push:
-    /* a2 = const u8 *frame, a3 = u32 len -> 0=queued, -1=full (S3_TX_PEND_CNT-slot ring) */
+    /* PM=1 is synchronous. Queuing it would let the caller wait for
+     * a different frame and announce sleep after it decided to stay up. */
     entry   sp, 16
+    l8ui    a4, a2, 0
+    movi    a5, 0x48
+    bne     a4, a5, 5f
+    l8ui    a4, a2, 1
+    bbsi    a4, 4, .Ls3tp_refuse
+5:
     movi    a4, g_s3_tx_pend_cnt
     l32i    a5, a4, 0
     bgeui   a5, S3_TX_PEND_CNT, .Ls3tp_full
@@ -2533,6 +2597,7 @@ _s3_wifi_tx_pend_push:
     l32i    a5, a4, 8
     addi    a5, a5, 1
     s32i    a5, a4, 8
+.Ls3tp_refuse:
     movi    a2, -1
     retw.n
     .size _s3_wifi_tx_pend_push, .-_s3_wifi_tx_pend_push
@@ -2583,6 +2648,8 @@ s3_wifi_flush_pending_tx:
     l32i    a6, a8, 0
     movi    a9, 0xC0000000
     bany    a6, a9, .Ls3tf_done
+    call8   _s3_solo_finish
+    beqi    a10, 4, .Ls3tf_done
 
     /* Peek first. Commit the dequeue only after TXQ0 has actually been armed. */
     movi    a6, g_s3_tx_pend_tail
@@ -2673,6 +2740,8 @@ hal_wifi_tx_raw:
     l32i    a6, a8, 0
     movi    a9, 0xC0000000
     bany    a6, a9, .Ls3t_defer             /* TXQ0 busy -> non-blocking defer */
+    call8   _s3_solo_finish
+    beqi    a10, 4, .Ls3t_defer
     /* A direct data reply in an already-open window needs the same
      * DMA lifetime and ACK handling as a deferred reply. Put it in
      * the aligned FIFO and service it immediately if still allowed. */
@@ -2715,9 +2784,8 @@ hal_wifi_tx_raw:
 
 /* ============================================================================
  * i32 hal_wifi_tx_wait_ack(u32 timeout_us)
- *   Polls TXQ0 (0x60033D08[31:30]) until idle (in 10 us steps up to timeout_us)
- *   Require an outstanding unicast and explicit successful completion.
- *   Returns 1 on confirmed ACK (or QEMU sim / wifi down), 0 on NACK/timeout/busy/BLE.
+ *   Share one bounded wait between PLCP0 release and TX completion.
+ *   Returns 1 on confirmed unicast ACK (or QEMU sim), otherwise 0.
  * ============================================================================ */
     .section .text.hal_wifi_tx_wait_ack, "ax", @progbits
     .align 4
@@ -2733,7 +2801,7 @@ hal_wifi_tx_wait_ack:
     l32i    a4, a4, 0
     bnez    a4, .Ls3ta_ok
 1:  movi    a4, g_s3_wifi_up; l32i a4, a4, 0
-    beqz    a4, .Ls3ta_ok
+    beqz    a4, .Ls3ta_fail
     movi    a4, g_s3_rf_asleep; l32i a4, a4, 0
     bnez    a4, .Ls3ta_fail
     /* When BLE is active or TXQ0 has deferred frames, return 0 so PS won't sleep */
@@ -2750,6 +2818,7 @@ hal_wifi_tx_wait_ack:
     memw
     l32i    a5, a4, 0
     bnone   a5, a6, .Ls3ta_chk
+.Ls3ta_wait:
     beqz    a2, .Ls3ta_fail
     movi    a7, 10
     bgeu    a2, a7, 3f
@@ -2761,10 +2830,8 @@ hal_wifi_tx_wait_ack:
     j       .Ls3ta_lp
 
 .Ls3ta_chk:
-    movi    a4, g_s3_tx_cw
-    l8ui    a4, a4, 1
-    beqz    a4, .Ls3ta_fail
-    call8   s3_wifi_tx_result
+    call8   _s3_solo_finish
+    beqi    a10, 4, .Ls3ta_wait
     bnez    a10, .Ls3ta_fail
 .Ls3ta_ok:
     movi    a2, 1

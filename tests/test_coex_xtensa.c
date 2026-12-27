@@ -1620,13 +1620,25 @@ static void test_radio_init(void) {
 #define ERROR_IRQ REG(0x60033CA8u)
 #define PMD REG(0x60034320u)
 
+static u32 complete_in_us, completion_pmd;
+void test_tx_delay(u32 us) {
+    if (!complete_in_us) return;
+    if (us < complete_in_us) {
+        complete_in_us -= us;
+        return;
+    }
+    complete_in_us = 0;
+    PMD = completion_pmd;
+    DONE = 1;
+}
+
 static void test_solo(void) {
     extern u32 hal_wifi_poll_rx(u8 *, u32);
     extern i32 hal_wifi_tx_wait_ack(u32);
     extern u32 s3_wifi_tx_result(void), g_s3_rx_desc[];
     extern u32 g_s3_tx_pend_head;
     extern u8 g_s3_tx_cw[];
-    u8 pkt[34] = {8, 1, 0, 0, 2};
+    u8 pkt[34] = {8, 9, 0, 0, 2}; /* final attempt for the CW table */
     g_s3_wifi_up = 1;
     g_esp_sim_flash_ptr = g_s3_ble_running = g_s3_coex_phase = g_s3_wifi_ch_pend = 0;
     g_s3_tx_pend_cnt = g_s3_tx_pend_head = g_s3_tx_pend_tail = 0;
@@ -1668,6 +1680,55 @@ static void test_solo(void) {
     }
     t_pass("S3 frame PTI, QoS WDS offset, group and ToDS ACK policy");
 
+    u8 pm[24] = {0x48, 0x11, 0, 0, 2};
+    TXQ0 = 0xc0000000u;
+    CHECK_EQ(hal_wifi_tx_raw(pm, sizeof(pm)), -1, "busy PM=1 never queued");
+    CHECK_EQ(g_s3_tx_pend_cnt, 0, "no deferred sleep announcement");
+    TXQ0 = 0;
+    g_s3_tx_cw[0] = 127;
+    CHECK_EQ(hal_wifi_tx_raw(pm, sizeof(pm)), 0, "launch PM=1");
+    TXQ0 = DONE = ERROR_IRQ = 0;
+    PMD = 0x00d40000u;
+    complete_in_us = 127;
+    completion_pmd = 0x00ce0000u;
+    CHECK_EQ(s3_wifi_tx_result(), 4, "old successful PMD is stale until CB0");
+    CHECK_EQ(hal_wifi_tx_wait_ack(100), 0, "no sleep on early PLCP release");
+    CHECK_EQ(complete_in_us, 27, "bounded completion wait");
+    CHECK_EQ(hal_wifi_tx_raw(pm, sizeof(pm)), -1, "pending completion still owns DMA");
+    CHECK_EQ(hal_wifi_tx_wait_ack(27), 1, "delayed PM=1 ACK");
+    CHECK_EQ(g_s3_tx_cw[0], 15, "ACK resets CW before next launch");
+    CHECK_EQ(hal_wifi_tx_wait_ack(0), 0, "consume ACK only once");
+    CHECK_EQ(hal_wifi_tx_raw(pm, sizeof(pm)), 0, "launch second PM=1");
+    TXQ0 = DONE = 0;
+    complete_in_us = 116;
+    completion_pmd = 0x00d05300u;
+    CHECK_EQ(hal_wifi_tx_wait_ack(8000), 0, "latched ACK timeout forbids sleep");
+    CHECK_EQ(s3_wifi_tx_result(), 2, "CB0 validates PMD, does not imply ACK");
+    CHECK_EQ(g_s3_tx_cw[0], 31, "single backoff for missing ACK");
+    CHECK_EQ(TXQ0, 0, "never retry PM=1");
+    t_pass("S3 PS=1 admission, delayed ACK, stale PMD and ACK timeout");
+
+    pkt[0] = 8; pkt[1] = 0x41; pkt[4] = 2; pkt[22] = 0x70;
+    CHECK_EQ(hal_wifi_tx_raw(pkt, 32), 0, "direct solo unicast");
+    TXQ0 = DONE = 0;
+    complete_in_us = 2158;
+    completion_pmd = 0x00cd0000u;
+    CHECK_EQ(hal_wifi_tx_wait_ack(2158), 1, "data ACK delayed over 2ms");
+    CHECK_EQ(hal_wifi_tx_raw(pkt, 32), 0, "solo data before timeout");
+    TXQ0 = 0; DONE = 1; PMD = 0x00bb5300u;
+    CHECK_EQ(hal_wifi_tx_wait_ack(0), 0, "one data retry in flight");
+    CHECK_EQ(TXQ0 >> 30, 3, "rearmed on ACK timeout");
+    CHECK_EQ(g_s3_tx_buf[1], 0x49, "retry bit on DMA copy");
+    CHECK_EQ(g_s3_tx_buf[22], 0x70, "retry preserves sequence");
+    CHECK_EQ(pkt[1], 0x41, "caller bytes unchanged");
+    TXQ0 = 0;
+    CHECK_EQ(hal_wifi_tx_wait_ack(0), 0, "final data timeout");
+    CHECK_EQ(TXQ0, 0, "no retry loop");
+    CHECK_EQ(hal_wifi_tx_raw(pkt, 32), 0, "subsequent data launch");
+    TXQ0 = PMD = 0;
+    CHECK_EQ(hal_wifi_tx_wait_ack(0), 1, "subsequent ACK");
+    t_pass("S3 solo late data completion and single bounded retry");
+
     /* Poll across WDEV wrap, preserve an active RX ring, then restart an
      * exhausted one. TX abort must leave the next FIFO frame intact. */
     CLOCK = ~50000u;
@@ -1693,6 +1754,85 @@ static void test_solo(void) {
     CHECK_EQ(g_s3_tx_pend_cnt, 0, "FIFO drained");
     CHECK_EQ(g_s3_tx_cw[0], 15, "abort discards stale collision");
     t_pass("S3 nonblocking solo RX and stalled TX recovery across WDEV wrap");
+}
+
+/* ROM boundary for the Repeater's on-demand BLE transport. The host,
+ * NUS queues, ACL packetizer, TDM, Wi-Fi driver and stop path are real. */
+u32 test_boot_scratch[24], g_xt_irq_btbb;
+void hal_delay_ms(u32 delay) { now += delay; }
+void hal_rng_fill(u8 *out, u32 len) { while (len--) *out++ = 0; }
+static u32 ota_notifications;
+u32 test_start_adv(const u8 *ad, u32 len, const u8 *rsp, u32 n) {
+    const char name[] = "MeshCore-OTA-R";
+    CHECK(ad && len && n == sizeof(name) + 1, "OTA scan response");
+    for (u32 i=0; i<sizeof(name)-1; i++) CHECK_EQ(rsp[i+2], name[i], "OTA prefix");
+    g_s3_ble_adv_active = 1;
+    return 0;
+}
+void test_send_hci(const u8 *p, u32 len) {
+    if (p[0] == 1) {
+        CHECK(len == 7 && p[1] == 6 && p[2] == 4, "HCI disconnect on stop");
+        g_s3_hci_conn_valid = 0;
+        return;
+    }
+    CHECK(len == 13 && p[0] == 2 && p[7] == 4 && p[9] == ATT_OP_HANDLE_VALUE_NTF &&
+          p[10] == 11u && p[11] == 0 && p[12] == OTA_ERR_NO_SESSION, "OTA status via NUS TX handle");
+    ota_notifications++;
+}
+
+static void test_repeater_ota(void) {
+    extern u32 hal_ble_start(const char *, u32, const u8 *, u32, u32);
+    extern void hal_ble_stop(void), _s3_rxq_push(const u8 *, u32);
+    extern u32 hal_ble_recv_frame(u8 *, u32), hal_ble_send_frame(const u8 *, u32);
+    extern i32 hal_wifi_tx_wait_ack(u32);
+    extern u32 g_s3_coex_shared, g_s3_ble_is_ota, g_s3_hci_conn_handle, g_s3_hci_encrypted;
+    extern u8 g_s3_tx_cw[], g_s3_ble_host[];
+    u8 pm[24] = {0x48, 0x11, 0, 0, 2}, msg[8] = {REQ_TYPE_OTA_STATUS, 0, 0};
+    u32 aborts = g_s3_coex_tx_aborts;
+    TXQ0 = ERROR_IRQ = PMD = TIMER0 = 0;
+    DONE = 1;
+    now = 90000;
+    CLOCK = now * 1000;
+    hint = WIFI_PTI_DATA;
+    CHECK_EQ(hal_wifi_tx_raw(pm, sizeof(pm)), 0, "solo PM=1");
+    TXQ0 = 0;
+    CHECK_EQ(hal_wifi_tx_wait_ack(100), 1, "solo PS ACK before BLE");
+    CHECK_EQ(hal_wifi_tx_raw(frame, 64), 0, "solo TX at BLE start");
+    DONE = 0;
+    CHECK((TXQ0 & TX_BUSY) && g_s3_tx_cw[1], "unicast owned before BLE");
+    CHECK_EQ(hal_ble_start("R", 0, NULL, 0, 1), 1, "start OTA transport");
+    CHECK(g_s3_ble_running && g_s3_ble_is_ota && g_s3_coex_phase, "controller owns radio");
+    CHECK_EQ(hal_wifi_tx_wait_ack(100), 0, "no solo PS during OTA");
+    poll(90039, 0);
+    CHECK(TXQ0 & TX_BUSY, "do not replace busy solo DMA");
+    poll(90039 + g_s3_tdm_p0_len + g_s3_tdm_p0_grace, 1);
+    CHECK_EQ(g_s3_coex_tx_aborts, aborts + 1, "retire stalled TX at handback");
+    CHECK(!(TXQ0 & TX_BUSY) && !g_s3_tx_cw[1], "preempted frame no longer owns ACK");
+    poll(now + 39, 0);
+    CHECK(g_s3_coex_shared && !(g_s3_wifi_ch_pend), "shared RX and restored Wi-Fi channel");
+
+    /* Simulate an authenticated peer and an idle OTA dispatcher. No
+     * image transfer or flash operation is required for STATUS. */
+    g_s3_hci_conn_valid = g_s3_hci_encrypted = g_s3_hci_conn_handle = 1;
+    g_s3_ble_host[BLE_OFF_AUTH] = g_s3_ble_host[BLE_OFF_CCCD] = 1;
+    _s3_rxq_push(msg, 3);
+    msg[0] = 0;
+    CHECK_EQ(hal_ble_recv_frame(msg, sizeof(msg)), 3, "OTA status RX");
+    CHECK_EQ(msg[0], REQ_TYPE_OTA_STATUS, "OTA status opcode");
+    msg[0] = OTA_ERR_NO_SESSION;
+    CHECK_EQ(hal_ble_send_frame(msg, 1), 1, "OTA status reply");
+    CHECK_EQ(ota_notifications, 1, "one notification on HCI");
+    hal_ble_stop();
+    CHECK(!g_s3_ble_running && !g_s3_coex_phase && !g_s3_coex_shared &&
+          !g_s3_hci_conn_valid && !(TIMER0 >> 31), "stop returns radio to solo");
+    CHECK_EQ(hal_wifi_tx_raw(pm, sizeof(pm)), 0, "solo PM=1 after OTA");
+    TXQ0 = DONE = 0;
+    complete_in_us = 125;
+    completion_pmd = 0x00ce0000u;
+    CHECK_EQ(hal_wifi_tx_wait_ack(8000), 1, "solo PS ACK after OTA");
+    CHECK_EQ(g_s3_tx_cw[0], 15, "clean CW after OTA");
+    CHECK_EQ(g_s3_tx_pend_cnt, 0, "no leaked TX");
+    t_pass("S3 Repeater solo PS, OTA BLE lifecycle, TX preemption and return to PS");
 }
 
 u32 test_rfpll_busy;
@@ -1923,6 +2063,7 @@ void test_main(void) {
 #endif
     test_radio_init();
     test_solo();
+    test_repeater_ota();
     sys_exit(0);
 }
 #endif

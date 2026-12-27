@@ -3951,7 +3951,9 @@ rx_poll:;
         i32 (*wait_ack)(u32) = (i32 (*)(u32))mc_weak_ptr(hal_wifi_tx_wait_ack);
         if (wait_ack) {
             if (wait_ack(8000u) <= 0) {
-                /* AP did not ACK Null(PM=1): stay awake to avoid AP disconnect-timeout eviction */
+                /* The AP may have received PM=1 even if its ACK was lost.
+                 * Explicitly leave buffering before holding the radio awake. */
+                (void)wrt_send_null(0u);
                 wrt_ps_hold_awake(now_ms, 200u);
                 return 0;
             }

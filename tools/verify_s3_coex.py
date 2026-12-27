@@ -52,7 +52,7 @@ def timer_object(path, work):
 
 def build(work, rom, sweep):
     sources = [ROOT / s for s in ("arch/xtensa/core/xt_div.S", "tests/crt0_xtensa.S",
-                                  "tests/test_runtime.c", "src/app/app_common.c",
+                                  "tests/test_runtime.c", "src/app/app_common.c", "src/ble/att.c",
                                   "tests/coex_xtensa_wrap.S", "tests/test_coex_xtensa.c")]
     sources.extend(sorted((ROOT / "src/runtime").glob("*.c")))
     flags = ["COEX_ROM_ELF=1"] if rom else []

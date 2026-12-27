@@ -304,7 +304,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
         ]
         if arch == "xtensa":
             arch_suites.append(("coex", "xtensa-coex", arch, [
-                *xt_div, *crt, "src/app/app_common.c",
+                *xt_div, *crt, "src/app/app_common.c", "src/ble/att.c",
                 "tests/coex_xtensa_wrap.S", "tests/test_coex_xtensa.c",
             ]))
         if arch == "arm":

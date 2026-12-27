@@ -331,6 +331,7 @@ static u32 g_mock_bssid_sets   = 0;
 static u32 g_mock_bssid_clrs   = 0;
 static i32 g_mock_init_rc      = 0;
 static i32 g_mock_tx_ack_rc    = 1;
+static u32 g_reject_sleep_null, g_ack_waits;
 static u32 g_mock_ch           = 1;
 static u32 g_mock_tx_rate      = 0;
 static i32 g_mock_rssi         = -50;
@@ -356,8 +357,9 @@ void hal_wifi_recover(void) { g_mock_recover_cnt++; }
 void hal_wifi_deinit(void)  { g_mock_deinit_cnt++; }
 void hal_wifi_rf_sleep(void) { g_mock_rf_sleep_cnt++; }
 void hal_wifi_rf_wake(u32 ch) { (void)ch; g_mock_rf_wake_cnt++; }
-i32  hal_wifi_tx_wait_ack(u32 timeout_us) { (void)timeout_us; return g_mock_tx_ack_rc; }
+i32  hal_wifi_tx_wait_ack(u32 timeout_us) { (void)timeout_us; g_ack_waits++; return g_mock_tx_ack_rc; }
 i32  hal_wifi_tx_raw(const u8 *frame, u32 len) {
+    if (g_reject_sleep_null && len == 24u && frame[0] == 0x48u && frame[1] == 0x11u) return -1;
     if (len <= sizeof(g_hal_tx_buf)) {
         memcpy(g_hal_tx_buf, frame, len);
         g_hal_tx_len = len;
@@ -2818,9 +2820,23 @@ static void test_wifi_liveness_regressions(void) {
         mc_wifi_rt_set_ps(1u, t);
         g_hal_rx_len = 0;
 
-        /* NACK on Null(PM=1) MUST abort sleep! */
+        g_reject_sleep_null = 1u;
+        g_ack_waits = 0u;
+        mc_wifi_rt_poll(t + 200u);
+        CHECK_EQ(g_ack_waits, 0u, "PS: no wait on unrelated TX when PM=1 refused");
+        CHECK_EQ(g_mock_rf_sleep_cnt, 0u, "PS: busy TXQ0 prevents sleep");
+        g_reject_sleep_null = 0u;
+        t += 250u;
+        g_hal_tx_qn = 0u;
+        /* Missing ACK must abort sleep, even if the AP accepted PM=1. */
         g_mock_tx_ack_rc = 0;
         mc_wifi_rt_poll(t + 200u);
+        CHECK_EQ(g_ack_waits, 1u, "PS: one wait for the direct PM=1");
+        CHECK_EQ(g_hal_tx_qn, 2u, "PS: compensate missing ACK once");
+        CHECK_EQ(rd_le16(g_hal_tx_q[0]), 0x1148u, "PS: enter buffering");
+        CHECK_EQ(rd_le16(g_hal_tx_q[1]), 0x0148u, "PS: cancel buffering");
+        mc_wifi_rt_poll(t + 350u);
+        CHECK_EQ(g_ack_waits, 1u, "PS: hold awake after ambiguous ACK");
         CHECK_EQ(g_mock_rf_sleep_cnt, 0u, "PS: Null(PM=1) NACK aborts rf_sleep");
         CHECK_EQ(mc_wifi_rt_is_awake(), 1u, "PS: stays awake after Null(PM=1) NACK");
 

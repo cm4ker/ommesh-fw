@@ -21,6 +21,26 @@ g_xt_irq_event: .space 4
 #endif
     .endm
     .macro coex_movi dst, val:vararg
+    /* Boot the real controller state machine without installing the
+     * silicon-only ROM callbacks. A scratch area absorbs table stores. */
+    .set boot_target, 0
+    .irp addr, ROM_R_OSI_FUNCS_P, ROM_R_PLF_FUNCS_P, ROM_R_MOD_FUNCS_P, ROM_R_IP_FUNCS_P, ROM_R_HLI_FUNCS_P, ROM_BT_LOG_LEVEL, ROM_CO_DEF_BDADDR, ROM_SDK_CFG_PRIV_OPTS, ROM_BTDM_ENV_P
+    .ifc "\val","\addr"
+    .set boot_target, 1
+    .endif
+    .endr
+    .irp ptr, g_s3_osi_funcs, g_s3_plf_funcs, g_s3_modules_funcs, g_s3_ip_funcs
+    .ifc "\val","\ptr"
+    .set boot_target, 2
+    .endif
+    .endr
+    .if boot_target == 1
+    movi    \dst, test_boot_scratch
+    .exitm
+    .elseif boot_target == 2
+    movi    \dst, 0
+    .exitm
+    .endif
     .ifc "\val","ROM_S3_COEX_TIMER_SET"
     coex_timer \dst, \val, test_timer_set
     .exitm
@@ -39,8 +59,12 @@ g_xt_irq_event: .space 4
     .exitm
     .endif
     .endif
+    .ifc "\val","ROM_S3_ETS_DELAY_US"
+    movi    \dst, test_tx_delay
+    .exitm
+    .endif
     .set mock_rom, 0
-    .irp rom, ROM_S3_ETS_DELAY_US, ROM_S3_SET_CHAN_REG, hal_wifi_rf_wake
+    .irp rom, ROM_S3_SET_CHAN_REG, hal_wifi_rf_wake, ROM_BT_DATA_INIT, ROM_SDK_CFG_SET_OPTS, ROM_SDK_CFG_SET_HL_DER, ROM_BLE_UTIL_BUF_ENV_INIT
     .ifc "\val","\rom"
     .set mock_rom, 1
     .endif
@@ -80,8 +104,41 @@ test_rwble_stamp:
     mov     a7, a3
     S3_RWBLE_STAMP
     retw.n
+    .macro coex_call target
+    .set boot_stub, 0
+    .irp hook, hal_wifi_read_mac, s3_bt_power_clocks_init, s3_lld_env_init, s3_llm_env_init, s3_emi_em_base_init, s3_hci_tl_env_init, s3_intc_init, s3_rwip_init, s3_intc_enable, mc_ble_bond_store, s3_ble_ctrl_stop_adv
+    .ifc "\target","\hook"
+    .set boot_stub, 1
+    .endif
+    .endr
+    .if boot_stub
+    call8   coex_rom_noop
+    .exitm
+    .endif
+    .ifc "\target","s3_osi_rand"
+    movi    a10, 1
+    .exitm
+    .endif
+    .ifc "\target","s3_ble_ctrl_start_adv"
+    call8   test_start_adv
+    .exitm
+    .endif
+    .ifc "\target","s3_ble_ctrl_send_hci"
+    call8   test_send_hci
+    .exitm
+    .endif
+    call8   \target
+    .endm
+#define call8 coex_call
 #include "../arch/xtensa/hal/ble/ble_s3_rom_init.inc"
 #include "../arch/xtensa/hal/ble/ble_s3_hci.inc"
+#undef call8
+    .globl _s3_rxq_push
+    .globl g_s3_ble_host
+    .globl g_s3_ble_is_ota
+    .globl g_s3_coex_shared
+    .globl g_s3_hci_conn_handle
+    .globl g_s3_hci_encrypted
 /* The independent busy input models a hop beginning just after
  * _s3_et_is_active checked the actual RFPLL register. */
 #define S3_RFPLL_CTRL  0x6000E0C4
