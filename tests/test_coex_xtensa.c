@@ -10,7 +10,8 @@ extern void s3_ble_ctrl_stop(void);
 extern void s3_coex_force_bt(void);
 extern void s3_coex_prepare_flash(void);
 extern u32 s3_coex_wifi_allowed(u32 duration_ms);
-extern u32 g_s3_coex_grants[4], g_s3_tdm_p0_grace, g_s3_short_us;
+extern u32 g_s3_coex_grants[4], g_s3_tdm_p0_grace;
+extern u16 g_s3_short_us, g_s3_short_hint;
 extern i32 hal_wifi_tx_raw(const u8 *frame, u32 len);
 extern void hal_wifi_set_tx_rate(u32 rate);
 extern void hal_wifi_set_channel(u32 channel);
@@ -1136,7 +1137,7 @@ static void test_late_ofdm(void) {
     /* A proposed 875 us during a live BLE event must not replace
      * the previous, committed budget used by the TX encoder. */
     now += 10;
-    g_s3_short_us = 367;
+    g_s3_short_hint = g_s3_short_us = 367;
     g_s3_tdm_irq_ms = now-2;
     g_s3_tdm_sample_ms = now-1;
     g_s3_tdm_irq_seen = ++g_xt_irq_rwble;
@@ -1147,6 +1148,7 @@ static void test_late_ofdm(void) {
     g_s3_em_et[4] = 8;
     s3_ble_ctrl_poll();
     CHECK_EQ(g_s3_short_us,367,"ET rejects tentative budget");
+    CHECK_EQ(g_s3_short_hint,367,"ET preserves confirmed hint");
     CHECK(g_s3_coex_phase && !(TXQ0&TX_BUSY) && !depth,"no launch on live ET");
     g_s3_em_et[4] = 0;
     for (u32 step=0; step<56; ++step) {
@@ -1164,6 +1166,7 @@ static void test_late_ofdm(void) {
          * At 600us the next head retires on its twelfth cancellation. */
         u32 elapsed = n<=2 ? 2125 : n<=42 ? 1901 : 1900;
         g_xt_irq_rwble_us = CLOCK-(n==0 ? 2147 : elapsed);
+        REG(0x6003507Cu) = 0xfff0fff0u | (n & 15u);
         s3_ble_ctrl_poll();
         if (!n) {
             CHECK(g_s3_coex_phase && !(TXQ0&TX_BUSY),"refuse outside late guard");
@@ -1181,6 +1184,8 @@ static void test_late_ofdm(void) {
         }
         u32 budget=n<=2?375:n<=42?599:600;
         CHECK_EQ(TIMER0&0xffffff,budget,"measured setup, exact remainder");
+        CHECK_EQ(g_s3_short_hint,budget,"hint tracks actual enabled budget");
+        CHECK_EQ(REG(0x60033D04u),0x820000ffu|((n&15u)<<12),"all 16 EDCA draws with PTI, AIFS and timeout");
         CHECK_EQ(PLCP1,0xc618,"1556+4 at 54 Mbps");
         CHECK_EQ(TXQ0&TX_BUSY,TX_BUSY,"late armed");
         CHECK_EQ(g_s3_tx_pend_cnt,n<=2?3:n<=42?2:1,"head reserved until release");
@@ -1221,6 +1226,7 @@ static void test_late_ofdm(void) {
         s3_ble_ctrl_stop();
         CHECK(!depth && !g_s3_ble_running && !(TIMER0>>31) && !(TXQ0&TX_BUSY),"stop releases radio");
         CHECK_EQ(g_s3_tx_pend_cnt,busy,"retire completed DMA only");
+        CHECK_EQ(g_s3_short_hint,0,"stop clears stale pressure");
         s3_wifi_flush_pending_tx();
         CHECK(!g_s3_tx_pend_cnt,"no stranded head after stop");
         CHECK_EQ(!!(TXQ0&TX_BUSY),busy,"ordinary retry after stop");
@@ -1350,7 +1356,9 @@ static void test_timer_rejection(void) {
         u32 count = g_s3_coex_grants[0];
         u32 t = now;
         g_s3_coex_grants[3] = 0; /* simulate a reboot for each fault */
+        g_s3_short_hint=375;
         poll(t + 25, 0);
+        CHECK_EQ(g_s3_short_hint,0,"bad TIMER0 readback invalidates hint");
         CHECK_EQ(g_s3_coex_grants[3], 1, "sticky fallback on bad readback");
         poll(t + 53, 1);
         poll(t + 78, 1);

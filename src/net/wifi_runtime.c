@@ -450,8 +450,12 @@ static u32 wrt_pair_link(u32 len, u32 extra) {
     /* The FIFO reports sustained backlog on a short link. Extra
      * fragments are useful only for slow acknowledgements at 48M.
      * At 40+2us setup, 648/552/<=436 leave 4/5/6 long CW slots. */
-    if (link > 1u && mc_wifi_slow_ack48(&g_wifi_mac))
-        return link == 2u && len > 1480u ? 3u : 2u;
+    if (link > 1u && mc_wifi_slow_ack48(&g_wifi_mac)) {
+        if (len <= 1480u || link == 3u) return 2u;
+        /* A long first MPDU of a pair is already competing for a
+         * narrow window. Balance the next triple for five slots each. */
+        return link == 4u ? (3u | MC_WIFI_BALANCED) : 3u;
+    }
     return len > 1200u ? 2u : 0u;
 }
 
@@ -468,15 +472,16 @@ u32 mc_wifi_rt_open_pair(const u8 *f, u32 len, u8 *dst) {
         if (f[10+i] != g_wifi_mac.mac[i]) return 0;
     u32 parts = wrt_pair_link(len, 24u);
     if (!parts) return 0u;
-    if (parts == 3u) {
-        u8 *mid = dst + MC_WIFI_MID_OFF;
-        u8 *last = dst + MC_WIFI_LAST_OFF;
-        u32 skip = MC_WIFI_FIRST + MC_WIFI_MIDDLE - 24u;
-        memcpy(dst, f, MC_WIFI_FIRST);
-        memcpy(mid, f, 24u);
-        memcpy(mid + 24u, f + MC_WIFI_FIRST, MC_WIFI_MIDDLE - 24u);
-        memcpy(last, f, 24u);
-        memcpy(last + 24u, f + skip, len - skip);
+    if (parts != 2u) {
+        u32 shift = parts & MC_WIFI_BALANCED ? MC_WIFI_SHIFT : 0u;
+        u8 *mid = dst + (MC_WIFI_MID_OFF - shift);
+        u8 *last = dst + (MC_WIFI_LAST_OFF - shift);
+        u32 first = MC_WIFI_FIRST - shift;
+        u32 skip = first + MC_WIFI_MIDDLE - 24u;
+        for (u32 i = 0; i < first; i++) dst[i] = f[i];
+        for (u32 i = 0; i < 24u; i++) mid[i] = last[i] = f[i];
+        for (u32 i = first; i < skip; i++) mid[24u+i-first] = f[i];
+        for (u32 i = skip; i < len; i++) last[24u+i-skip] = f[i];
         dst[1] |= 4u;
         mid[1] |= 4u;
         mid[22] |= 1u;
@@ -484,7 +489,7 @@ u32 mc_wifi_rt_open_pair(const u8 *f, u32 len, u8 *dst) {
         dst[2] = mid[2] = last[2] = 60u;
         dst[3] = mid[3] = last[3] = 0u;
         mc_wr_le16(last - 2u, (u16)(len - skip + 24u));
-        return (len + 48u) | MC_WIFI_TRIPLE;
+        return (len + 48u) | MC_WIFI_TRIPLE | (parts & MC_WIFI_BALANCED);
     }
     u32 first = (len + 25u) >> 1;
     u32 limit = mc_wifi_pair_cap(&g_wifi_mac, len + 24u);

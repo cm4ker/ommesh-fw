@@ -1493,6 +1493,7 @@ s3_ble_ctrl_start:
     movi    a4, g_s3_tdm_irq_seen;                 s32i a5, a4, 0
     movi    a4, g_s3_tdm_irq_ms;                   s32i a5, a4, 0
     movi    a4, g_s3_tdm_observed_ms;              s32i a5, a4, 0
+    movi    a4, g_s3_short_hint;                   s16i a5, a4, 0
     movi    a4, g_s3_tdm_cadence;                  s32i a5, a4, 0
     movi    a4, g_s3_tdm_p0_len;                   s32i a5, a4, 0
     movi    a4, g_s3_coex_shared;                  s32i a5, a4, 0
@@ -1530,6 +1531,7 @@ s3_ble_ctrl_stop:
 3:  call8   s3_intc_disable
     call8   s3_rwble_hw_disable
     movi    a4, g_s3_ble_running;    movi a5, 0; s32i a5, a4, 0
+    movi    a4, g_s3_short_hint;                 s16i a5, a4, 0
     call8   _s3_coex_drop_rx
     movi    a4, g_s3_ble_adv_active;             s32i a5, a4, 0
     movi    a4, g_s3_coex_phase;                 s32i a5, a4, 0
@@ -2403,12 +2405,11 @@ s3_ble_ctrl_poll:
     addi    a9, a9, 1
     s32i    a9, a8, 0
 .Ltdm_commit_p0:
-    /* Ordinary grants use 2..36 ms. Publish the distinct 354..1000 us
-     * request only here. A tentative poll during a live BLE event must
-     * not replace the previous short budget used for fragmentation. */
+    /* Ordinary grants use 2..36 ms. Preserve the 354..1000 us request
+     * for TIMER0. The fragmentation hint waits for successful enable. */
     bltui   a2, 64, 9f
     movi    a8, g_s3_short_us
-    s32i    a2, a8, 0
+    s16i    a2, a8, 0
     movi    a2, 1
 9:  /* A failed tune remains pending. Retry only on a fresh grant. */
     movi    a8, g_s3_wifi_ch_pend

@@ -632,7 +632,12 @@ static void test_wifi_pair(const u8 *sta, const u8 *ap) {
     CHECK_MEM(pair, guard, sizeof(pair), "no partial output"); \
 } while (0)
     REJECT_TRIPLE(1522, 1664, 3);
+    REJECT_TRIPLE(1522, 1664, 0x2003);
     pn[0] = 0xfc;
+    REJECT_TRIPLE(1446, 1664, 0x2003);
+    REJECT_TRIPLE(1522, 1663, 0x2003);
+    REJECT_TRIPLE(1522, 1664, 0x2002);
+    REJECT_TRIPLE(1522, 1664, 0x6003);
     REJECT_TRIPLE(1446, 1664, 3);
     REJECT_TRIPLE(1522, 1663, 3);
     REJECT_TRIPLE(1522, 1664, 1);
@@ -646,31 +651,34 @@ static void test_wifi_pair(const u8 *sta, const u8 *ap) {
 #undef REJECT_TRIPLE
     CHECK_EQ(mc_wifi_wrap_fragments(state, eth, 1522, out, 1664, 3), 0x4000u|1636, "last three PNs");
     CHECK_EQ(pn[0], 255, "final PN");
-    memset(pn, 0, 6);
-    wr_le16(state + WIFI_OFF_SEQ, 4095);
-    for (u32 n = 1481; n <= 1556; n++) {
-        const u32 offset[] = {0, 656, 1216};
-        const u32 sizes[] = {648, 552, n - 1120};
-        u32 pos = 0;
-        memcpy(pair, guard, sizeof(pair));
-        CHECK_EQ(mc_wifi_wrap_fragments(state, eth, n-34, out, 1664, 3),
-                 0x4000u | (n + 80u), "tagged triple");
-        CHECK_EQ(rd_le16(out+1214), sizes[2], "stored last length");
-        for (u32 j = 0; j < 3; j++) {
-            u8 *h = out + offset[j];
-            CHECK_EQ(h[1], j == 2 ? 0x41 : 0x45, "More Fragments");
-            CHECK_EQ(rd_le16(h+22), (((4095+n-1481)&4095)<<4)|j, "one SN with wrap");
-            CHECK_EQ(rd_le16(h+24), 1+3*(n-1481)+j, "consecutive CCMP PNs");
-            CHECK_MEM(h+sizes[j], guard, 4, "separate FCS");
-            h[1] |= 8u;
-            CHECK_EQ(mc_ccmp_decrypt(tk, h, h+24, sizes[j]-24, plain+pos), sizes[j]-40, "AP decrypts retry");
-            pos += sizes[j]-40;
+    for (u32 balanced = 0; balanced <= 1; balanced++) {
+        memset(pn, 0, 6);
+        wr_le16(state + WIFI_OFF_SEQ, 4095);
+        for (u32 n = 1481; n <= 1556; n++) {
+            u32 shift = balanced ? 96u : 0u;
+            const u32 offset[] = {0, 656-shift, 1216-shift};
+            const u32 sizes[] = {648-shift, 552, n - 1120+shift};
+            u32 pos = 0;
+            memcpy(pair, guard, sizeof(pair));
+            CHECK_EQ(mc_wifi_wrap_fragments(state, eth, n-34, out, 1664, 3u | (balanced<<13)),
+                     0x4000u | (balanced<<13) | (n + 80u), "tagged triple");
+            CHECK_EQ(rd_le16(out+offset[2]-2), sizes[2], "stored last length");
+            for (u32 j = 0; j < 3; j++) {
+                u8 *h = out + offset[j];
+                CHECK_EQ(h[1], j == 2 ? 0x41 : 0x45, "More Fragments");
+                CHECK_EQ(rd_le16(h+22), (((4095+n-1481)&4095)<<4)|j, "one SN with wrap");
+                CHECK_EQ(rd_le16(h+24), 1+3*(n-1481)+j, "consecutive CCMP PNs");
+                CHECK_MEM(h+sizes[j], guard, 4, "separate FCS");
+                h[1] |= 8u;
+                CHECK_EQ(mc_ccmp_decrypt(tk, h, h+24, sizes[j]-24, plain+pos), sizes[j]-40, "AP decrypts retry");
+                pos += sizes[j]-40;
+            }
+            CHECK_EQ(pos, n-40, "one LLC/SNAP");
+            CHECK_MEM(plain, llc, 6, "LLC prefix");
+            CHECK_MEM(plain+6, eth+12, n-46, "triple reassembly");
+            CHECK_MEM(pair, guard, 4, "triple prefix");
+            CHECK_MEM(out+1664, guard, 4, "triple end");
         }
-        CHECK_EQ(pos, n-40, "one LLC/SNAP");
-        CHECK_MEM(plain, llc, 6, "LLC prefix");
-        CHECK_MEM(plain+6, eth+12, n-46, "triple reassembly");
-        CHECK_MEM(pair, guard, 4, "triple prefix");
-        CHECK_MEM(out+1664, guard, 4, "triple end");
     }
     t_pass("STA three-part CCMP, complete length range, PN exhaustion and wrap");
 }

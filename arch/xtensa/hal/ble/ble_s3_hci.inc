@@ -25,6 +25,7 @@
     .weak g_comp_ble_name
     .weak g_esp_sim_flash_ptr
     .weak g_s3_coex_phase
+    .weak g_s3_short_hint
     .weak g_s3_coex_last_us
     .weak g_s3_coex_sw_ms
     .weak g_s3_coex_sw_info
@@ -959,7 +960,10 @@ s3_hci_on_rx_from_ctrl:
     movi    a4, 0
     movi    a5, g_s3_llc_enc_state;   s32i a4, a5, 0
     movi    a5, g_s3_supervision_ms;  s32i a4, a5, 0
-    movi    a5, g_s3_tdm_cadence;     s32i a4, a5, 0
+    movi    a5, g_s3_short_hint
+    beqz    a5, 8f
+    s16i    a4, a5, 0
+8:  movi    a5, g_s3_tdm_cadence;     s32i a4, a5, 0
     movi    a5, g_s3_conn_intv_ms;    s32i a4, a5, 0
     movi    a5, g_s3_ble_adv_active;  s32i a4, a5, 0
     movi    a5, g_s3_hci_conn_valid;  s32i a4, a5, 0
@@ -1564,7 +1568,10 @@ _s3_conn_intv:
     movi    a5, g_s3_tdm_cadence
     movi    a6, 0
     s32i    a6, a5, 0
-    movi    a5, g_s3_conn_intv_ms
+    movi    a5, g_s3_short_hint
+    beqz    a5, 8f
+    s16i    a6, a5, 0
+8:  movi    a5, g_s3_conn_intv_ms
     s32i    a4, a5, 0
     retw.n
 

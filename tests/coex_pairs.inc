@@ -1,6 +1,7 @@
 /* Exercise both ownership paths. The actual CCMP encoder is in test_wifi.
  * This standalone guest injects its output format and TX status registers. */
 extern i32 s3_wifi_tx_pair(const u8 *, u32);
+extern u32 s3_wifi_pair_needed(void);
 extern u32 g_s3_tx_pend_head, g_s3_tx_pend_len[28];
 extern u32 s3_wifi_short_pending(u32, u32 *);
 extern void s3_wifi_short_done(u32);
@@ -61,6 +62,7 @@ static void test_pair_status(void) {
         CHECK_EQ(g_s3_tx_pend_tail,1,"pair retired together");
         s3_wifi_flush_pending_tx();
         CHECK_EQ(PLCP1&4095,816,"successor can run");
+        CHECK_EQ(REG(0x60033D04u),0x8200f0ffu,"Wi-Fi alone retains ordinary EDCA");
         CHECK(!g_s3_tx_pend_cnt,"drained at stop");
         TXQ0=0;
         g_s3_ble_running=g_s3_coex_phase=1;
@@ -119,6 +121,32 @@ static void test_pair_status(void) {
     }
     CHECK(!g_s3_tx_pend_cnt && g_s3_tx_pend_tail==1,"only the last ACK releases cells");
     t_pass("S3 three-part DMA, wrap, malformed length and independent retries");
+
+    g_s3_short_hint=375;
+    g_s3_tx_pend_cnt=6;
+    for (u32 bytes=689; bytes<=690; ++bytes)
+        for (u32 tag=0; tag<8; ++tag) {
+            g_s3_tx_pend_len[1]=bytes|((tag&3u)<<21)|((tag&4u)<<12);
+            CHECK_EQ(s3_wifi_pair_needed(),(tag==1 && bytes==690)?4:2,"balance behind long first half only");
+        }
+    g_s3_tx_pend_cnt=0;
+    g_s3_tx_pend_head=g_s3_tx_pend_tail=27;
+    pair[1118]=0x13; pair[1119]=2;
+    CHECK(s3_wifi_tx_pair(pair,0x6000u|1636)<0,"reject wrong balanced suffix");
+    CHECK(s3_wifi_tx_pair(pair,0x2000u|1636)<0,"balance bit requires triple");
+    CHECK(s3_wifi_tx_pair(pair,0xe000u|1636)<0,"reject external allocation bit");
+    CHECK(!g_s3_tx_pend_cnt && g_s3_tx_pend_head==27,"no partial publication");
+    pair[1118]=0x14;
+    CHECK_EQ(s3_wifi_tx_pair(pair,0x6000u|1636),0,"admit balanced triple");
+    for(u32 j=0;j<3;j++) {
+        u32 *meta=&g_s3_tx_pend_len[27];
+        CHECK_EQ(*meta&0xe000u,0xe000u,"preserve layout flags");
+        CHECK_EQ(*meta&0x1fffu,j==2?532:552,"current balanced MPDU length");
+        *meta|=0x80000000u;
+        s3_wifi_short_done(0);
+    }
+    CHECK(!g_s3_tx_pend_cnt && g_s3_tx_pend_tail==1,"balanced triple retires both cells");
+    t_pass("S3 balanced triple threshold, flags, lengths and wrap");
 
     /* Pre-existing ineligible MPDU at a link change must not pin all
      * later traffic forever. Include a wrapping COEX clock. */

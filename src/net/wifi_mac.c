@@ -569,13 +569,14 @@ u32 mc_wifi_wrap_fragments(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out
         !memcmp(st->bssid, zero, 6u) || !memcmp(eth, zero, 6u) ||
         mc_rd_be16(eth + 12u) == ETHERTYPE_EAPOL) return 0u;
 
-    if (parts != 2u && (parts != 3u || eth_len <= 1480u - 34u || !mc_wifi_slow_ack48(st)))
+    if (parts != 2u && ((parts & ~MC_WIFI_BALANCED) != 3u ||
+        eth_len <= 1480u - 34u || !mc_wifi_slow_ack48(st)))
         return 0u;
     /* Reserve every PN before committing the sequence or writing the
      * destination. An exhausted third PN must not consume the first two. */
     u8 pn0[6], pn1[6];
     if (!wmac_next_pn(pn0, st->tx_pn) || !wmac_next_pn(pn1, pn0) ||
-        (parts == 3u && !wmac_next_pn(st->tx_pn, pn1))) return 0u;
+        (parts != 2u && !wmac_next_pn(st->tx_pn, pn1))) return 0u;
     if (parts == 2u) memcpy(st->tx_pn, pn1, 6u);
     wmac_data_header(st, eth, out);
     out[1] |= (u8)WLAN_FC1_PROTECTED;
@@ -585,22 +586,23 @@ u32 mc_wifi_wrap_fragments(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out
     u32 limit = mc_wifi_pair_cap(st, bytes + 80u) - 40u;
     if (first > limit) first = limit;
     u8 *second = out + mc_wifi_pair_offset(bytes + 80u);
-    if (parts == 3u) {
-        first = MC_WIFI_FIRST - 40u;
-        second = out + MC_WIFI_MID_OFF;
-        u8 *last = out + MC_WIFI_LAST_OFF;
+    if (parts != 2u) {
+        u32 shift = parts & MC_WIFI_BALANCED ? MC_WIFI_SHIFT : 0u;
+        first = MC_WIFI_FIRST - 40u - shift;
+        second = out + (MC_WIFI_MID_OFF - shift);
+        u8 *last = out + (MC_WIFI_LAST_OFF - shift);
         u32 skip = first + MC_WIFI_MIDDLE - 40u;
-        memcpy(last, out, 24u);
+        for (u32 i = 0; i < 24u; i++) last[i] = out[i];
         last[22] |= 2u;
         mc_wr_le16(last - 2u, (u16)(bytes - skip + 40u));
         mc_ccmp_encrypt(st->ptk + 32u, last, st->tx_pn, eth + skip + 6u, bytes - skip, last + 24u);
     } else {
         mc_wr_le16(second - 2u, (u16)(first + 40u));
     }
-    memcpy(second, out, 24u);
+    for (u32 i = 0; i < 24u; i++) second[i] = out[i];
     out[1] |= 4u;
     second[22] |= 1u;
-    if (parts == 3u) second[1] |= 4u;
+    if (parts != 2u) second[1] |= 4u;
     /* CCMP authenticates the plaintext before the forward CTR pass.
      * Stage it at the exact ciphertext destination, with no stack copy. */
     u8 *pt = out + 32u;
@@ -608,8 +610,9 @@ u32 mc_wifi_wrap_fragments(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out
     memcpy(pt + 6u, eth + 12u, first - 6u);
     mc_ccmp_encrypt(st->ptk + 32u, out, pn0, pt, first, out + 24u);
     mc_ccmp_encrypt(st->ptk + 32u, second, pn1, eth + first + 6u,
-                    parts == 3u ? MC_WIFI_MIDDLE - 40u : bytes - first, second + 24u);
-    return parts == 3u ? (bytes + 120u) | MC_WIFI_TRIPLE : bytes + 80u;
+                    parts != 2u ? MC_WIFI_MIDDLE - 40u : bytes - first, second + 24u);
+    return parts != 2u ? (bytes + 120u) | MC_WIFI_TRIPLE | (parts & MC_WIFI_BALANCED)
+                       : bytes + 80u;
 }
 
 u32 mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211, u32 cap) {

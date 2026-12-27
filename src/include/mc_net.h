@@ -230,6 +230,10 @@ static inline u32 mc_wifi_pair_offset(u32 total) {
  * and keep the last length immediately before its header. Each offset
  * includes a private FCS gap. Keep in sync with wifi_s3.S. */
 #define MC_WIFI_TRIPLE 0x4000u
+/* A balanced triple moves both later headers 96 bytes earlier.
+ * This flag may accompany a three-part request or its tagged total. */
+#define MC_WIFI_BALANCED 0x2000u
+#define MC_WIFI_SHIFT 96u
 #define MC_WIFI_FIRST 648u
 #define MC_WIFI_MIDDLE 552u
 #define MC_WIFI_MID_OFF 656u

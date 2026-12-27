@@ -18,7 +18,12 @@
     .globl g_s3_coex_grants
 g_s3_coex_grants:       .space 16   /* granted, elevated, beacon, sticky HW failure */
     .globl g_s3_short_us
-g_s3_short_us:          .space 4    /* actual TIMER0 duration for a one-tick grant */
+/* Neither duration exceeds 1000 us. Keep the active timer and the
+ * last confirmed fragmentation hint independent in the same word.
+ * A new connection can discard the hint without changing handback. */
+g_s3_short_us:          .space 2
+    .globl g_s3_short_hint
+g_s3_short_hint:        .space 2
     .globl g_s3_tdm_p0_grace
 g_s3_tdm_p0_grace:      .space 4    /* 0 = drain within grant, else extra wait in ms */
 
@@ -82,7 +87,7 @@ _s3_coex_grant:
     mull    a6, a2, a6
     bnei    a2, 1, 3f
     movi    a6, g_s3_short_us
-    l32i    a6, a6, 0
+    l16ui   a6, a6, 0
 3:  movi    a8, ROM_S3_COEX_TIMER_SET
     movi    a10, 0                         /* timer */
     movi    a11, 1                         /* Wi-Fi */
@@ -125,7 +130,7 @@ _s3_coex_grant:
     and     a7, a7, a8
     bne     a7, a6, .Lgrant_fail
     movi    a7, g_s3_short_us
-    s32i    a10, a7, 0
+    s16i    a10, a7, 0
     j       1f
 2:  call8   _s3_coex_left_us
     extui   a7, a6, 0, 16               /* duration <= 36000us */
@@ -151,6 +156,13 @@ _s3_coex_grant:
     memw
     l32i    a7, a5, 0
     bgez    a7, .Lgrant_fail
+    /* Only the enabled TIMER0 can replace the last usable hint.
+     * A normal (multi-ms) grant clears any pressure indication. */
+    movi    a6, 0
+    bnei    a2, 1, 2f
+    extui   a6, a7, 0, 16
+2:  movi    a7, g_s3_short_hint
+    s16i    a6, a7, 0
     l32i    a6, a4, 0
     addi    a6, a6, 1
     s32i    a6, a4, 0
@@ -166,6 +178,9 @@ _s3_coex_grant:
 .Lgrant_done:
     retw.n
 .Lgrant_fail:
+    movi    a6, g_s3_short_hint
+    movi    a7, 0
+    s16i    a7, a6, 0
     movi    a8, ROM_S3_COEX_TIMER_DISABLE
     movi    a10, 0
     callx8  a8
@@ -252,7 +267,7 @@ _s3_short_on_time:
     mov     a10, a2
     call8   _s3_coex_left_us
     movi    a4, g_s3_short_us
-    l32i    a4, a4, 0
+    l16ui   a4, a4, 0
     movi    a5, 1000
     bne     a4, a5, 1f
     movi    a4, 1250
@@ -283,7 +298,7 @@ _s3_short_age:
     slli    a5, a5, 8
     srli    a5, a5, 8
     movi    a6, g_s3_short_us
-    l32i    a6, a6, 0
+    l16ui   a6, a6, 0
     bne     a5, a6, 1f
     l32i    a4, a4, 4
     movi    a6, 0x60035000
