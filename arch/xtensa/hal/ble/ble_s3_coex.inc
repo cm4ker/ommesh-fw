@@ -234,9 +234,7 @@ _s3_short_plan:
     bltu    a10, a4, 2f
     movi    a4, 992
     min     a2, a10, a4
-1:  movi    a4, g_s3_short_us
-    s32i    a2, a4, 0
-    retw.n
+1:  retw.n                                  /* tentative until ET and IRQ checks pass */
 2:  movi    a2, 0
     retw.n
     .size _s3_short_plan, .-_s3_short_plan

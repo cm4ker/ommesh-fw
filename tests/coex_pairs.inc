@@ -92,6 +92,34 @@ static void test_pair_status(void) {
     }
     t_pass("S3 48M busy handback at 447/448us, WMAC errors and 54M control");
 
+    /* A three-part entry uses the same two cells even across index 27.
+     * Inject the private pre-encrypted format. The final length must be
+     * checked against the tagged total before the first byte is copied. */
+    g_s3_tx_pend_head=g_s3_tx_pend_tail=27;
+    pair[656]=pair[1216]=8;
+    pair[657]=0x45; pair[1217]=0x41;
+    pair[678]=1; pair[1238]=2;
+    pair[1214]=0xad; pair[1215]=1;
+    CHECK(s3_wifi_tx_pair(pair,0x4000u|1628)<0,"mismatched suffix");
+    CHECK(!g_s3_tx_pend_cnt && g_s3_tx_pend_head==27,"atomic rejection");
+    pair[1214]=0xac;
+    CHECK_EQ(s3_wifi_tx_pair(pair,0x4000u|1628),0,"admit wrapped triple");
+    CHECK_EQ(g_s3_tx_pend_head,1,"two cells for three MPDUs");
+    REG(0x60033CB0u)=1;
+    for(u32 j=0;j<3;j++) {
+        u32 *meta=&g_s3_tx_pend_len[27];
+        CHECK_EQ(g_s3_tx_pend_cnt,1,"one logical packet until final ACK");
+        CHECK_EQ(*meta&0x3fffu,j==0?648:j==1?552:428,"current MPDU length");
+        CHECK_EQ((*meta>>21)&3u,j==0?1:j==1?3:2,"continuation and MF tags");
+        *meta|=0x80000000u;
+        s3_wifi_short_done(1);
+        CHECK_EQ((*meta>>24)&63,1,"retry count local to each MPDU");
+        *meta|=0x80000000u;
+        s3_wifi_short_done(0);
+    }
+    CHECK(!g_s3_tx_pend_cnt && g_s3_tx_pend_tail==1,"only the last ACK releases cells");
+    t_pass("S3 three-part DMA, wrap, malformed length and independent retries");
+
     /* Pre-existing ineligible MPDU at a link change must not pin all
      * later traffic forever. Include a wrapping COEX clock. */
     g_s3_tx_pend_head=g_s3_tx_pend_tail=27;

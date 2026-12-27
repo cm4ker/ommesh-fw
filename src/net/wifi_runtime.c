@@ -441,27 +441,18 @@ static i32 wrt_tx_raw(const u8 *frame, u32 len) {
 extern u32 s3_wifi_pair_needed(void) __attribute__((weak));
 extern i32 s3_wifi_tx_pair(const u8 *, u32) __attribute__((weak));
 
-extern u32 g_s3_wifi_queue_stats[] __attribute__((weak));
-extern u32 g_s3_short_us __attribute__((weak));
-
 static u32 wrt_pair_link(u32 len, u32 extra) {
-    /* Under sustained contention, shorten the long tail of retries
-     * only on 48M links with slow ACK. 690 bytes is the first length
-     * needing more than 29 OFDM symbols. Never make a one-cell frame
-     * consume two cells. The previous grant is a fragmentation hint,
-     * never authority to launch or change the next deadline. */
-    if (len <= 1200u) {
-        if (len < 690u || (len <= 828u && len + extra > 820u) ||
-            mc_wifi_pair_cap(&g_wifi_mac) != 792u)
-            return 0u;
-        const u32 *q = (const u32 *)mc_weak_ptr(g_s3_wifi_queue_stats);
-        const u32 *us = (const u32 *)mc_weak_ptr(&g_s3_short_us);
-        if (!q || !us || q[0] < 4u || !*us || *us >= 448u) return 0u;
-    }
     u32 (*need)(void) = (u32 (*)(void))mc_weak_ptr(s3_wifi_pair_needed);
-    return need && need() && mc_wifi_rt_coex_rx() && !g_wifi_rate_lock &&
-           !g_wifi_ofdm_fallback && (g_wifi_mac.ap_supp_rates_hi & 12u) &&
-           wrt_ofdm_tx_supported();
+    if (!need || len < 690u || (len <= 828u && len + extra > 820u)) return 0u;
+    u32 link = need();
+    if (!link || !mc_wifi_rt_coex_rx() || g_wifi_rate_lock || g_wifi_ofdm_fallback ||
+        !(g_wifi_mac.ap_supp_rates_hi & 12u) || !wrt_ofdm_tx_supported()) return 0u;
+    /* The FIFO reports sustained backlog on a short link. Extra
+     * fragments are useful only for slow acknowledgements at 48M.
+     * At 40+2us setup, 648/552/<=436 leave 4/5/6 long CW slots. */
+    if (link > 1u && mc_wifi_slow_ack48(&g_wifi_mac))
+        return link == 2u && len > 1480u ? 3u : 2u;
+    return len > 1200u ? 2u : 0u;
 }
 
 /* Called with a private destination before publishing a queued slot.
@@ -470,13 +461,33 @@ static u32 wrt_pair_link(u32 len, u32 extra) {
 u32 mc_wifi_rt_open_pair(const u8 *f, u32 len, u8 *dst) {
     if (len < 690u || len > 1556u || f[0] != WLAN_FC_TYPE_DATA ||
         f[1] != WLAN_FC1_TODS || (f[22] & 15u) || (f[16] & 1u) ||
-        (g_wifi_mac.flags & WIFI_FLG_PTK_VALID) || !wrt_pair_link(len, 24u) ||
+        (g_wifi_mac.flags & WIFI_FLG_PTK_VALID) ||
         !mc_wifi_rt_short_rate(f, len, 0, 1000, 0))
         return 0;
     for (u32 i = 0; i < 6; i++)
         if (f[10+i] != g_wifi_mac.mac[i]) return 0;
+    u32 parts = wrt_pair_link(len, 24u);
+    if (!parts) return 0u;
+    if (parts == 3u) {
+        u8 *mid = dst + MC_WIFI_MID_OFF;
+        u8 *last = dst + MC_WIFI_LAST_OFF;
+        u32 skip = MC_WIFI_FIRST + MC_WIFI_MIDDLE - 24u;
+        memcpy(dst, f, MC_WIFI_FIRST);
+        memcpy(mid, f, 24u);
+        memcpy(mid + 24u, f + MC_WIFI_FIRST, MC_WIFI_MIDDLE - 24u);
+        memcpy(last, f, 24u);
+        memcpy(last + 24u, f + skip, len - skip);
+        dst[1] |= 4u;
+        mid[1] |= 4u;
+        mid[22] |= 1u;
+        last[22] |= 2u;
+        dst[2] = mid[2] = last[2] = 60u;
+        dst[3] = mid[3] = last[3] = 0u;
+        mc_wr_le16(last - 2u, (u16)(len - skip + 24u));
+        return (len + 48u) | MC_WIFI_TRIPLE;
+    }
     u32 first = (len + 25u) >> 1;
-    u32 limit = mc_wifi_pair_cap(&g_wifi_mac);
+    u32 limit = mc_wifi_pair_cap(&g_wifi_mac, len + 24u);
     if (first > limit) first = limit;
     u8 *second = dst + mc_wifi_pair_offset(len + 24u);
     mc_wr_le16(second - 2u, (u16)first);
@@ -501,12 +512,13 @@ static i32 wrt_wrap_and_tx(const u8 *eth, u32 eth_len) {
                           ? (u8)WIFI_TX_RATE_1M : (u8)WIFI_TX_RATE_6M);
     }
 #if defined(ARCH_XTENSA)
-    if (eth_len >= 656u && eth_len <= 1522u && (g_wifi_mac.flags & WIFI_FLG_PTK_VALID) &&
-        wrt_pair_link(eth_len + 34u, 40u)) {
+    if (eth_len >= 656u && eth_len <= 1522u && (g_wifi_mac.flags & WIFI_FLG_PTK_VALID)) {
+        u32 parts = wrt_pair_link(eth_len + 34u, 40u);
         i32 (*send_pair)(const u8 *, u32) =
             (i32 (*)(const u8 *, u32))mc_weak_ptr(s3_wifi_tx_pair);
-        if (send_pair) {
-            u32 total = mc_wifi_wrap_pair(&g_wifi_mac, eth, eth_len, g_wifi_tx802, sizeof(g_wifi_tx802));
+        if (parts && send_pair) {
+            u32 total = mc_wifi_wrap_fragments(&g_wifi_mac, eth, eth_len, g_wifi_tx802,
+                                               sizeof(g_wifi_tx802), parts);
             if (total) {
                 ++g_wifi_tx_cnt;
                 return send_pair(g_wifi_tx802, total);
@@ -634,14 +646,14 @@ u32 mc_wifi_rt_short_rate(const u8 *frame, u32 len, u32 saved, u32 budget_us, u3
     static const u8 mbps[] = {6, 9, 12, 18, 24, 36, 48, 54};
     static const u8 plcp[] = {11, 15, 10, 14, 9, 13, 8, 12};
     const u8 *ap = g_wifi_mac.bssid;
-    /* Only the private queue can tag the first or second half. Keep
-     * rejecting raw fragments. There is no LLC header in fragment 1. */
+    /* Only private FIFO entries have fragment tags. In a triple
+     * the tag order is 5,7,6 (first, middle, final). */
     u32 part = saved >> 5;
     saved &= 31u;
     if (budget_us < 354u || budget_us > 1000u ||
         !frame || !mc_wifi_rt_coex_rx() || g_wifi_rate_lock || g_wifi_ofdm_fallback ||
         (saved != WIFI_TX_RATE_1M && saved != WIFI_TX_RATE_6M) ||
-        len < 24u || len > 1556u || part > 2u || (frame[4] & 1u) ||
+        len < 24u || len > 1556u || part > 7u || part == 3u || part == 4u || (frame[4] & 1u) ||
         !(frame[4] | frame[5] | frame[6] | frame[7] | frame[8] | frame[9]) ||
         frame[4] != ap[0] || frame[5] != ap[1] || frame[6] != ap[2] ||
         frame[7] != ap[3] || frame[8] != ap[4] || frame[9] != ap[5] ||
@@ -655,10 +667,10 @@ u32 mc_wifi_rt_short_rate(const u8 *frame, u32 len, u32 saved, u32 budget_us, u3
         for (u32 i = 0; i < 6; i++)
             if (frame[10+i] != g_wifi_mac.mac[i] || frame[16+i] != ap[i]) return 0;
     } else if (len < 32u || frame[0] != WLAN_FC_TYPE_DATA ||
-               (frame[1] & 7u) != (part == 1u ? 5u : 1u) ||
-               (frame[22] & 15u) != (part == 2u) ||
+               (frame[1] & 7u) != ((part & 1u) ? 5u : 1u) ||
+               (frame[22] & 15u) != (part == 6u ? 2u : !!(part & 2u)) ||
                (part && (len > 852u || (frame[16] & 1u))) ||
-               (part != 2u && !(frame[1] & WLAN_FC1_PROTECTED) &&
+               (!(part & 2u) && !(frame[1] & WLAN_FC1_PROTECTED) &&
                 frame[30] == 0x88 && frame[31] == 0x8e)) return 0;
     u32 rates = ((u32)g_wifi_mac.ap_supp_rates_lo >> 4) |
                 ((u32)g_wifi_mac.ap_supp_rates_hi << 4);

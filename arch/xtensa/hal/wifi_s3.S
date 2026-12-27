@@ -126,8 +126,8 @@ g_s3_tx_pend_buf:
     .space ((S3_TX_PEND_CNT + 1) * S3_TX_PEND_STRIDE)
 g_s3_tx_pend_len:
     .space (S3_TX_PEND_CNT * 4)     /* 31 in flight, 30 ordinary grant, 29:24 retries,
-                                     * 23 aging, 22 second, 21 first, 20:16 rate,
-                                     * 15 two cells, 14:0 length */
+                                     * 23 aging, 22 continuation, 21 more, 20:16 rate,
+                                     * 15 two cells, 14 triple, 13:0 length */
 g_s3_tx_wait_us:
     .space 4                        /* first offer to the current unpinned head */
 g_s3_tx_pend_head:
@@ -1975,7 +1975,12 @@ hal_wifi_poll_rx:
     .endm
     /* The allocation bit stays fixed when the first MPDU retires. */
     .macro S3_PART_OFFSET dst, meta
-    movi    \dst, S3_TX_SMALL_OFFSET
+    bbci    \meta, 14, 97f
+    movi    \dst, 656                      /* triple middle */
+    bbsi    \meta, 21, 98f
+    movi    \dst, 1216                     /* triple last */
+    j       98f
+97: movi    \dst, S3_TX_SMALL_OFFSET
     bbci    \meta, 15, 98f
     movi    \dst, S3_TX_PART_OFFSET
 98:
@@ -2007,6 +2012,35 @@ s3_wifi_pair_needed:
     .endr
     bnei    a4, 7, 1f
     movi    a2, 1
+    /* Report sustained pressure separately. Do not count a single
+     * stalled MPDU at the ordinary 12-attempt limit as new traffic.
+     * Budget is a hint only. The launch still checks TIMER0 and IRQ. */
+    movi    a4, g_s3_tx_pend_cnt
+    l32i    a4, a4, 0
+    bltui   a4, 4, 1f
+    movi    a5, g_s3_short_us
+    beqz    a5, 1f
+    l32i    a5, a5, 0
+    beqz    a5, 1f
+    movi    a6, 448
+    bgeu    a5, a6, 1f
+    bgeui   a4, 6, 2f
+    movi    a5, g_s3_tx_pend_tail
+    l32i    a5, a5, 0
+    movi    a6, S3_TX_PEND_CNT
+    bgeu    a5, a6, 1f
+    movi    a6, g_s3_tx_pend_len
+    addx4   a6, a5, a6
+    l32i    a6, a6, 0
+    extui   a6, a6, 24, 6
+    bgeui   a6, 12, 1f
+    beqi    a4, 5, 2f
+    /* Four queued packets are an earlier signal for medium frames.
+     * Discount a head already halfway to the ordinary retry limit. */
+    bgeui   a6, 6, 1f
+    movi    a2, 3                           /* split medium only */
+    retw.n
+2:  movi    a2, 2                           /* also allow triples */
 1:  retw.n
     .size s3_wifi_pair_needed, .-s3_wifi_pair_needed
 
@@ -2063,7 +2097,7 @@ s3_wifi_short_pending:
     movi    a5, g_s3_tx_pend_len
     addx4   a9, a4, a5
     l32i    a5, a9, 0
-    extui   a11, a5, 0, 15
+    extui   a11, a5, 0, 14
     bltui   a11, 5, 1f
     bltz    a5, 1f
     /* Do not let a pre-existing, unsplittable head block every
@@ -2102,7 +2136,10 @@ s3_wifi_short_pending:
     retw.n
 .Ls3sp_ready:
     extui   a12, a5, 16, 7                /* include trusted fragment tags */
-    movi    a6, 1000
+    bbci    a5, 14, 9f
+    movi    a6, 128
+    or      a12, a12, a6
+9:  movi    a6, 1000
     bne     a13, a6, 2f
     movi    a6, 11
     bne     a12, a6, 2f
@@ -2378,31 +2415,45 @@ s3_wifi_short_done:
     l32i    a9, a8, 0
     beqz    a10, .Ls3sd_retry
     bbci    a9, 21, 1f
-    /* Read the second MPDU length from the gap after first FCS.
-     * Acknowledging the first part must not release the FIFO slot. */
+    /* Acknowledging a non-final part must not release the FIFO.
+     * First -> middle is fixed. On middle -> last read the last
+     * length, retaining the original age of the unfinished MSDU. */
+    bbci    a9, 14, .Ls3sd_next
+    bbsi    a9, 22, .Ls3sd_next
+    movi    a10, 0x00200228             /* still more, 552 bytes */
+    j       .Ls3sd_continue
+.Ls3sd_next:
     movi    a10, S3_TX_PEND_STRIDE
     mull    a10, a7, a10
     movi    a11, (g_s3_tx_pend_buf - 2)
     add     a10, a10, a11
-    S3_PART_OFFSET a11, a9
-    add     a10, a10, a11
+    movi    a11, 1216
+    bbsi    a9, 14, 9f
+    movi    a11, S3_TX_SMALL_OFFSET
+    bbci    a9, 15, 9f
+    movi    a11, S3_TX_PART_OFFSET
+9:  add     a10, a10, a11
     l16ui   a10, a10, 0
     movi    a11, 412
     bbci    a9, 15, 5f
     movi    a11, 852
-5:
-    bltu    a11, a10, 1f
+    bbci    a9, 14, 5f
+    movi    a11, 436
+5:  bltu    a11, a10, 1f
     bltui   a10, 32, 1f
-    movi    a11, 0x001f8000
+.Ls3sd_continue:
+    extui   a12, a9, 22, 1
+    movi    a11, 0x001fc000
     and     a9, a9, a11
     or      a9, a9, a10
-    /* Start the suffix age when the first part completes. Do not
-     * restart that clock on retries in narrow opportunities. */
+    /* Only the first acknowledgement starts the suffix clock. */
+    bnez    a12, .Ls3sd_keep_age
     movi    a10, 0x60035000
     memw
     l32i    a10, a10, 0
     movi    a11, g_s3_tx_wait_us
     s32i    a10, a11, 0
+.Ls3sd_keep_age:
     movi    a10, 0x00c00000
     or      a9, a9, a10
     s32i    a9, a8, 0
@@ -2471,17 +2522,34 @@ s3_wifi_short_done:
 s3_wifi_tx_pair:
     /* Private entry for the pre-encrypted pair prepared by wifi_mac. */
     entry   sp, 32
+    bbci    a3, 14, .Ls3pair_validate
+    /* Triple: two fixed parts, 648 and 552 bytes, followed by
+     * 361..436 bytes for an original protected MPDU of 1481..1556. */
+    movi    a4, 0x4000 + 1561
+    sub     a5, a3, a4
+    movi    a4, 76
+    bgeu    a5, a4, 1f
+    addi    a5, a5, 361
+    movi    a6, 1214
+    add     a6, a2, a6
+    l16ui   a7, a6, 0
+    bne     a7, a5, 1f
+    movi    a6, 1216
+    j       .Ls3pair_radio
+.Ls3pair_validate:
     movi    a4, 730
     bltu    a3, a4, 1f
     movi    a4, 1596
     bltu    a4, a3, 1f
+.Ls3pair_radio:
     movi    a4, g_s3_wifi_up
     l32i    a4, a4, 0
     beqz    a4, 1f
     movi    a4, g_s3_rf_asleep
     l32i    a4, a4, 0
     bnez    a4, 1f
-    /* Check both permitted layouts before copying any part. */
+    bbsi    a3, 14, 2f
+    /* Check permitted pair layouts before copying any part. */
     S3_PAIR_LAYOUT a6, a3, a5
     addi    a7, a6, -2
     add     a7, a2, a7
@@ -2491,13 +2559,19 @@ s3_wifi_tx_pair:
     movi    a4, 744
     min     a4, a5, a4
     beq     a7, a4, 2f
-    movi    a4, 792
-    min     a4, a5, a4
+    movi    a4, 1592
+    bltu    a4, a3, 3f
+    movi    a4, 784
+    j       4f
+3:  movi    a4, 792
+4:  min     a4, a5, a4
     bne     a7, a4, 1f
 2:  mov     a10, a2
     mov     a11, a3
     sub     a12, a3, a7
-    add     a12, a12, a6                    /* exact occupied source span */
+    bbci    a3, 14, 3f
+    mov     a12, a7
+3:  add     a12, a12, a6                    /* exact occupied source span */
     call8   _s3_wifi_tx_pend_push
     mov     a2, a10
     retw.n
@@ -2573,6 +2647,11 @@ _s3_wifi_tx_pend_push:
     beqz    a9, .Ls3tp_publish
     mov     a3, a9
 .Ls3tp_pair:
+    bbci    a3, 14, .Ls3tp_two
+    movi    a11, 0x0020c000                 /* more, two cells, triple */
+    movi    a10, 648
+    j       4f
+.Ls3tp_two:
     S3_PAIR_LAYOUT a9, a3, a10
     addi    a9, a9, -2
     add     a9, a8, a9
@@ -2685,7 +2764,7 @@ s3_wifi_flush_pending_tx:
     S3_PART_OFFSET a9, a8
     add     a10, a10, a9
 3:  s32i    a8, sp, 0
-    extui   a11, a8, 0, 15                  /* a11 = len */
+    extui   a11, a8, 0, 14                  /* a11 = len */
     bltui   a11, 5, .Ls3tf_done
     movi    a9, 1556
     bltu    a9, a11, .Ls3tf_done

@@ -2155,6 +2155,7 @@ s3_ble_ctrl_poll:
 3:  bgeui   a11, 2, 1f
 4:  call8   _s3_short_plan
     beqz    a10, .Ltdm_bt_stay
+    mov     a2, a10                          /* keep proposed us across call8 */
     movi    a11, 0                           /* planning only */
     movi    a8, s3_wifi_short_pending
     beqz    a8, .Ltdm_bt_stay
@@ -2165,8 +2166,7 @@ s3_ble_ctrl_poll:
     mov     a10, a5
     callx8  a8
     bnez    a10, .Ltdm_bt_stay
-2:  movi    a2, 1
-    movi    a3, 0
+2:  movi    a3, 0
     j       .Ltdm_bt_check_slot
 1:  movi    a3, 0
     mov     a2, a11
@@ -2403,7 +2403,14 @@ s3_ble_ctrl_poll:
     addi    a9, a9, 1
     s32i    a9, a8, 0
 .Ltdm_commit_p0:
-    /* A failed tune remains pending. Retry only on a fresh grant. */
+    /* Ordinary grants use 2..36 ms. Publish the distinct 354..1000 us
+     * request only here. A tentative poll during a live BLE event must
+     * not replace the previous short budget used for fragmentation. */
+    bltui   a2, 64, 9f
+    movi    a8, g_s3_short_us
+    s32i    a2, a8, 0
+    movi    a2, 1
+9:  /* A failed tune remains pending. Retry only on a fresh grant. */
     movi    a8, g_s3_wifi_ch_pend
     beqz    a8, 1f
     l32i    a9, a8, 0

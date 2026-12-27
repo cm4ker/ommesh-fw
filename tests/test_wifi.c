@@ -56,6 +56,7 @@ extern i32  mc_wifi_unwrap_espnow(const u8 *frame80211, u32 len, u8 *out_src6,
                                   u8 *out_pay, u32 cap);
 extern u32  mc_wifi_wrap_data(void *st, const u8 *eth, u32 eth_len,
                               u8 *out80211, u32 cap);
+extern u32  mc_wifi_wrap_fragments(void *, const u8 *, u32, u8 *, u32, u32);
 extern u32  mc_wifi_wrap_pair(void *st, const u8 *eth, u32 eth_len, u8 *out, u32 cap);
 extern i32  mc_wifi_unwrap_data(void *st, const u8 *frame80211, u32 len,
                                 u8 *out_eth, u32 cap);
@@ -519,7 +520,7 @@ static void test_wifi_pair(const u8 *sta, const u8 *ap) {
     static u8 state[WIFI_STATE_SIZE] ALIGN4, saved[WIFI_STATE_SIZE] ALIGN4;
     static u8 eth[1522], plain[1516], pair[1672] ALIGN4, guard[1672];
     static const u8 llc[] = {0xaa,0xaa,3,0,0,0};
-    static const u16 lengths[] = {690,691,768,780,781,829,1200,1201,1202,1447,1448,1449,1548,1555,1556,1556,1556};
+    static const u16 lengths[] = {690,691,768,780,781,829,1200,1201,1202,1447,1448,1449,1548,1555,1556,1556,1556,1548,1551,1552,1552,1553};
     const u8 *tk = ap + WIFI_OFF_PTK + 32u;
     u8 *pn = state + WIFI_OFF_TX_PN, *out = pair + 4;
     memcpy(state, sta, sizeof(state));
@@ -536,7 +537,7 @@ static void test_wifi_pair(const u8 *sta, const u8 *ap) {
         u32 offset = total <= 820 ? 416u : 800u;
         state[484] = i & 1 ? 4 : 12;  /* AP supported rates high */
         wr_le16(state + 384, i == 15 ? 256 : 0); /* Basic 24 */
-        u32 limit = (i & 1) && i != 15 ? 792 : 744;
+        u32 limit = (i & 1) && i != 15 ? (total <= 1592 ? 784 : 792) : 744;
         if (first > limit) first = limit;
         u32 second = total - first;
         u32 sn = (4095 + i) & 4095u;
@@ -620,6 +621,58 @@ static void test_wifi_pair(const u8 *sta, const u8 *ap) {
     REJECT_PAIR(1522, 1664);
 #undef REJECT_PAIR
     t_pass("STA CCMP pair, independent authentication, sequence and PN limits");
+
+    state[484] = 4;
+    wr_le16(state + 384, 0);
+    pn[0] = 0xfd; /* only two PNs left */
+#define REJECT_TRIPLE(n, cap, count) do { \
+    memcpy(saved, state, sizeof(state)); \
+    CHECK(!mc_wifi_wrap_fragments(state, eth, (n), out, (cap), (count)), "reject invalid split"); \
+    CHECK_MEM(state, saved, sizeof(state), "no sequence or PN consumed"); \
+    CHECK_MEM(pair, guard, sizeof(pair), "no partial output"); \
+} while (0)
+    REJECT_TRIPLE(1522, 1664, 3);
+    pn[0] = 0xfc;
+    REJECT_TRIPLE(1446, 1664, 3);
+    REJECT_TRIPLE(1522, 1663, 3);
+    REJECT_TRIPLE(1522, 1664, 1);
+    REJECT_TRIPLE(1522, 1664, 4);
+    state[484] = 12;
+    REJECT_TRIPLE(1522, 1664, 3);
+    state[484] = 4;
+    wr_le16(state + 384, 256);
+    REJECT_TRIPLE(1522, 1664, 3);
+    wr_le16(state + 384, 0);
+#undef REJECT_TRIPLE
+    CHECK_EQ(mc_wifi_wrap_fragments(state, eth, 1522, out, 1664, 3), 0x4000u|1636, "last three PNs");
+    CHECK_EQ(pn[0], 255, "final PN");
+    memset(pn, 0, 6);
+    wr_le16(state + WIFI_OFF_SEQ, 4095);
+    for (u32 n = 1481; n <= 1556; n++) {
+        const u32 offset[] = {0, 656, 1216};
+        const u32 sizes[] = {648, 552, n - 1120};
+        u32 pos = 0;
+        memcpy(pair, guard, sizeof(pair));
+        CHECK_EQ(mc_wifi_wrap_fragments(state, eth, n-34, out, 1664, 3),
+                 0x4000u | (n + 80u), "tagged triple");
+        CHECK_EQ(rd_le16(out+1214), sizes[2], "stored last length");
+        for (u32 j = 0; j < 3; j++) {
+            u8 *h = out + offset[j];
+            CHECK_EQ(h[1], j == 2 ? 0x41 : 0x45, "More Fragments");
+            CHECK_EQ(rd_le16(h+22), (((4095+n-1481)&4095)<<4)|j, "one SN with wrap");
+            CHECK_EQ(rd_le16(h+24), 1+3*(n-1481)+j, "consecutive CCMP PNs");
+            CHECK_MEM(h+sizes[j], guard, 4, "separate FCS");
+            h[1] |= 8u;
+            CHECK_EQ(mc_ccmp_decrypt(tk, h, h+24, sizes[j]-24, plain+pos), sizes[j]-40, "AP decrypts retry");
+            pos += sizes[j]-40;
+        }
+        CHECK_EQ(pos, n-40, "one LLC/SNAP");
+        CHECK_MEM(plain, llc, 6, "LLC prefix");
+        CHECK_MEM(plain+6, eth+12, n-46, "triple reassembly");
+        CHECK_MEM(pair, guard, 4, "triple prefix");
+        CHECK_MEM(out+1664, guard, 4, "triple end");
+    }
+    t_pass("STA three-part CCMP, complete length range, PN exhaustion and wrap");
 }
 
 static void test_wifi_mac(void) {
@@ -5123,6 +5176,16 @@ static void test_wifi_d352_regressions(void) {
         data[22] = 1;
         CHECK(!mc_wifi_rt_short_rate(data, 836, 0, 1000, 0), "refuse raw suffix");
         CHECK(mc_wifi_rt_short_rate(data, 836, 64, 1000, 0), "internal second fragment");
+        data[1] = 5;
+        CHECK(mc_wifi_rt_short_rate(data, 552, 7u<<5, 1000, 0), "private middle");
+        CHECK(!mc_wifi_rt_short_rate(data, 552, 3u<<5, 1000, 0), "invalid private tag");
+        CHECK(!mc_wifi_rt_short_rate(data, 552, 0, 1000, 0), "no raw middle");
+        data[22] = 2;
+        CHECK(!mc_wifi_rt_short_rate(data, 428, 7u<<5, 1000, 0), "incorrect middle FN");
+        data[1] = 1;
+        CHECK(mc_wifi_rt_short_rate(data, 428, 6u<<5, 1000, 0), "private final");
+        CHECK(!mc_wifi_rt_short_rate(data, 428, 64, 1000, 0), "pair cannot use FN2");
+        CHECK(!mc_wifi_rt_short_rate(data, 428, 0, 1000, 0), "no raw final");
         data[22] = 0;
         CHECK_EQ(mc_wifi_rt_short_rate(data, 360, 0, 1000, 0), 11, "6M short grant");
         CHECK_EQ(mc_wifi_rt_short_rate(data, 361, 0, 1000, 0), 15, "9M short grant");

@@ -226,14 +226,26 @@ u32  mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out8021
 static inline u32 mc_wifi_pair_offset(u32 total) {
     return total <= 820u ? 416u : 800u;
 }
-static inline u32 mc_wifi_pair_cap(const WifiMacState *st) {
-    /* At 48M with a slow ACK, fit both MPDUs in 34 OFDM symbols.
-     * With 54M keep the shorter first exchange (28 symbols). */
-    return (st->ap_supp_rates_hi & 12u) == 4u && !(st->ap_basic_rates & 256u)
-           ? 792u : 744u;
+/* For three MPDUs, tag the total, use fixed first and middle lengths
+ * and keep the last length immediately before its header. Each offset
+ * includes a private FCS gap. Keep in sync with wifi_s3.S. */
+#define MC_WIFI_TRIPLE 0x4000u
+#define MC_WIFI_FIRST 648u
+#define MC_WIFI_MIDDLE 552u
+#define MC_WIFI_MID_OFF 656u
+#define MC_WIFI_LAST_OFF 1216u
+static inline u32 mc_wifi_slow_ack48(const WifiMacState *st) {
+    return (st->ap_supp_rates_hi & 12u) == 4u && !(st->ap_basic_rates & 256u);
+}
+static inline u32 mc_wifi_pair_cap(const WifiMacState *st, u32 total) {
+    /* At MTU 1500 use at most 33 then 34 symbols on the 48M link.
+     * Beyond 1592 bytes leave both MPDUs at or below 34 symbols. */
+    return mc_wifi_slow_ack48(st) ? (total <= 1592u ? 784u : 792u) : 744u;
 }
 /* Connected STA, pairwise CCMP. Supply MC_WIFI_PAIR_BUF bytes.
- * Returns total length without FCS or zero without consuming sequence/PN. */
+ * Returns total length without FCS (tagged for three fragments) or
+ * zero without consuming sequence/PN. */
+u32  mc_wifi_wrap_fragments(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out, u32 cap, u32 parts);
 u32  mc_wifi_wrap_pair(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out, u32 cap);
 i32  mc_wifi_unwrap_data(WifiMacState *st, const u8 *frame80211, u32 len, u8 *out_eth, u32 cap);
 u32  mc_wifi_build_mgmt(WifiMacState *st, u32 subtype, u8 *out80211);

@@ -1133,6 +1133,22 @@ static void test_late_ofdm(void) {
     CHECK_EQ(hal_wifi_tx_raw(frame,1556),0,"second late head");
     CHECK_EQ(hal_wifi_tx_raw(frame,1556),0,"wide late head");
     u32 aborts = g_s3_coex_tx_aborts;
+    /* A proposed 875 us during a live BLE event must not replace
+     * the previous, committed budget used by the TX encoder. */
+    now += 10;
+    g_s3_short_us = 367;
+    g_s3_tdm_irq_ms = now-2;
+    g_s3_tdm_sample_ms = now-1;
+    g_s3_tdm_irq_seen = ++g_xt_irq_rwble;
+    g_s3_coex_last_us = now-4;
+    g_s3_tdm_cadence = 0u-(8192+7);
+    CLOCK = now*1000u;
+    g_xt_irq_rwble_us = CLOCK-1625;
+    g_s3_em_et[4] = 8;
+    s3_ble_ctrl_poll();
+    CHECK_EQ(g_s3_short_us,367,"ET rejects tentative budget");
+    CHECK(g_s3_coex_phase && !(TXQ0&TX_BUSY) && !depth,"no launch on live ET");
+    g_s3_em_et[4] = 0;
     for (u32 step=0; step<56; ++step) {
         /* Try the first launch twice, one us late and exactly on time. */
         u32 n=step>1 ? step-1 : step;
