@@ -4,6 +4,7 @@
  * 3-Boot Trial Rollback FSM (#29), Adaptive Pull Backoff (#40), and .mcrs ELF.
  * ============================================================================ */
 #include "mc_ota.h"
+#include "mc_hal.h"
 
 extern void hal_wdt_feed(void)   __attribute__((weak));
 extern void hal_ble_poll(u32 ms) __attribute__((weak));
@@ -446,20 +447,23 @@ static u32 ota_stage_zlib_stream(OtaSession *s, u8 *ring32k) {
  * ============================================================================ */
 static u32 ota_hash_running(const OtaTargetVtable *vt, void *ctx, u32 len, u8 *out32) {
     if (!vt->read_running) return 0u;
+    mc_cpu_boost_enter();
     u32 sha_ctx[28];
     u8 buf[256];
     mc_sha256_init(sha_ctx);
     u32 off = 0;
+    u32 ok = 1u;
     while (off < len) {
         if ((off & 0x0FFFu) == 0u) ota_feed_wdt();
         u32 chunk = len - off;
         if (chunk > sizeof(buf)) chunk = sizeof(buf);
-        if (!vt->read_running(ctx, off, buf, chunk)) return 0u;
+        if (!vt->read_running(ctx, off, buf, chunk)) { ok = 0u; break; }
         mc_sha256_update(sha_ctx, buf, chunk);
         off += chunk;
     }
-    mc_sha256_final(sha_ctx, out32);
-    return 1u;
+    if (ok) mc_sha256_final(sha_ctx, out32);
+    mc_cpu_boost_exit();
+    return ok;
 }
 
 static u32 ota_probe_running(const OtaTargetVtable *vt, void *ctx, u32 run_cap, u8 *out32) {
@@ -531,7 +535,7 @@ void mc_ota_prime_running_info(void *session) {
     g_running_info.session = s;
 }
 
-static u32 ota_verify_image(OtaSession *s, u32 image_len) {
+static u32 ota_verify_image_inner(OtaSession *s, u32 image_len) {
     if (image_len < 64u) return OTA_ERR_BAD_IMAGE;
     const OtaTargetVtable *vt = s->vt;
     void *ctx = s->ctx;
@@ -583,6 +587,13 @@ static u32 ota_verify_image(OtaSession *s, u32 image_len) {
     if (check_inner && !ota_memeq(hash_a, meta + 32u, 32u)) return OTA_ERR_HASH_MISMATCH;
     if (!ota_memeq(hash_b, s->exp_sha256, 32u)) return OTA_ERR_HASH_MISMATCH;
     return OTA_ERR_OK;
+}
+
+static u32 ota_verify_image(OtaSession *s, u32 image_len) {
+    mc_cpu_boost_enter();
+    u32 rc = ota_verify_image_inner(s, image_len);
+    mc_cpu_boost_exit();
+    return rc;
 }
 
 /* ============================================================================

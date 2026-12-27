@@ -37,7 +37,24 @@
 .Lp256_one:       MC_P256_FE_ONE
 .Lp256_debug_pub: MC_P256_DEBUG_PUB
 
+    .weak hal_cpu_boost_enter
+    .weak hal_cpu_boost_exit
+
     .text
+
+.macro S3_BOOST_ENTER
+    movi    a8, hal_cpu_boost_enter
+    beqz    a8, 98f
+    callx8  a8
+98:
+.endm
+
+.macro S3_BOOST_EXIT
+    movi    a8, hal_cpu_boost_exit
+    beqz    a8, 99f
+    callx8  a8
+99:
+.endm
 
 /* Helper: load effective stack address (sp + off) safely for any offset */
 .macro LEA_SP_P256 reg, off
@@ -846,12 +863,14 @@ mc_p256_pubkey:
 
     LEA_SP_P256 a10, 0
     call8   .Lp256_is_zero
-    bnez    a10, .Lpub_fail
+    bnez    a10, .Lpub_fail_nb
 
     LEA_SP_P256 a10, 0
     movi    a11, .Lp256_n
     call8   .Lp256_lt
-    beqz    a10, .Lpub_fail
+    beqz    a10, .Lpub_fail_nb
+
+    S3_BOOST_ENTER
 
     /* G_m = (to_mont(GX), to_mont(GY), ONE_M) */
     LEA_SP_P256 a10, 32
@@ -889,10 +908,13 @@ mc_p256_pubkey:
     LEA_SP_P256 a10, 0
     call8   .Lp256_zero32
 
+    S3_BOOST_EXIT
     movi    a2, 1
     retw.n
 
 .Lpub_fail:
+    S3_BOOST_EXIT
+.Lpub_fail_nb:
     LEA_SP_P256 a10, 0
     call8   .Lp256_zero32
     movi    a2, 0
@@ -926,19 +948,19 @@ mc_p256_ecdh:
 
     LEA_SP_P256 a10, 0
     call8   .Lp256_is_zero
-    bnez    a10, .Lecdh_fail
+    bnez    a10, .Lecdh_fail_nb
 
     LEA_SP_P256 a10, 0
     movi    a11, .Lp256_n
     call8   .Lp256_lt
-    beqz    a10, .Lecdh_fail
+    beqz    a10, .Lecdh_fail_nb
 
     /* 2. Reject Bluetooth DEBUG_PUBLIC_KEY */
     mov     a10, a3
     movi    a11, .Lp256_debug_pub
     movi    a12, 64
     call8   .Lp256_ct_eq
-    bnez    a10, .Lecdh_fail
+    bnez    a10, .Lecdh_fail_nb
 
     /* 3. Parse peer_pub64_be -> px, py; validate px < P and py < P */
     LEA_SP_P256 a10, 32
@@ -952,12 +974,14 @@ mc_p256_ecdh:
     LEA_SP_P256 a10, 32
     movi    a11, .Lp256_p
     call8   .Lp256_lt
-    beqz    a10, .Lecdh_fail
+    beqz    a10, .Lecdh_fail_nb
 
     LEA_SP_P256 a10, 64
     movi    a11, .Lp256_p
     call8   .Lp256_lt
-    beqz    a10, .Lecdh_fail
+    beqz    a10, .Lecdh_fail_nb
+
+    S3_BOOST_ENTER
 
     /* 4. Convert peer point to Montgomery form P_m = (xm, ym, ONE_M) */
     LEA_SP_P256 a10, 96
@@ -1055,10 +1079,13 @@ mc_p256_ecdh:
     LEA_SP_P256 a10, 224
     call8   .Lp256_zero32
 
+    S3_BOOST_EXIT
     movi    a2, 1
     retw.n
 
 .Lecdh_fail:
+    S3_BOOST_EXIT
+.Lecdh_fail_nb:
     LEA_SP_P256 a10, 0
     call8   .Lp256_zero32
     movi    a2, 0

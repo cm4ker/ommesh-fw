@@ -5,6 +5,7 @@
  * Portable across ARM Thumb-2, RV32IMAC & Xtensa LX7 (zero muluh/quou/remu).
  * ============================================================================ */
 #include "mc_net.h"
+#include "mc_hal.h"
 
 extern void hal_wdt_feed(void)   __attribute__((weak));
 extern void hal_ble_poll(u32 ms) __attribute__((weak));
@@ -448,9 +449,9 @@ static u32 sae_derive_pwe_h2e(const u8 *sta_mac6, const u8 *ap_mac6,
 /* ============================================================================
  * Public WPA3-SAE Handshake API
  * ============================================================================ */
-u32 mc_sae_prepare_commit(WifiSaeCtx *ctx, const u8 *sta_mac6, const u8 *ap_mac6,
-                          const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
-                          u32 use_h2e, const u8 *rand32, const u8 *mask32) {
+static u32 sae_prepare_commit_inner(WifiSaeCtx *ctx, const u8 *sta_mac6, const u8 *ap_mac6,
+                                    const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
+                                    u32 use_h2e, const u8 *rand32, const u8 *mask32) {
     u8 saved_tok[60];
     u8 saved_tlen = ctx->token_len;
     if (saved_tlen > sizeof(saved_tok)) saved_tlen = 0u;
@@ -494,6 +495,16 @@ u32 mc_sae_prepare_commit(WifiSaeCtx *ctx, const u8 *sta_mac6, const u8 *ap_mac6
     return 1u;
 }
 
+u32 mc_sae_prepare_commit(WifiSaeCtx *ctx, const u8 *sta_mac6, const u8 *ap_mac6,
+                          const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
+                          u32 use_h2e, const u8 *rand32, const u8 *mask32) {
+    mc_cpu_boost_enter();
+    u32 rc = sae_prepare_commit_inner(ctx, sta_mac6, ap_mac6, ssid, ssid_len,
+                                      pwd, pwd_len, use_h2e, rand32, mask32);
+    mc_cpu_boost_exit();
+    return rc;
+}
+
 u32 mc_sae_build_commit_body(const WifiSaeCtx *ctx, u8 *out, u32 cap) {
     u32 h2e = (ctx->flags & 0x08u) ? 1u : 0u;
     u32 tok_extra = ctx->token_len ? (h2e ? (3u + (u32)ctx->token_len) : (u32)ctx->token_len) : 0u;
@@ -518,8 +529,8 @@ u32 mc_sae_build_commit_body(const WifiSaeCtx *ctx, u8 *out, u32 cap) {
     return pos;
 }
 
-i32 mc_sae_process_commit(WifiSaeCtx *ctx, const u8 *body, u32 body_len,
-                          u8 *out_pmk32, u8 *out_pmkid16) {
+static i32 sae_process_commit_inner(WifiSaeCtx *ctx, const u8 *body, u32 body_len,
+                                    u8 *out_pmk32, u8 *out_pmkid16) {
     if (!(ctx->flags & 0x02u) || body_len < 98u) return -1;
     if (mc_rd_le16(body) != 19u) return -1;
 
@@ -562,6 +573,14 @@ i32 mc_sae_process_commit(WifiSaeCtx *ctx, const u8 *body, u32 body_len,
     if (out_pmkid16) memcpy(out_pmkid16, val_be, 16u);
     ctx->flags |= 0x04u;
     return 0;
+}
+
+i32 mc_sae_process_commit(WifiSaeCtx *ctx, const u8 *body, u32 body_len,
+                          u8 *out_pmk32, u8 *out_pmkid16) {
+    mc_cpu_boost_enter();
+    i32 rc = sae_process_commit_inner(ctx, body, body_len, out_pmk32, out_pmkid16);
+    mc_cpu_boost_exit();
+    return rc;
 }
 
 static void sae_calc_confirm(const u8 kck32[32], u16 sc,

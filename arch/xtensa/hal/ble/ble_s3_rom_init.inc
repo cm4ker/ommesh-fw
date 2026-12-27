@@ -93,6 +93,8 @@
     .weak hal_delay_ms
     .weak g_s3_conn_intv_ms
     .weak mc_wifi_rt_is_awake
+    .weak hal_cpu_boost_enter
+    .weak hal_cpu_boost_exit
 
 /* --- Static BSS State & Cooperative Pool for ROM BLE Controller --- */
     .section .bss.s3_ble_ctrl, "aw", @nobits
@@ -800,12 +802,26 @@ s3_vhci_notify_send_avail:
     .align 4
 s3_vhci_send_to_host:
     /* Called by Mask ROM HCI whenever an Event (0x04) or ACL RX (0x02) is ready!
-     * a2 = u8 *data, a3 = u16 len */
+     * a2 = u8 *data, a3 = u16 len.
+     * Boost CPU to 160 MHz for ACL L2CAP packets (ATT GATT, SMP f4/f5/f6/ECDH, NUS). */
     entry   sp, 32
-    mov     a10, a2
+    movi    a4, 0
+    extui   a5, a3, 0, 16
+    beqz    a5, 1f
+    l8ui    a6, a2, 0
+    bnei    a6, 0x02, 1f
+    movi    a8, hal_cpu_boost_enter
+    beqz    a8, 1f
+    callx8  a8
+    movi    a4, 1
+1:  mov     a10, a2
     extui   a11, a3, 0, 16
     call8   s3_hci_on_rx_from_ctrl
-    movi    a2, 0
+    beqz    a4, 2f
+    movi    a8, hal_cpu_boost_exit
+    beqz    a8, 2f
+    callx8  a8
+2:  movi    a2, 0
     retw.n
 
 /* ============================================================================

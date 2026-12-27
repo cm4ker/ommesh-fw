@@ -1706,10 +1706,16 @@ static void test_solo(void) {
     CHECK_EQ(s3_wifi_tx_result(), 2, "CB0 validates PMD, does not imply ACK");
     CHECK_EQ(g_s3_tx_cw[0], 31, "single backoff for missing ACK");
     CHECK_EQ(TXQ0, 0, "never retry PM=1");
+    CHECK_EQ(hal_wifi_tx_raw(pm, sizeof(pm)), 0, "launch stuck PM=1");
+    CHECK_EQ(hal_wifi_tx_wait_ack(20), 0, "pending PM=1 expires");
+    CHECK_EQ(TXQ0 >> 30, 0, "expired PM=1 disarmed before PM=0");
+    CHECK_EQ(g_s3_tx_cw[1], 0, "expired PM=1 releases its ACK");
     t_pass("S3 PS=1 admission, delayed ACK, stale PMD and ACK timeout");
 
     pkt[0] = 8; pkt[1] = 0x41; pkt[4] = 2; pkt[22] = 0x70;
     CHECK_EQ(hal_wifi_tx_raw(pkt, 32), 0, "direct solo unicast");
+    CHECK_EQ(hal_wifi_tx_wait_ack(0), 0, "nonblocking poll of busy data");
+    CHECK_EQ(TXQ0 >> 30, 3, "poll leaves unrelated data armed");
     TXQ0 = DONE = 0;
     complete_in_us = 2158;
     completion_pmd = 0x00cd0000u;

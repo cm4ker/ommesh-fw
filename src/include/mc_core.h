@@ -947,4 +947,6 @@ extern u32 g_mcep_acl_count;
 extern u32 g_mcep_last_dgram_len;
 extern u8  g_mcep_last_dgram[192];
 
+u32  mc_cli_fmt_cpu_diag(u8 *out, u32 cap);
+
 #endif /* MC_CORE_H */

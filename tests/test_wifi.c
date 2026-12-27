@@ -2822,8 +2822,10 @@ static void test_wifi_liveness_regressions(void) {
 
         g_reject_sleep_null = 1u;
         g_ack_waits = 0u;
+        g_hal_tx_qn = 0u;
         mc_wifi_rt_poll(t + 200u);
         CHECK_EQ(g_ack_waits, 0u, "PS: no wait on unrelated TX when PM=1 refused");
+        CHECK_EQ(g_hal_tx_qn, 0u, "PS: no PM=0 for refused sleep requests");
         CHECK_EQ(g_mock_rf_sleep_cnt, 0u, "PS: busy TXQ0 prevents sleep");
         g_reject_sleep_null = 0u;
         t += 250u;
@@ -2831,12 +2833,13 @@ static void test_wifi_liveness_regressions(void) {
         /* Missing ACK must abort sleep, even if the AP accepted PM=1. */
         g_mock_tx_ack_rc = 0;
         mc_wifi_rt_poll(t + 200u);
-        CHECK_EQ(g_ack_waits, 1u, "PS: one wait for the direct PM=1");
-        CHECK_EQ(g_hal_tx_qn, 2u, "PS: compensate missing ACK once");
+        CHECK_EQ(g_ack_waits, 2u, "PS: one wait per accepted PM=1 attempt");
+        CHECK_EQ(g_hal_tx_qn, 3u, "PS: compensate once after both ACKs lost");
         CHECK_EQ(rd_le16(g_hal_tx_q[0]), 0x1148u, "PS: enter buffering");
-        CHECK_EQ(rd_le16(g_hal_tx_q[1]), 0x0148u, "PS: cancel buffering");
+        CHECK_EQ(rd_le16(g_hal_tx_q[1]), 0x1148u, "PS: retry sleep at basic rate");
+        CHECK_EQ(rd_le16(g_hal_tx_q[2]), 0x0148u, "PS: cancel buffering");
         mc_wifi_rt_poll(t + 350u);
-        CHECK_EQ(g_ack_waits, 1u, "PS: hold awake after ambiguous ACK");
+        CHECK_EQ(g_ack_waits, 2u, "PS: hold awake after ambiguous ACK");
         CHECK_EQ(g_mock_rf_sleep_cnt, 0u, "PS: Null(PM=1) NACK aborts rf_sleep");
         CHECK_EQ(mc_wifi_rt_is_awake(), 1u, "PS: stays awake after Null(PM=1) NACK");
 
@@ -2895,9 +2898,39 @@ static void test_wifi_liveness_regressions(void) {
         CHECK_EQ(g_mock_rf_sleep_cnt, 2u, "PS: ev==3 GTK rekey holds awake >= 500ms");
         mc_wifi_rt_poll(t + 550u);
         CHECK_EQ(g_mock_rf_sleep_cnt, 3u, "PS: sleeps cleanly after GTK rekey grace");
-        mc_wifi_rt_set_ps(0u, t + 600u);
+
+        /* Beacon TIM IE with our AID bit set while awake -> re-sends Null(PM=0) and extends hold */
+        t += 850u;
+        mc_wifi_rt_poll(t); /* wake */
+        CHECK_EQ(g_mock_rf_wake_cnt, 3u, "PS: 3rd wake for TIM test");
+        u16 aid = rd_le16(g_wifi_mac + 6u);
+        if (aid == 0u) { aid = 1u; wr_le16(g_wifi_mac + 6u, aid); }
+        u8 tim_bcn[96];
+        memset(tim_bcn, 0, sizeof(tim_bcn));
+        tim_bcn[0] = (u8)WLAN_SUB_BEACON;
+        memset(tim_bcn + 4u, 0xFF, 6u);
+        memcpy(tim_bcn + 10u, ap_mac, 6u);
+        memcpy(tim_bcn + 16u, ap_mac, 6u);
+        u32 bo = 36u;
+        tim_bcn[bo++] = 0u; tim_bcn[bo++] = 4u; memcpy(tim_bcn + bo, "PsAP", 4u); bo += 4u;
+        tim_bcn[bo++] = 5u; tim_bcn[bo++] = 4u; /* Tag 5 = TIM, len 4 */
+        tim_bcn[bo++] = 0u; tim_bcn[bo++] = 1u; /* DTIM count=0, period=1 */
+        tim_bcn[bo++] = 0u;                     /* Bitmap Control: offset=0 */
+        tim_bcn[bo++] = (u8)(1u << (aid & 7u)); /* AID bit set */
+        g_hal_tx_qn = 0u;
+        memcpy(g_hal_rx_buf, tim_bcn, bo); g_hal_rx_len = bo;
+        mc_wifi_rt_poll(t + 90u);
+        CHECK(g_hal_tx_qn >= 1u && g_hal_tx_q[0][0] == 0x48u && g_hal_tx_q[0][1] == 0x01u,
+              "PS: Beacon TIM AID bit triggers Null(PM=0)");
+        g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(t + 220u);
+        CHECK_EQ(g_mock_rf_sleep_cnt, 3u, "PS: Beacon TIM holds awake >= 200ms");
+        mc_wifi_rt_poll(t + 320u);
+        CHECK_EQ(g_mock_rf_sleep_cnt, 4u, "PS: sleeps cleanly after TIM hold expires");
+
+        mc_wifi_rt_set_ps(0u, t + 400u);
         g_rptr_mqtt_brokers = 0x08u;
-        t_pass("Modem-Sleep: Null(PM=1) ACK Abort + >=110ms Listen Window + GTK Rekey Grace");
+        t_pass("Modem-Sleep: Null(PM=1) ACK Abort + >=110ms Listen Window + GTK Rekey + TIM Grace");
     }
 
     /* D. DHCP Option 51 T1/T2 renewal + OFFER ignore in BOUND + DHCP_NAK + On-Subnet ARP filter */

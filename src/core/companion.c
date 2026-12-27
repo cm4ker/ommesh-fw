@@ -462,6 +462,8 @@ u32 mc_companion_exec_cli(NodeState *node, const u8 *cmd, u32 cmd_len,
         } else {
             put_cstr(w, g_rptr_ble_en ? "> ble=on" : "> ble=off");
         }
+    } else if (mc_str_eq(s, n, "cpu diag")) {
+        if (w->pos < w->cap) w->pos += mc_cli_fmt_cpu_diag(w->buf + w->pos, w->cap - w->pos);
     } else if (mc_str_eq(s, n, "ble diag")) {
         void (*diag_fn)(u32 *) = (void (*)(u32 *))mc_weak_ptr((void *)hal_ble_diag);
         if (diag_fn && w->pos + 40u <= w->cap) {

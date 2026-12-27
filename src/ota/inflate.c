@@ -6,6 +6,7 @@
  * both raw interleaved bsdiff and BSDIFF40 container streams.
  * ============================================================================ */
 #include "mc_ota.h"
+#include "mc_hal.h"
 
 /* RFC 1951 §3.2.7 code-length alphabet order */
 static const u8 k_cl_order[19] = {
@@ -172,8 +173,8 @@ static i32 inf_check_zlib_hdr(u8 cmf, u8 flg) {
     return (mc_umod32(hdr, 31u) == 0u) ? 1 : 0;
 }
 
-static i32 inflate_raw_ex(const u8 *in, u32 in_len, u8 *out, u32 out_cap,
-                          u32 *out_consumed, const McZlibStream *st) {
+static i32 inflate_raw_ex_inner(const u8 *in, u32 in_len, u8 *out, u32 out_cap,
+                                u32 *out_consumed, const McZlibStream *st) {
     InfState s;
     s.in = in;
     s.in_len = in_len;
@@ -398,6 +399,14 @@ static i32 inflate_raw_ex(const u8 *in, u32 in_len, u8 *out, u32 out_cap,
     return (i32)s.out_pos;
 }
 
+static i32 inflate_raw_ex(const u8 *in, u32 in_len, u8 *out, u32 out_cap,
+                          u32 *out_consumed, const McZlibStream *st) {
+    mc_cpu_boost_enter();
+    i32 rc = inflate_raw_ex_inner(in, in_len, out, out_cap, out_consumed, st);
+    mc_cpu_boost_exit();
+    return rc;
+}
+
 i32 mc_inflate_raw(const u8 *in, u32 in_len, u8 *out, u32 out_cap) {
     return inflate_raw_ex(in, in_len, out, out_cap, 0, 0);
 }
@@ -435,9 +444,9 @@ static u32 bsdiff_offtin(const u8 *p, u32 *hi_out, u32 *neg_out) {
     return lo;
 }
 
-i32 mc_bsdiff_apply(const u8 *old_img, u32 old_len,
-                    const u8 *patch, u32 patch_len,
-                    u8 *new_out, u32 new_cap) {
+static i32 bsdiff_apply_inner(const u8 *old_img, u32 old_len,
+                              const u8 *patch, u32 patch_len,
+                              u8 *new_out, u32 new_cap) {
     const u8 *ctrl_ptr, *ctrl_end;
     const u8 *diff_ptr, *diff_end;
     const u8 *extra_ptr, *extra_end;
@@ -513,4 +522,13 @@ i32 mc_bsdiff_apply(const u8 *old_img, u32 old_len,
 
     if (expected_new != 0xFFFFFFFFu && out_pos != expected_new) return -1;
     return (i32)out_pos;
+}
+
+i32 mc_bsdiff_apply(const u8 *old_img, u32 old_len,
+                    const u8 *patch, u32 patch_len,
+                    u8 *new_out, u32 new_cap) {
+    mc_cpu_boost_enter();
+    i32 rc = bsdiff_apply_inner(old_img, old_len, patch, patch_len, new_out, new_cap);
+    mc_cpu_boost_exit();
+    return rc;
 }
