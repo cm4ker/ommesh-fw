@@ -4,13 +4,14 @@ import argparse
 import asyncio
 import io
 import json
+import subprocess
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock, call, patch
 
-from stress_ble_wifi import BoardSnap, LoadStats, SerialProbe, ble_load_task, check_links, main
+from stress_ble_wifi import BoardSnap, LoadStats, SerialProbe, ble_load_task, check_links, main, ping_worker
 
 
 class StressProbeTests(unittest.TestCase):
@@ -19,6 +20,24 @@ class StressProbeTests(unittest.TestCase):
         self.stats = LoadStats(tcp_ok=5, ping_ok=1)
         self.start = BoardSnap(ts=0, uptime_s=12, ble_conn=1, epoch=1,
                                wifi_st=6, wifi_ip="192.0.2.1", tx_full=2, ble_wedges=1)
+
+    @patch("stress_ble_wifi.sys.platform", "win32")
+    @patch("stress_ble_wifi.subprocess.run")
+    def test_windows_ping_raw_bytes(self, run):
+        run.side_effect = [
+            Mock(returncode=0, stdout=b"\x8e\xe2\xa2\xa5\xe2 32 \xac\xe1 TTL=64\r\n"),
+            Mock(returncode=0, stdout=b"Destination host unreachable.\r\n"),
+            Mock(returncode=0, stdout=b"TTL expired in transit.\r\n"),
+            Mock(returncode=1, stdout=b"TTL=255\r\n"),
+            subprocess.TimeoutExpired("ping", 3),
+            Mock(returncode=0, stdout=b"64 bytes from test: ttl=63 time=1 ms\n"),
+        ]
+        stop, stats = Mock(), LoadStats()
+        stop.is_set.side_effect = [False] * 6 + [True]
+        ping_worker("192.0.2.1", stop, stats)
+        self.assertEqual((stats.ping_sent, stats.ping_ok), (6, 2))
+        run.assert_called_with(["ping", "-n", "1", "-w", "1000", "192.0.2.1"],
+                               capture_output=True, timeout=3)
 
     def test_serial_snapshot(self):
         probe = Mock(spec=SerialProbe)

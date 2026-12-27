@@ -361,12 +361,13 @@ def ping_worker(ip: str, stop_ev: threading.Event, stats: LoadStats) -> None:
             r = subprocess.run(
                 ["ping", *opts, ip],
                 capture_output=True,
-                text=True,
                 timeout=3,
             )
-            if r.returncode == 0 and "ttl=" in r.stdout.lower():
+            # Hidden Windows consoles can emit OEM bytes even in UTF-8 mode.
+            # An ICMP unreachable can also exit 0, but has no reply TTL.
+            if r.returncode == 0 and re.search(rb"\bttl\s*=\s*\d+", r.stdout, re.I):
                 stats.ping_ok += 1
-        except Exception:
+        except (OSError, subprocess.TimeoutExpired):
             pass
         stop_ev.wait(0.35)
 
