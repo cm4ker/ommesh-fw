@@ -24,7 +24,8 @@ typedef struct __attribute__((packed)) {
     u8 irk[16];         /* +24: IRK (air LE) */
     u8 authenticated;   /* +40 */
     u8 bonded;          /* +41 */
-    u8 _pad[2];         /* +42 */
+    u8 notify;          /* +42: S3 NUS CCCD, RAM only, follows bond through LRU */
+    u8 _pad;            /* +43 */
 } BleBond;
 
 _Static_assert(sizeof(BleBond) == BLE_BOND_STRIDE, "BleBond size");
@@ -59,7 +60,7 @@ typedef struct {
     u8      smp_rsp[6];         /* +78 */
     u8      smp_peer_id_addr[6];/* +84 */
     u8      ltk_fresh;          /* +90: smp_ltk was agreed on this very link */
-    u8      _pad[1];            /* +91 */
+    u8      notify_bond;        /* +91: byte offset of notify in bonds[], 0 if unbound */
     u8      smp_priv[32];       /* +92 */
     u8      smp_pub[64];        /* +124 (X-coord at +124..+155) */
     u8      smp_peer_x[32];     /* +188 */
@@ -78,6 +79,11 @@ typedef struct {
 } BleHost;
 
 _Static_assert(sizeof(BleHost) == BLE_HOST_SIZE,                     "BleHost size");
+_Static_assert(offsetof(BleBond, notify) == 42 && offsetof(BleHost, notify_bond) == 91 &&
+               offsetof(BleHost, smp_last_bond_idx) == 37 && sizeof(((BleHost *)0)->bonds) <= 256,
+               "S3 CCCD offsets");
+_Static_assert(offsetof(BleHost, cccd) == 16 && offsetof(BleHost, authenticated) == 18 &&
+               offsetof(BleHost, keyed) == 19, "S3 link reset word");
 _Static_assert(sizeof(((BleHost *)0)->rx_buf) >= MC_COMP_FRAME_IN_MAX, "NUS RX frame capacity");
 _Static_assert(offsetof(BleHost, prng_state)       == BLE_HOST_OFF_PRNG,       "BLE_HOST_OFF_PRNG");
 _Static_assert(offsetof(BleHost, smp_stage)        == BLE_HOST_OFF_SMP_STAGE,  "BLE_HOST_OFF_SMP_STAGE");

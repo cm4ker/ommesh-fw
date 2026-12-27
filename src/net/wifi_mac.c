@@ -527,8 +527,7 @@ i32 mc_wifi_unwrap_espnow(const u8 *f, u32 len, u8 *out_src6, u8 *out_pay, u32 c
     return (i32)plen;
 }
 
-/* CCMP transmits only the low 48 bits. Refuse exhaustion before writing
- * anything, including when a declined pair falls back to one MPDU. */
+/* CCMP transmits only the low 48 bits. Reject exhaustion before modifying the frame. */
 static u32 wmac_next_pn(u8 *out, const u8 *prev) {
     u32 lo = mc_rd_le32(prev) + 1u;
     u32 hi = mc_rd_le16(prev + 4u) + (lo == 0u);
@@ -555,89 +554,18 @@ static void wmac_data_header(WifiMacState *st, const u8 *eth, u8 *out80211) {
     wmac_next_seq(st, out80211);
 }
 
-u32 mc_wifi_wrap_pair(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out, u32 cap) {
-    return mc_wifi_wrap_fragments(st, eth, eth_len, out, cap, 2u);
-}
-
-u32 mc_wifi_wrap_fragments(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out, u32 cap, u32 parts) {
-    static const u8 zero[6] = {0};
-    /* A single protected MPDU would be eth_len - 14 + 8 + 24 + 16.
-     * Check the range before doing arithmetic on untrusted lengths. */
-    if (!st || !eth || !out || cap < MC_WIFI_PAIR_BUF || eth_len < 690u - 34u || eth_len > 1556u - 34u ||
-        st->mode != WIFI_MODE_STA || st->state != WIFI_ST_CONNECTED ||
-        !(st->flags & WIFI_FLG_PTK_VALID) || ((st->bssid[0] | eth[0]) & 1u) ||
-        !memcmp(st->bssid, zero, 6u) || !memcmp(eth, zero, 6u) ||
-        mc_rd_be16(eth + 12u) == ETHERTYPE_EAPOL) return 0u;
-
-    u32 count = parts & 3u;
-    if (parts & MC_WIFI_PLAN) {
-        if (!mc_wifi_slow_ack48(st) || (eth_len > 768u-34u && eth_len <= 1480u-34u))
-            return 0u;
-        u8 tag = out[eth_len <= 768u-34u ? 831u : MC_WIFI_PAIR_BUF-1u];
-        if ((tag & 15u) != 14u || (count != 3u && tag != 14u) ||
-            ((tag >> 4) == 1u) != !!(parts & MC_WIFI_BALANCED)) return 0u;
-    }
-    if (count == 1u) {
-        if (parts != (MC_WIFI_PLAN | 1u) || eth_len > 768u-34u) return 0u;
-    } else if ((parts & ~MC_WIFI_PLAN) != 2u &&
-               ((parts & ~(MC_WIFI_PLAN | MC_WIFI_BALANCED)) != 3u ||
-                eth_len <= 1480u - 34u || !mc_wifi_slow_ack48(st))) return 0u;
-    /* Check space for the whole sequence before writing any header.
-     * This synchronous encoder owns the PN until all MPDUs are ready.
-     * Advance it in wire order without staging PNs on the stack. */
-    if (mc_rd_le16(st->tx_pn + 4u) == 0xffffu &&
-        mc_rd_le32(st->tx_pn) > 0xffffffffu - count) return 0u;
-    u32 bytes = eth_len - 6u;
-    u32 first = bytes, middle = 0u, offset = 0u;
-    if (count == 3u) {
-        const u16 *layout = mc_wifi_triple_lengths(out, parts);
-        first = layout[0] - 40u;
-        middle = layout[1] - 40u;
-        offset = first + 48u;
-        mc_wr_le16(out + offset + middle + 46u, (u16)(bytes - first - middle + 40u));
-    } else if (count == 2u) {
-        first = (bytes + 1u) >> 1;
-        u32 limit = mc_wifi_pair_cap(st, bytes + 80u) - 40u;
-        if (first > limit) first = limit;
-        middle = bytes - first;
-        offset = mc_wifi_pair_offset(bytes + 80u);
-        mc_wr_le16(out + offset - 2u, (u16)(first + 40u));
-    }
-    wmac_data_header(st, eth, out);
-    out[1] |= (u8)WLAN_FC1_PROTECTED;
-    if (count > 1u) mc_wr_le16(out + 2u, 60u);
-    /* Authenticate and encrypt in place. The forward CTR pass is
-     * safe when plaintext and ciphertext have the same address. */
-    u8 *pt = out + 32u;
-    memcpy(pt, k_llc_hdr, 6u);
-    memcpy(pt + 6u, eth + 12u, first - 6u);
-    if (count > 1u) out[1] |= 4u;
-    wmac_next_pn(st->tx_pn, st->tx_pn);
-    mc_ccmp_encrypt(st->ptk + 32u, out, st->tx_pn, pt, first, out + 24u);
-    if (count == 1u) return (bytes + 40u) | MC_WIFI_SINGLE | MC_WIFI_PLAN;
-    u8 *second = out + offset;
-    for (u32 i = 0; i < 24u; ++i) second[i] = out[i];
-    second[22] |= 1u;
-    if (count == 2u) second[1] &= (u8)~4u;
-    wmac_next_pn(st->tx_pn, st->tx_pn);
-    mc_ccmp_encrypt(st->ptk + 32u, second, st->tx_pn, eth + first + 6u, middle, second + 24u);
-    if (count == 2u) return (bytes + 80u) | (parts & MC_WIFI_PLAN);
-    u8 *last = second + middle + 48u;
-    for (u32 i = 0; i < 24u; ++i) last[i] = out[i];
-    last[22] |= 2u;
-    last[1] &= (u8)~4u;
-    wmac_next_pn(st->tx_pn, st->tx_pn);
-    mc_ccmp_encrypt(st->ptk + 32u, last, st->tx_pn, eth + first + middle + 6u,
-                    bytes - first - middle, last + 24u);
-    return (bytes + 120u) | MC_WIFI_TRIPLE | (parts & ~3u);
-}
-
 u32 mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211, u32 cap) {
     if (eth_len < (u32)ETH_HDR_LEN) return 0u;
     u32 pay_len = eth_len - (u32)ETH_HDR_LEN;
     if (pay_len > 1520u || cap < pay_len + 32u) return 0u;
+    /* The receiver (Addr1) selects the key. Even a broadcast Ethernet
+     * payload is unicast on the STA -> AP hop. The AP advertises GTK 1
+     * in M3 and keeps its group PN across pairwise key changes. */
+    u32 group = st->mode == WIFI_MODE_AP && (eth[0] & 1u);
+    u8 *pn = group ? st->tx_pn_gtk : st->tx_pn;
     if ((st->flags & WIFI_FLG_PTK_VALID) &&
-        (cap < pay_len + 48u || !wmac_next_pn(st->tx_pn, st->tx_pn))) return 0u;
+        (cap < pay_len + 48u || (group && !(st->flags & WIFI_FLG_GTK_VALID)) ||
+         !wmac_next_pn(pn, pn))) return 0u;
     wmac_data_header(st, eth, out80211);
 
     /* IEEE 802.11i: once PTK is installed, encrypt ALL unicast data frames including
@@ -649,7 +577,10 @@ u32 mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211
         llc_pt[6] = eth[12]; llc_pt[7] = eth[13];
         memcpy(llc_pt + 8u, eth + ETH_HDR_LEN, pay_len);
 
-        return 24u + mc_ccmp_encrypt(st->ptk + 32u, out80211, st->tx_pn, llc_pt, pay_len + 8u, out80211 + 24u);
+        u32 n = mc_ccmp_encrypt(group ? st->gtk : st->ptk + 32u, out80211, pn,
+                                llc_pt, pay_len + 8u, out80211 + 24u);
+        if (group) out80211[27] |= (u8)(st->gtk_idx << 6);
+        return 24u + n;
     }
 
     memcpy(out80211 + 24u, k_llc_hdr, 6u);
@@ -659,7 +590,7 @@ u32 mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211
 }
 
 i32 mc_wifi_unwrap_data(WifiMacState *st, const u8 *frame, u32 len, u8 *out_eth, u32 cap) {
-    if (len < 32u || (frame[0] & 0x0Cu) != (u8)WLAN_FC_TYPE_DATA) return -1;
+    if (cap < ETH_HDR_LEN || len < 32u || (frame[0] & 0x0Cu) != (u8)WLAN_FC_TYPE_DATA) return -1;
     u32 hlen = (frame[0] & 0x80u) ? 26u : 24u;
     if (len < hlen) return -1;
     u32 blen = len - hlen;
@@ -689,7 +620,9 @@ i32 mc_wifi_unwrap_data(WifiMacState *st, const u8 *frame, u32 len, u8 *out_eth,
         u32 tid = (frame[0] & 0x80u) ? (u32)(frame[24] & 0x07u) : 0u;
         u8 pn6[6];
         i32 d;
-        if (blen > sizeof(dec_buf)) return -1;
+        /* Both ciphers strip the 8-byte IV before writing plaintext.
+         * TKIP also writes MIC and ICV, so only discount the IV. */
+        if (blen > sizeof(dec_buf) + 8u) return -1;
 
         if (is_mcast) {
             if (!(st->flags & WIFI_FLG_GTK_VALID)) return -1;

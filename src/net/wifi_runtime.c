@@ -93,12 +93,7 @@ static union {
 } g_wifi_rx_scratch __attribute__((aligned(4)));
 #define g_wifi_rx802  g_wifi_rx_scratch.frame
 #define g_wifi_app_rx g_wifi_rx_scratch.app
-#if defined(ARCH_XTENSA)
-#define WRT_TX_CAP MC_WIFI_PAIR_BUF
-#else
-#define WRT_TX_CAP 1600
-#endif
-static u8  g_wifi_tx802[WRT_TX_CAP]  __attribute__((aligned(4)));
+static u8  g_wifi_tx802[1600] __attribute__((aligned(4)));
 static u8  g_wifi_eth_rx[1536] __attribute__((aligned(4)));
 static u8  g_wifi_eth_tx[1536] __attribute__((aligned(4)));
 static u8  g_wifi_app_tx[1280] __attribute__((aligned(4)));
@@ -434,135 +429,6 @@ static i32 wrt_tx_raw(const u8 *frame, u32 len) {
     return 0;
 }
 
-#if defined(ARCH_XTENSA)
-/* The S3 reports an established 7.5ms link. Never predict the
- * next TX budget from the previous grant. Keep one logical FIFO entry for both independently
- * acknowledged, non-QoS fragments. Do not modify encrypted raw frames. */
-extern u32 s3_wifi_pair_needed(void) __attribute__((weak));
-extern i32 s3_wifi_tx_pair(const u8 *, u32) __attribute__((weak));
-
-extern u16 g_s3_short_hint __attribute__((weak));
-extern void s3_wifi_draws(u8 *) __attribute__((weak));
-
-/* Estimate attempts for one layout using the SAME ordered CW prefix.
- * At 48/6, 42 us setup and a 20 us slot the 375 us fit test is
- * 178 + 20*cw + 4*ceil((8*len+54)/192) <= 375. This is a ranking
- * heuristic only. The actual launch always uses the live timer. */
-static u32 wrt_score(const u8 *cw, u32 a, u32 b, u32 c) {
-    for (u32 i = 0; i < 14u; i++) {
-        u32 slot = (cw[i >> 1] >> ((i & 1u) * 4u)) & 15u;
-        if (a + 120u * slot > 1169u) continue;
-        if (!b) return i + 1u;
-        a = b;
-        b = c;
-        c = 0;
-    }
-    /* Beyond the prefix prefer a remainder small enough for four
-     * long slots if sent as one MPDU. Preserve ties in each class. */
-    return 15u + (a + b + c >= 690u);
-}
-
-/* Compare the current policy first, preserving it on ties. Draw once
- * before encryption and consume in original order on PLCP0 enable,
- * including retries. No extra storage or speculative PN allocation. */
-static u32 wrt_plan(u32 len, u32 extra, u8 *dst, u32 parts) {
-    u16 *hint = (u16 *)mc_weak_ptr(&g_s3_short_hint);
-    void (*draw)(u8 *) = (void (*)(u8 *))mc_weak_ptr(s3_wifi_draws);
-    u32 raw = hint ? *hint : 0u;
-    if (!draw || raw < (56u << 10) || !(raw & 1023u) || (raw & 1023u) >= 448u ||
-        (len > 768u && len <= 1480u)) return parts;
-    u8 *cw = dst + (len <= 768u ? 824u : MC_WIFI_PAIR_BUF - 8u);
-    draw(cw);
-    u32 total = len + extra;
-    u32 first = (total + 1u) >> 1;
-    u32 cap = mc_wifi_pair_cap(&g_wifi_mac, total);
-    if (first > cap) first = cap;
-    u32 best = wrt_score(cw, first, total-first, 0u);
-    u32 chosen = 2u, id = 0u;
-    if (len <= 768u) {
-        u32 single = wrt_score(cw, len, 0u, 0u);
-        if (single < best || (single == best && !parts)) chosen = 1u;
-    } else {
-        for (u32 i = 0; i < 16u; i++) {
-            u32 a = mc_wifi_layout[i][0], b = mc_wifi_layout[i][1];
-            u32 score = wrt_score(cw, a, b, total + extra - a - b);
-            if (score < best || (score == best && parts == (3u | (i ? MC_WIFI_BALANCED : 0u)) && i <= 1u)) {
-                best = score;
-                id = i;
-                chosen = 3u;
-            }
-        }
-    }
-    cw[7] = (u8)((id << 4) | 14u);
-    return chosen | MC_WIFI_PLAN | (id == 1u ? MC_WIFI_BALANCED : 0u);
-}
-
-static u32 wrt_pair_link(u32 len, u32 extra, u8 *dst) {
-    u32 (*need)(void) = (u32 (*)(void))mc_weak_ptr(s3_wifi_pair_needed);
-    if (!need || len < 690u || (len <= 828u && len + extra > 820u)) return 0u;
-    u32 link = need();
-    if (!link || !mc_wifi_rt_coex_rx() || g_wifi_rate_lock || g_wifi_ofdm_fallback ||
-        !(g_wifi_mac.ap_supp_rates_hi & 12u) || !wrt_ofdm_tx_supported()) return 0u;
-    u32 parts = len > 1200u ? 2u : 0u;
-    if (!mc_wifi_slow_ack48(&g_wifi_mac)) return parts;
-    if (link > 1u) {
-        parts = len <= 1480u || link == 3u ? 2u :
-                link == 4u ? (3u | MC_WIFI_BALANCED) : 3u;
-    }
-    return wrt_plan(len, extra, dst, parts);
-}
-
-/* Called with a private destination before publishing a queued slot.
- * Only a fresh, locally originated open data frame can be divided here.
- * Each exchange contends separately and reserves SIFS + ACK only. */
-u32 mc_wifi_rt_open_pair(const u8 *f, u32 len, u8 *dst) {
-    if (len < 690u || len > 1556u || f[0] != WLAN_FC_TYPE_DATA ||
-        f[1] != WLAN_FC1_TODS || (f[22] & 15u) || (f[16] & 1u) ||
-        (g_wifi_mac.flags & WIFI_FLG_PTK_VALID) ||
-        !mc_wifi_rt_short_rate(f, len, 0, 1000, 0))
-        return 0;
-    for (u32 i = 0; i < 6; i++)
-        if (f[10+i] != g_wifi_mac.mac[i]) return 0;
-    u32 parts = wrt_pair_link(len, 24u, dst);
-    if (!parts) return 0u;
-    if ((parts & 3u) == 1u) {
-        for (u32 i = 0; i < len; i++) dst[i] = f[i];
-        return len | MC_WIFI_SINGLE | MC_WIFI_PLAN;
-    }
-    if ((parts & 3u) == 3u) {
-        const u16 *layout = mc_wifi_triple_lengths(dst, parts);
-        u32 first = layout[0], skip = first + layout[1] - 24u;
-        u8 *mid = dst + first + 8u;
-        u8 *last = dst + skip + 40u;
-        for (u32 i = 0; i < first; i++) dst[i] = f[i];
-        for (u32 i = 0; i < 24u; i++) mid[i] = last[i] = f[i];
-        for (u32 i = first; i < skip; i++) mid[24u+i-first] = f[i];
-        for (u32 i = skip; i < len; i++) last[24u+i-skip] = f[i];
-        dst[1] |= 4u;
-        mid[1] |= 4u;
-        mid[22] |= 1u;
-        last[22] |= 2u;
-        dst[2] = mid[2] = last[2] = 60u;
-        dst[3] = mid[3] = last[3] = 0u;
-        mc_wr_le16(last - 2u, (u16)(len - skip + 24u));
-        return (len + 48u) | MC_WIFI_TRIPLE | (parts & ~3u);
-    }
-    u32 first = (len + 25u) >> 1;
-    u32 limit = mc_wifi_pair_cap(&g_wifi_mac, len + 24u);
-    if (first > limit) first = limit;
-    u8 *second = dst + mc_wifi_pair_offset(len + 24u);
-    mc_wr_le16(second - 2u, (u16)first);
-    for (u32 i = 0; i < first; i++) dst[i] = f[i];
-    for (u32 i = 0; i < 24; i++) second[i] = f[i];
-    for (u32 i = first; i < len; i++) second[24+i-first] = f[i];
-    dst[1] |= 4u;
-    second[22] |= 1u;
-    dst[2] = second[2] = 60;
-    dst[3] = second[3] = 0;
-    return (len + 24u) | (parts & MC_WIFI_PLAN);
-}
-#endif
-
 static i32 wrt_wrap_and_tx(const u8 *eth, u32 eth_len) {
     if (eth_len == 0u) return 0;
     if (g_wifi_rate_up_pend != 0u &&
@@ -572,23 +438,6 @@ static i32 wrt_wrap_and_tx(const u8 *eth, u32 eth_len) {
         wrt_apply_tx_rate((g_wifi_ofdm_fallback && !(g_wifi_mac.ap_caps & WIFI_APCAP_OFDM))
                           ? (u8)WIFI_TX_RATE_1M : (u8)WIFI_TX_RATE_6M);
     }
-#if defined(ARCH_XTENSA)
-    if (eth_len >= 656u && eth_len <= 1522u && (g_wifi_mac.flags & WIFI_FLG_PTK_VALID)) {
-        u32 parts = 0u;
-        if (!((eth[0] | g_wifi_mac.bssid[0]) & 1u) && mc_rd_be16(eth+12u) != ETHERTYPE_EAPOL)
-            parts = wrt_pair_link(eth_len + 34u, 40u, g_wifi_tx802);
-        i32 (*send_pair)(const u8 *, u32) =
-            (i32 (*)(const u8 *, u32))mc_weak_ptr(s3_wifi_tx_pair);
-        if (parts && send_pair) {
-            u32 total = mc_wifi_wrap_fragments(&g_wifi_mac, eth, eth_len, g_wifi_tx802,
-                                               sizeof(g_wifi_tx802), parts);
-            if (total) {
-                ++g_wifi_tx_cnt;
-                return send_pair(g_wifi_tx802, total);
-            }
-        }
-    }
-#endif
     u32 wlen = mc_wifi_wrap_data(&g_wifi_mac, eth, eth_len, g_wifi_tx802, sizeof(g_wifi_tx802));
     if (wlen > 0u) {
         g_wifi_tx_cnt++;
@@ -709,14 +558,10 @@ u32 mc_wifi_rt_short_rate(const u8 *frame, u32 len, u32 saved, u32 budget_us, u3
     static const u8 mbps[] = {6, 9, 12, 18, 24, 36, 48, 54};
     static const u8 plcp[] = {11, 15, 10, 14, 9, 13, 8, 12};
     const u8 *ap = g_wifi_mac.bssid;
-    /* Only private FIFO entries have fragment tags. In a triple
-     * the tag order is 5,7,6 (first, middle, final). */
-    u32 part = saved >> 5;
-    saved &= 31u;
     if (budget_us < 354u || budget_us > 1000u ||
         !frame || !mc_wifi_rt_coex_rx() || g_wifi_rate_lock || g_wifi_ofdm_fallback ||
         (saved != WIFI_TX_RATE_1M && saved != WIFI_TX_RATE_6M) ||
-        len < 24u || len > 1556u || part > 7u || part == 3u || part == 4u || (frame[4] & 1u) ||
+        len < 24u || len > 1556u || (frame[4] & 1u) ||
         !(frame[4] | frame[5] | frame[6] | frame[7] | frame[8] | frame[9]) ||
         frame[4] != ap[0] || frame[5] != ap[1] || frame[6] != ap[2] ||
         frame[7] != ap[3] || frame[8] != ap[4] || frame[9] != ap[5] ||
@@ -725,16 +570,13 @@ u32 mc_wifi_rt_short_rate(const u8 *frame, u32 len, u32 saved, u32 budget_us, u3
     if (len == 24u) {
         /* Locally generated awake keepalive. It can otherwise strand
          * all subsequent data behind it on sub-millisecond grants. */
-        if (part || frame[0] != 0x48 || (frame[1] & ~8u) != 1u || (frame[22] & 15u))
+        if (frame[0] != 0x48 || (frame[1] & ~8u) != 1u || (frame[22] & 15u))
             return 0;
         for (u32 i = 0; i < 6; i++)
             if (frame[10+i] != g_wifi_mac.mac[i] || frame[16+i] != ap[i]) return 0;
     } else if (len < 32u || frame[0] != WLAN_FC_TYPE_DATA ||
-               (frame[1] & 7u) != ((part & 1u) ? 5u : 1u) ||
-               (frame[22] & 15u) != (part == 6u ? 2u : !!(part & 2u)) ||
-               (part && (len > 852u || (frame[16] & 1u))) ||
-               (!(part & 2u) && !(frame[1] & WLAN_FC1_PROTECTED) &&
-                frame[30] == 0x88 && frame[31] == 0x8e)) return 0;
+               (frame[1] & 7u) != WLAN_FC1_TODS || (frame[22] & 15u) ||
+               (!(frame[1] & WLAN_FC1_PROTECTED) && frame[30] == 0x88 && frame[31] == 0x8e)) return 0;
     u32 rates = ((u32)g_wifi_mac.ap_supp_rates_lo >> 4) |
                 ((u32)g_wifi_mac.ap_supp_rates_hi << 4);
     /* Long-slot DIFS, SIFS, ACK at 6M, preamble, signal extension,
@@ -3788,13 +3630,20 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                 }
             }
 #if MC_HAS_WIFI
-            /* Active Wi-Fi liveness watchdog & keepalive (prevents AP inactivity eviction & catches silent deauth) */
+            /* Shorten the existing gateway probe sequence only when
+             * both the associated BSSID and unicast have gone quiet.
+             * Foreign traffic can keep RX DMA alive indefinitely. A
+             * missed beacon by itself must not tear down the link. */
+            u32 probe_ms = 20000u;
+#if defined(ARCH_XTENSA)
+            if (g_wifi_beacon_period_us && now_ms - g_wifi_beacon_ms >= 6000u) probe_ms = 6000u;
+#endif
             if (!g_wifi_ps_asleep && g_wifi_net.gw != 0u &&
-                (u32)(now_ms - g_wifi_unicast_rx_ms) >= 20000u) {
+                (g_wifi_ka_probes || now_ms - g_wifi_unicast_rx_ms >= probe_ms)) {
                 if (g_wifi_ka_probes == 0u || (u32)(now_ms - g_wifi_ka_ms) >= 3000u) {
                     g_wifi_ka_ms = now_ms;
                     if (g_wifi_ka_probes >= 4u) {
-                        /* 4 gateway ARP probes unanswered (~32s unicast silence) -> link dead, recover & re-auth */
+                        /* 4 gateway ARP probes unanswered (18s after beacon loss or 32s otherwise) -> link dead, recover & re-auth */
                         wrt_on_link_down(now_ms, 0u);
                         g_wifi_rx_stalls = 0u;
                         wrt_ps_hold_awake(now_ms, 1500u);

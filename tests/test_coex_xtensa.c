@@ -11,7 +11,7 @@ extern void s3_coex_force_bt(void);
 extern void s3_coex_prepare_flash(void);
 extern u32 s3_coex_wifi_allowed(u32 duration_ms);
 extern u32 g_s3_coex_grants[4], g_s3_tdm_p0_grace;
-extern u16 g_s3_short_us, g_s3_short_hint;
+extern u32 g_s3_short_us;
 extern i32 hal_wifi_tx_raw(const u8 *frame, u32 len);
 extern void hal_wifi_set_tx_rate(u32 rate);
 extern void hal_wifi_set_channel(u32 channel);
@@ -301,10 +301,11 @@ static void test_repeated_handover(void) {
      * Alternate the order of the controller poll and the next arrival. */
     static const u32 periods[] = {25, 30, 45, 60};
     u32 anchor = 1400, aborts = g_s3_coex_tx_aborts;
+    u32 full = g_s3_wifi_queue_stats[2];
     poll(1310, 1);
     g_s3_coex_last_us = anchor - 10;
-    for (u32 i = 0; i < 4000; ++i) {
-        u32 interval = periods[i & 3u];
+    for (u32 i = 0; i < 5000; ++i) {
+        u32 interval = i < 4000 ? periods[i & 3u] : 40u;
         u32 window = interval > 43u ? 28u : interval - 15u;
         g_s3_conn_intv_ms = interval;
         poll(anchor - 1, 1);
@@ -325,7 +326,7 @@ static void test_repeated_handover(void) {
         now += (i >> 2) & 1u;
         TXQ0 = 0;
         frame[5] = (u8)i;
-        CHECK_EQ(hal_wifi_tx_raw(frame, 64), 0, "late arrival queued");
+        CHECK_EQ(hal_wifi_tx_raw(frame, i < 4000 ? 64 : 1556), 0, "late arrival queued");
         CHECK_EQ(TXQ0, 0, "no late TX even if controller poll delayed");
         poll(now, 1);
         CHECK_EQ(g_s3_tx_pend_cnt, 1, "one deferred frame per cycle");
@@ -335,10 +336,11 @@ static void test_repeated_handover(void) {
     ++g_xt_irq_rwble;
     poll(anchor, 0);
     CHECK_EQ(g_s3_tx_pend_cnt, 0, "last deferred frame drained");
-    CHECK_EQ(g_s3_coex_tx_aborts, aborts, "no forced aborts across 4000 intervals");
+    CHECK_EQ(g_s3_coex_tx_aborts, aborts, "no forced aborts across 5000 intervals");
+    CHECK_EQ(g_s3_wifi_queue_stats[2], full, "no queue refusals at 40ms");
     TXQ0 = 0;
     s3_coex_force_bt();
-    t_pass("S3 4000 repeated handovers at 25/30/45/60ms intervals");
+    t_pass("S3 4000 repeated handovers at 25/30/45/60ms and 1000 at 40ms");
 }
 
 static void test_wrap(void) {
@@ -1137,7 +1139,7 @@ static void test_late_ofdm(void) {
     /* A proposed 875 us during a live BLE event must not replace
      * the previous, committed budget used by the TX encoder. */
     now += 10;
-    g_s3_short_hint = g_s3_short_us = 367;
+    g_s3_short_us = 367;
     g_s3_tdm_irq_ms = now-2;
     g_s3_tdm_sample_ms = now-1;
     g_s3_tdm_irq_seen = ++g_xt_irq_rwble;
@@ -1148,7 +1150,6 @@ static void test_late_ofdm(void) {
     g_s3_em_et[4] = 8;
     s3_ble_ctrl_poll();
     CHECK_EQ(g_s3_short_us,367,"ET rejects tentative budget");
-    CHECK_EQ(g_s3_short_hint,367,"ET preserves confirmed hint");
     CHECK(g_s3_coex_phase && !(TXQ0&TX_BUSY) && !depth,"no launch on live ET");
     g_s3_em_et[4] = 0;
     for (u32 step=0; step<56; ++step) {
@@ -1184,13 +1185,12 @@ static void test_late_ofdm(void) {
         }
         u32 budget=n<=2?375:n<=42?599:600;
         CHECK_EQ(TIMER0&0xffffff,budget,"measured setup, exact remainder");
-        CHECK_EQ(g_s3_short_hint&1023u,budget,"hint tracks actual enabled budget");
         CHECK_EQ(REG(0x60033D04u),0x820000ffu|((n&15u)<<12),"all 16 EDCA draws with PTI, AIFS and timeout");
         CHECK_EQ(PLCP1,0xc618,"1556+4 at 54 Mbps");
         CHECK_EQ(TXQ0&TX_BUSY,TX_BUSY,"late armed");
         CHECK_EQ(g_s3_tx_pend_cnt,n<=2?3:n<=42?2:1,"head reserved until release");
         u8 *dma=(u8*)g_s3_tx_desc[1];
-        CHECK(dma==g_s3_tx_pend_buf+832*g_s3_tx_pend_tail,"pinned DMA source");
+        CHECK(dma==g_s3_tx_pend_buf+1600*g_s3_tx_pend_tail,"pinned DMA source");
         CHECK_EQ(!!(dma[1]&8),n!=1 && n!=3 && n!=43,"Retry only for cancelled head");
         CHECK(!s3_coex_wifi_allowed(1),"no reuse");
         CLOCK = START0+budget-1;
@@ -1226,7 +1226,6 @@ static void test_late_ofdm(void) {
         s3_ble_ctrl_stop();
         CHECK(!depth && !g_s3_ble_running && !(TIMER0>>31) && !(TXQ0&TX_BUSY),"stop releases radio");
         CHECK_EQ(g_s3_tx_pend_cnt,busy,"retire completed DMA only");
-        CHECK_EQ(g_s3_short_hint,0,"stop clears stale pressure");
         s3_wifi_flush_pending_tx();
         CHECK(!g_s3_tx_pend_cnt,"no stranded head after stop");
         CHECK_EQ(!!(TXQ0&TX_BUSY),busy,"ordinary retry after stop");
@@ -1356,9 +1355,7 @@ static void test_timer_rejection(void) {
         u32 count = g_s3_coex_grants[0];
         u32 t = now;
         g_s3_coex_grants[3] = 0; /* simulate a reboot for each fault */
-        g_s3_short_hint=375;
         poll(t + 25, 0);
-        CHECK_EQ(g_s3_short_hint,0,"bad TIMER0 readback invalidates hint");
         CHECK_EQ(g_s3_coex_grants[3], 1, "sticky fallback on bad readback");
         poll(t + 53, 1);
         poll(t + 78, 1);
@@ -1387,7 +1384,130 @@ static void test_timer_rejection(void) {
 #ifdef COEX_SWEEP
 #include "coex_matrix.inc"
 #else
-#include "coex_pairs.inc"
+static u32 rf_writes, rf_digest;
+static void check_rf(u32 block, u32 host, u32 reg, u32 data) {
+    u32 row[] = {block, host, reg, data};
+    ++rf_writes;
+    for (u32 i = 0; i < 4; ++i) rf_digest = (rf_digest ^ row[i]) * 16777619u;
+}
+static void check_rf_mask(u32 b, u32 h, u32 r, u32 hi, u32 lo, u32 value) {
+    CHECK_EQ(rf_writes, 35, "RF mask operation in order");
+    check_rf(b, h, r, hi);
+    rf_digest = (rf_digest ^ lo) * 16777619u;
+    rf_digest = (rf_digest ^ value) * 16777619u;
+}
+
+static void test_radio_init(void) {
+    extern u32 s3_ble_dyn_prio_get(u8 *, u8 *);
+    u8 p[5] = {23, 23, 23, 23, 23};
+    CHECK_EQ(s3_ble_dyn_prio_get(p+1, p+3), 0, "OSI +176 succeeds");
+    CHECK_EQ(p[1] | p[3], 0, "both dynamic priority flags disabled");
+    CHECK_EQ(p[0]+p[2]+p[4], 69, "ROM outputs are bytes");
+    p[1] = p[3] = 9;
+    CHECK_EQ(s3_ble_dyn_prio_get(p+1, 0), 0x102, "missing second output");
+    CHECK_EQ(s3_ble_dyn_prio_get(0, p+3), 0x102, "missing first output");
+    CHECK_EQ(p[1] | p[3], 0, "initialize valid output on error");
+    t_pass("S3 BLE OSI +176 output width, flags and invalid pointers");
+
+    extern u32 *g_s3_phy_funs;
+    extern void _s3_wifi_i2c_rf_cfg(void);
+    static u32 phy[0x19c/4];
+    u32 *old = g_s3_phy_funs;
+    phy[0x190/4] = (u32)check_rf;
+    phy[0x198/4] = (u32)check_rf_mask;
+    g_s3_phy_funs = phy;
+    for (u32 i=0; i<2; ++i) {
+        rf_writes = 0;
+        rf_digest = 2166136261u;
+        _s3_wifi_i2c_rf_cfg();
+        CHECK_EQ(rf_writes, 39, "all RF writes");
+        CHECK_EQ(rf_digest, 0xca5a9ef6u, "ordered arguments of CX15 ROM calls");
+    }
+    g_s3_phy_funs = old;
+    t_pass("S3 RF init and wake ROM writes match CX15");
+}
+
+#define EDCA REG(0x60033D04u)
+#define PLCP2 REG(0x600342FCu)
+#define DONE REG(0x60033CB0u)
+#define ERROR_IRQ REG(0x60033CA8u)
+#define PMD REG(0x60034320u)
+
+static void test_solo(void) {
+    extern u32 hal_wifi_poll_rx(u8 *, u32);
+    extern i32 hal_wifi_tx_wait_ack(u32);
+    extern u32 s3_wifi_tx_result(void), g_s3_rx_desc[];
+    extern u32 g_s3_tx_pend_head;
+    extern u8 g_s3_tx_cw[];
+    u8 pkt[34] = {8, 1, 0, 0, 2};
+    g_s3_wifi_up = 1;
+    g_esp_sim_flash_ptr = g_s3_ble_running = g_s3_coex_phase = g_s3_wifi_ch_pend = 0;
+    g_s3_tx_pend_cnt = g_s3_tx_pend_head = g_s3_tx_pend_tail = 0;
+    g_s3_tx_cw[0] = g_s3_tx_cw[1] = 0;
+    REG(0x6003507Cu) = ~0u;
+    hal_wifi_set_tx_rate(11);
+    static const u8 cw[] = {15, 31, 63, 63, 63, 127, 255, 255, 15};
+    static const u8 result[] = {4, 1, 2, 3, 3, 1, 2, 2, 0};
+    static const u32 status[] = {0, 0, 0x5000, 0, 0x40c0, 0x4003, 0x4002, 0x5000, 0};
+    for (u32 i=0; i<sizeof(cw); ++i) {
+        TXQ0 = 0;
+        DONE = i != 0;
+        ERROR_IRQ = i==1 ? 1 : (i==3 ? 65536 : 0);
+        PMD = status[i];
+        CHECK_EQ(s3_wifi_tx_result(), result[i], "TX cause");
+        CHECK_EQ(hal_wifi_tx_wait_ack(0), i==8, "confirmed ACK only");
+        CHECK_EQ(hal_wifi_tx_raw(pkt, 32), 0, "solo TX");
+        CHECK_EQ(EDCA, 0x420000ffu | ((u32)cw[i]<<12), "solo CW progression");
+        CHECK_EQ(PLCP2, 0x144440, "solo data PTI");
+        CHECK_EQ(REG(0x60034314u) & 0x00403fffu, 0x004002e0, "legacy OFDM CTRL2");
+        CHECK_EQ(REG(0x60034310u), 0x30400024, "legacy OFDM HTSIG");
+        CHECK_EQ(g_s3_tx_pend_cnt, 0, "no duplicate software retry");
+    }
+    t_pass("S3 TX status, CW escalation, saturation, error hold and ACK reset");
+    static const u8 pti[] = {2,1,1,2,3,3,4,4,10,1,14,4};
+    for (u32 i=0; i<sizeof(pti); ++i) {
+        TXQ0 = 0;
+        pkt[0] = i<8 ? 0x88 : (i==8 ? 0x48 : (i==9 ? 0xb0 : (i==10 ? 0x80 : 8)));
+        pkt[1] = i<4 ? 3 : 1;
+        pkt[4] = i>=10 ? 255 : 2;
+        pkt[16] = 255; /* ToDS destination multicast, receiver unicast */
+        pkt[i<4 ? 30 : 24] = i;
+        CHECK_EQ(hal_wifi_tx_raw(pkt, 32), 0, "PTI launch");
+        CHECK_EQ(EDCA, ((u32)(pti[i]>10 ? 10 : pti[i])<<28) | 0x0200f0ffu, "EDCA PTI");
+        CHECK_EQ(PLCP2, 0x100000u | pti[i]*0x11110u, "PLCP2 PTI");
+        CHECK_EQ((TXQ0>>24)&1, i<10, "ACK by receiver address");
+        TXQ0 = 0;
+        CHECK_EQ(hal_wifi_tx_wait_ack(0), i<10, "no group ACK");
+    }
+    t_pass("S3 frame PTI, QoS WDS offset, group and ToDS ACK policy");
+
+    /* Poll across WDEV wrap, preserve an active RX ring, then restart an
+     * exhausted one. TX abort must leave the next FIFO frame intact. */
+    CLOCK = ~50000u;
+    pkt[4] = 2;
+    pkt[5] = 43;
+    CHECK_EQ(hal_wifi_tx_raw(pkt, 32), 0, "launch before wrap");
+    pkt[5] = 87;
+    CHECK_EQ(hal_wifi_tx_raw(pkt, 32), 0, "queue behind busy TX");
+    CHECK_EQ(g_s3_tx_pend_cnt, 1, "defer without spinning");
+    REG(0x60033084u) = 1u<<31;
+    REG(0x6003308Cu) = 1;
+    REG(0x60033088u) = 99;
+    ERROR_IRQ = 1;
+    CLOCK += 99999;
+    hal_wifi_poll_rx(frame, sizeof(frame));
+    CHECK_EQ(g_s3_tx_buf[5], 43, "live DMA untouched");
+    CHECK_EQ(REG(0x60033088u), 99, "active RX not reset");
+    REG(0x6003308Cu) = 0;
+    CLOCK++;
+    hal_wifi_poll_rx(frame, sizeof(frame));
+    CHECK_EQ(REG(0x60033088u), (u32)g_s3_rx_desc, "RX ring restored");
+    CHECK_EQ(g_s3_tx_buf[5], 87, "send next frame after a stuck TX");
+    CHECK_EQ(g_s3_tx_pend_cnt, 0, "FIFO drained");
+    CHECK_EQ(g_s3_tx_cw[0], 15, "abort discards stale collision");
+    t_pass("S3 nonblocking solo RX and stalled TX recovery across WDEV wrap");
+}
+
 void test_main(void) {
     test_handover();
     test_tx_budget();
@@ -1418,7 +1538,8 @@ void test_main(void) {
 #ifndef COEX_ROM_ELF
     test_timer_rejection();
 #endif
-    test_pair_status();
+    test_radio_init();
+    test_solo();
     sys_exit(0);
 }
 #endif

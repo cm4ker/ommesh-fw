@@ -903,6 +903,11 @@ static void rv32_test_3_repeated_pairing_saved(void) {
 #elif defined(ARCH_XTENSA)
 
 #include "../src/include/mc_ble_recovery.h"
+#include "mc_ble.h"
+
+extern u32  hal_s3_ble_link_info(void);
+extern u32  hal_s3_ble_snapshot_bonds(const u8 **out_ptr, u32 *dirty);
+extern u32  g_s3_supervision_ms;
 
 extern u32  hal_ble_start(const char *node_name, u32 pin, const u8 *bonds, u32 bonds_len, u32 is_ota);
 extern u32  g_s3_coex_llcp_hold_ms;
@@ -950,6 +955,7 @@ static struct {
     /* Captured HCI CMD & ACL TX */
     u32 hci_cmd_cnt;
     u16 last_cmd_op;
+    u8  hci_cmd_rc;
     u8  last_cmd_pkt[40];
     u32 last_cmd_len;
     u32 acl_frag_cnt;
@@ -988,7 +994,7 @@ u32  s3_ble_ctrl_send_hci(const u8 *pkt, u32 len) {
         u32 n = len < sizeof(g_s3.last_cmd_pkt) ? len : sizeof(g_s3.last_cmd_pkt);
         memcpy(g_s3.last_cmd_pkt, pkt, n);
         g_s3.last_cmd_len = n;
-        return 0;
+        return g_s3.hci_cmd_rc;
     }
     if (pkt[0] == 0x02 && len >= 5) { /* HCI ACL Data */
         u8 pb = (pkt[2] >> 4) & 3;
@@ -1004,12 +1010,12 @@ u32  s3_ble_ctrl_send_hci(const u8 *pkt, u32 len) {
     return 0;
 }
 
-static void s3_inject_acl_att(u16 handle, const u8 *att, u32 att_len, int split_frags) {
+static void s3_inject_l2cap(u16 handle, u16 cid, const u8 *pdu, u32 len, int split_frags) {
     u8 sdu[264];
-    wr_le16(sdu + 0, (u16)att_len);
-    wr_le16(sdu + 2, 0x0004);
-    memcpy(sdu + 4, att, att_len);
-    u32 total = 4 + att_len;
+    wr_le16(sdu + 0, (u16)len);
+    wr_le16(sdu + 2, cid);
+    memcpy(sdu + 4, pdu, len);
+    u32 total = 4 + len;
     u8 acl[280];
     if (!split_frags || total <= 12) {
         acl[0] = 0x02;
@@ -1030,6 +1036,10 @@ static void s3_inject_acl_att(u16 handle, const u8 *att, u32 att_len, int split_
         memcpy(acl + 5, sdu + 12, total - 12);
         s3_hci_on_rx_from_ctrl(acl, 5 + (total - 12));
     }
+}
+
+static void s3_inject_acl_att(u16 handle, const u8 *att, u32 len, int split_frags) {
+    s3_inject_l2cap(handle, 4, att, len, split_frags);
 }
 
 static void xtensa_test_1_start_conn_ltk_and_enc(void) {
@@ -1375,17 +1385,21 @@ u8 g_s3_em_et[256] __attribute__((aligned(16)));    /* weak in ble_s3_hci.inc */
 extern u32  g_s3_ble_wedge_cnt;
 extern void hal_s3_ble_flash_quiet(void);
 
-static void s3_connect(u16 handle, const u8 *peer6, u16 intv_units) {
-    u8 evt[22];
-    memset(evt, 0, sizeof(evt));
-    evt[0] = 0x04; evt[1] = 0x3E; evt[2] = 19; evt[3] = 0x01; evt[4] = 0x00;
+static void s3_connect_as(u16 handle, const u8 *peer6, u16 intv_units, u8 type) {
+    u8 evt[34] = {4, 0x3e};
+    u8 n = (type >= 2) ? 34 : 22;
+    evt[2] = n - 3;
+    evt[3] = (type >= 2) ? 0x0a : 1;
     wr_le16(evt + 5, handle);
-    evt[7] = 0x01; evt[8] = 0x00;
+    evt[7] = 0x01; evt[8] = type;
     memcpy(evt + 9, peer6, 6);
-    wr_le16(evt + 15, intv_units);
-    wr_le16(evt + 17, 0);
-    wr_le16(evt + 19, 500);                          /* 5000 ms supervision */
-    s3_hci_on_rx_from_ctrl(evt, 22);
+    wr_le16(evt + n - 7, intv_units);
+    wr_le16(evt + n - 3, 500);                       /* 5000 ms supervision */
+    s3_hci_on_rx_from_ctrl(evt, n);
+}
+
+static void s3_connect(u16 handle, const u8 *peer6, u16 intv_units) {
+    s3_connect_as(handle, peer6, intv_units, 0);
 }
 
 static void s3_enc_on(u16 handle) {
@@ -1396,6 +1410,403 @@ static void s3_enc_on(u16 handle) {
 static void s3_disconnect(u16 handle) {
     u8 d[7] = { 4, 0x05, 4, 0, (u8)handle, (u8)(handle >> 8), 0x13 };
     s3_hci_on_rx_from_ctrl(d, 7);
+}
+
+/* Reconnect through H4 events only. A matching address, successful encryption
+ * without an LTK reply, and an LTK reply alone are all insufficient. */
+static void s3_ltk_request(u16 handle, const u8 *key) {
+    u8 req[16] = {4, 0x3e, 13, 5};
+    wr_le16(req + 4, handle);
+    u32 before = g_s3.hci_cmd_cnt;
+    s3_hci_on_rx_from_ctrl(req, sizeof(req));
+    CHECK_EQ(g_s3.hci_cmd_cnt, before + 1, "cccd_ltk_reply_count");
+    CHECK_EQ(g_s3.last_cmd_op, key ? 0x201a : 0x201b, "cccd_ltk_reply");
+    if (key) CHECK_MEM(g_s3.last_cmd_pkt + 6, key, 16, "cccd_same_ltk");
+    CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, 0, "cccd_not_before_encryption");
+}
+
+static void s3_cccd_write(u16 handle, u8 opcode, u16 value) {
+    u8 write[5] = {opcode, 12, 0};
+    wr_le16(write + 3, value);
+    s3_inject_acl_att(handle, write, sizeof(write), 0);
+    CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, value & 1, "cccd_write_accepted");
+}
+
+static void xtensa_test_llcp_boundaries(void) {
+    extern u32 g_s3_conn_intv_ms;
+    const u8 peer[6] = {1,2,3,4,5,6};
+    u8 params[14] = {4,0x3e,11,6,0x33,0,6,0,12,0,0,0,0xf4,1};
+    u8 update[13] = {4,0x3e,10,3,0,0x33,0,6,0,0,0,10,0};
+    const u8 stale_ltk[16] = {4,0x3e,13,5,0x33,0x10};
+    const u8 stale_disc[7] = {4,5,4,0,0x33,0x10,8};
+    const u8 stale_refresh[6] = {4,0x30,3,0,0x34,0};
+    s3_sim_reset();
+    CHECK_EQ(hal_ble_start("LLCP", 123456, 0, 0, 0), 1, "llcp_start");
+    hal_ble_poll(0u - 650u);
+    s3_connect_as(0x33, peer, 6, 4);
+    CHECK_EQ(hal_ble_is_connected(), 0, "llcp_reserved_peer_type");
+    s3_connect(0x0f00, peer, 6);
+    CHECK_EQ(hal_ble_is_connected(), 0, "llcp_reserved_handle");
+    s3_connect(0x1033, peer, 6);
+    CHECK_EQ(hal_ble_is_connected(), 0, "llcp_no_high_bits_alias");
+    s3_connect(0x33, peer, 6);
+    CHECK_EQ(g_s3_coex_llcp_hold_ms, 0u - 450u, "llcp_initial_near_wrap");
+    u32 cmds = g_s3.hci_cmd_cnt;
+    params[5] = 0x10; /* reserved high bits are not ACL flags on HCI events */
+    s3_hci_on_rx_from_ctrl(params, sizeof(params));
+    s3_hci_on_rx_from_ctrl(stale_ltk, sizeof(stale_ltk));
+    s3_hci_on_rx_from_ctrl(stale_disc, sizeof(stale_disc));
+    CHECK_EQ(g_s3.hci_cmd_cnt, cmds, "llcp_reject_reserved_bits");
+    CHECK_EQ(hal_ble_is_connected(), 1, "llcp_reject_reserved_disconnect");
+    params[5] = 0;
+    s3_hci_on_rx_from_ctrl(params, sizeof(params));
+    CHECK_EQ(g_s3_coex_llcp_hold_ms, 1, "llcp_never_wrap_to_zero");
+    s3_ltk_request(0x33, 0);
+    CHECK_EQ(g_s3_coex_llcp_hold_ms, 1, "llcp_shorter_hold_never_truncates");
+    s3_hci_on_rx_from_ctrl(stale_refresh, sizeof(stale_refresh));
+    update[4] = 8;
+    s3_hci_on_rx_from_ctrl(update, sizeof(update));
+    update[4] = 0;
+    s3_hci_on_rx_from_ctrl(update, sizeof(update) - 1);
+    CHECK_EQ(g_s3_supervision_ms, 5000, "llcp_unconfirmed_timeout_ignored");
+    CHECK_EQ(g_s3_coex_llcp_hold_ms, 1, "llcp_only_current_success_releases");
+    /* Exercise every 16-bit decoder input, including reserved values.
+     * These are field tests, not 65536 physically negotiated links. */
+    for (u32 raw = 0; raw < 65536; raw++) {
+        wr_le16(update + 7, (u16)raw);
+        wr_le16(update + 11, (u16)raw);
+        s3_hci_on_rx_from_ctrl(update, sizeof(update));
+        CHECK_EQ(g_s3_supervision_ms, raw >= 10 && raw <= 3200 ? raw * 10 : 0,
+                 "llcp_supervision_units");
+        CHECK_EQ(g_s3_conn_intv_ms, raw >= 6 && raw <= 3200 ? (raw * 5) >> 2 : 0,
+                 "llcp_interval_units");
+    }
+    wr_le16(update + 7, 3200);
+    wr_le16(update + 11, 3200);
+    s3_hci_on_rx_from_ctrl(update, sizeof(update));
+    CHECK_EQ(g_s3_coex_llcp_hold_ms, 0, "llcp_confirmed_released");
+    s3_hci_on_rx_from_ctrl(params, sizeof(params));
+    CHECK_EQ(g_s3_coex_llcp_hold_ms, 1850, "llcp_2500_cap_crossing_wrap");
+    s3_disconnect(0x33);
+    CHECK_EQ(g_s3_coex_llcp_hold_ms, 0, "llcp_disconnect_released");
+    hal_ble_stop();
+    t_pass("xtensa_s3_llcp_wrap_and_65536_parameter_values");
+}
+
+static void xtensa_test_cccd_reconnect(void) {
+    u8 bonds[4][50] = {{0}};
+    for (u32 i = 0; i < 4; i++) {
+        bonds[i][1] = (u8)(i + 1);
+        bonds[i][6] = 0xd4;
+        bonds[i][23] = (u8)(0x20 + i);
+    }
+    for (u32 i = 0; i < 16; i++) bonds[0][7+i] = (u8)(0xa0 + i);
+    const u8 *addr = bonds[0] + 1, *key = bonds[0] + 23;
+    s3_sim_reset();
+    CHECK_EQ(hal_ble_start("CCCD", 123456, (const u8 *)bonds, sizeof(bonds), 0), 1, "cccd_start");
+    s3_connect(1, addr, 6);
+    s3_ltk_request(1, key);
+    s3_enc_on(1);
+    CHECK_EQ(hal_s3_ble_link_info() >> 16 & 3, 2, "cccd_initial_off");
+    const u8 *packed;
+    CHECK_EQ(hal_ble_take_bonds_dirty(&packed), sizeof(bonds), "cccd_lru_export");
+    CHECK_MEM(packed + 150, bonds[0], 50, "cccd_lru_moved_key");
+    CHECK_MEM(packed, (const u8 *)bonds + 50, 150, "cccd_lru_unchanged_others");
+    s3_cccd_write(1, 0x12, 1);
+    CHECK_EQ(hal_ble_take_bonds_dirty(&packed), 0, "cccd_no_extra_flash_write");
+    u32 diag[4];
+    u8 disc[7] = {4, 5, 4, 0, 2, 0, 8};
+    s3_hci_on_rx_from_ctrl(disc, sizeof(disc));
+    CHECK_EQ(hal_ble_is_connected(), 1, "supervision_stale_handle");
+    disc[4] = 1; disc[3] = 8;
+    s3_hci_on_rx_from_ctrl(disc, sizeof(disc));
+    CHECK_EQ(hal_ble_is_connected(), 1, "supervision_disconnect_failed");
+    CHECK_EQ(g_s3_supervision_ms, 5000, "supervision_still_live");
+    disc[3] = 0;
+    s3_hci_on_rx_from_ctrl(disc, sizeof(disc));
+    hal_ble_diag(diag);
+    CHECK_EQ(diag[1] >> 24, 8, "supervision_reason_08");
+    CHECK_EQ(diag[3] >> 24, 8, "supervision_event_reason");
+    CHECK_EQ(g_s3_supervision_ms, 0, "supervision_expired");
+    CHECK_EQ(g_s3_coex_llcp_hold_ms, 0, "supervision_releases_llcp");
+    t_pass("xtensa_s3_supervision_timeout_08");
+
+    for (u32 i = 1; i < 4; i++) {
+        s3_connect(1, bonds[i] + 1, 6); /* same handle, different LRU slot */
+        s3_ltk_request(1, bonds[i] + 23);
+        s3_enc_on(1);
+        CHECK_EQ(hal_s3_ble_link_info() >> 16 & 3, 2, "cccd_no_crossover");
+        s3_disconnect(1);
+    }
+    s3_connect(2, addr, 6);
+    s3_enc_on(2);
+    CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, 0, "cccd_requires_ltk");
+    s3_disconnect(2);
+    s3_connect(3, addr, 6);
+    g_s3.hci_cmd_rc = 1;
+    s3_ltk_request(3, key);
+    g_s3.hci_cmd_rc = 0;
+    s3_enc_on(3);
+    CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, 0, "cccd_ltk_send_failed");
+    s3_disconnect(3);
+    s3_connect(4, addr, 6);
+    s3_ltk_request(4, key);
+    const u8 fail[7] = {4, 8, 4, 5, 4, 0, 1};
+    s3_hci_on_rx_from_ctrl(fail, sizeof(fail));
+    CHECK_EQ(g_s3.last_cmd_op, 0x0406, "cccd_failed_enc_disconnect");
+    CHECK_EQ(hal_s3_ble_link_info() >> 16 & 3, 0, "cccd_failed_enc");
+    s3_enc_on(4);
+    CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, 0, "cccd_late_enc");
+    s3_disconnect(4);
+    s3_connect(5, addr, 6);
+    s3_ltk_request(5, key);
+    const u8 reject[9] = {4, 0x0e, 6, 1, 0x1a, 0x20, 0x0c, 5, 0};
+    s3_hci_on_rx_from_ctrl(reject, sizeof(reject));
+    s3_enc_on(5);
+    CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, 0, "cccd_command_failed");
+    s3_disconnect(5);
+    s3_connect_as(5, addr, 6, 1); /* public address bytes presented as random */
+    s3_ltk_request(5, key);
+    s3_enc_on(5);
+    CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, 0, "cccd_random_alias");
+    s3_disconnect(5);
+    t_pass("xtensa_s3_cccd_requires_confirmed_bond");
+
+    /* Use the stack's standard RPA generator and two successive prands. */
+    u8 irk[16], prand[3] = {0x5a, 0x12, 0x34}, hash[3], rpa[6];
+    for (u32 i = 0; i < 16; i++) irk[i] = bonds[0][22-i];
+    for (u32 i = 0; i < 2; i++) {
+        prand[2]++;
+        mc_ble_ah(irk, prand, hash);
+        for (u32 j = 0; j < 3; j++) { rpa[j] = hash[2-j]; rpa[j+3] = prand[2-j]; }
+        s3_connect_as(6, rpa, 6, 1);
+        s3_ltk_request(6, key);
+        u32 hold = g_s3_coex_llcp_hold_ms;
+        CHECK(hold, "cccd_llcp_armed");
+        s3_hci_on_rx_from_ctrl(reject, sizeof(reject)); /* late response for 5 */
+        const u8 malformed[7] = {4, 8, 4, 0, 6, 0, 2};
+        s3_hci_on_rx_from_ctrl(malformed, sizeof(malformed));
+        CHECK_EQ(g_s3_coex_llcp_hold_ms, hold, "cccd_malformed_enc_keeps_hold");
+        s3_enc_on(5);
+        CHECK_EQ(g_s3_coex_llcp_hold_ms, hold, "cccd_stale_enc_keeps_hold");
+        CHECK_EQ(hal_s3_ble_link_info() >> 16 & 3, 0, "cccd_stale_enc");
+        const u8 deny[5] = {0x12, 12, 0, 0, 0};
+        s3_inject_acl_att(6, deny, sizeof(deny), 0);
+        CHECK_EQ(g_s3.acl_l2cap[4], 1, "cccd_unencrypted_write_denied");
+        s3_enc_on(6);
+        CHECK_EQ(hal_s3_ble_link_info() >> 16 & 3, 3, "cccd_resolved_rpa");
+        CHECK_EQ(g_s3_coex_llcp_hold_ms, 0, "cccd_enc_releases_llcp");
+        CHECK_EQ(g_s3_coex_bt_boost_ms, 0, "cccd_resume_tdm");
+        CHECK_EQ(g_s3.acl_l2cap[4], 2, "cccd_restore_mtu_req");
+        CHECK_EQ(hal_ble_tx_has_room(), 0, "cccd_wait_mtu");
+        const u8 mtu[3] = {3, 247, 0};
+        s3_inject_acl_att(6, mtu, sizeof(mtu), 0);
+        CHECK_EQ(hal_ble_tx_has_room(), 1, "cccd_after_mtu");
+        CHECK_EQ(hal_ble_send_frame(mtu, sizeof(mtu)), 1, "cccd_restored_notify");
+        CHECK_EQ(g_s3.acl_l2cap[4], 0x1b, "cccd_notify_pdu");
+        s3_disconnect(6);
+    }
+    rpa[0] ^= 0x80;
+    s3_connect_as(6, rpa, 6, 1);
+    s3_ltk_request(6, 0);
+    s3_enc_on(6);
+    CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, 0, "cccd_unresolved_rpa");
+    s3_disconnect(6);
+    t_pass("xtensa_s3_cccd_irk_rotation_and_nus");
+
+    s3_connect_as(6, addr, 6, 2);
+    s3_ltk_request(6, key);
+    s3_enc_on(6);
+    CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, 1, "cccd_resolved_public_id");
+    s3_cccd_write(6, 0x12, 0);
+    s3_enc_on(6);
+    CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, 0, "cccd_no_rearm_on_duplicate");
+    s3_disconnect(6);
+    s3_connect(6, addr, 6);
+    s3_ltk_request(6, key);
+    s3_enc_on(6);
+    CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, 0, "cccd_unsubscribe_persists");
+    s3_cccd_write(6, 0x52, 1);
+    s3_disconnect(6);
+    t_pass("xtensa_s3_cccd_resolved_public_and_unsubscribe");
+
+    /* Exercise every CCCD low byte alongside alternating LRU moves. */
+    u8 expected[4] = {1,0,0,0};
+    for (u32 i = 0; i < 1024; ++i) {
+        u32 idx = i & 3u;
+        s3_connect(7, bonds[idx] + 1, 6);
+        s3_ltk_request(7, bonds[idx] + 23);
+        s3_enc_on(7);
+        CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, expected[idx], "cccd_lru");
+        u16 value = (u16)(i >> 2);
+        s3_cccd_write(7, (i & 1) ? 0x52 : 0x12, value);
+        expected[idx] = (value == 1);
+        s3_enc_on(7); /* duplicate must not undo unsubscribe */
+        CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, value & 1, "cccd_duplicate_enc");
+        s3_disconnect(7);
+    }
+    s3_connect(8, addr, 6);
+    s3_ltk_request(8, key);
+    s3_enc_on(8);
+    s3_cccd_write(8, 0x52, 1);
+    const u8 disable[7] = {4, 8, 4, 0, 8, 0, 0};
+    s3_hci_on_rx_from_ctrl(disable, sizeof(disable));
+    CHECK_EQ(hal_s3_ble_link_info() >> 16 & 3, 0, "cccd_disable");
+    s3_disconnect(8);
+    hal_ble_stop();
+    CHECK_EQ(hal_ble_start("CCCD", 123456, (const u8 *)bonds, sizeof(bonds), 0), 1, "cccd_reload");
+    s3_connect(9, addr, 6);
+    s3_ltk_request(9, key);
+    s3_enc_on(9);
+    CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, 0, "cccd_reload_empty");
+    s3_disconnect(9);
+    hal_ble_stop();
+    t_pass("xtensa_s3_cccd_lru_unsubscribe_and_reload");
+}
+
+static void xtensa_test_cccd_static_identity(void) {
+    u8 record[50] = {1, 1, 2, 3, 4, 5, 0xd5};
+    record[23] = 7;
+    memset(record + 39, 0xff, 11); /* garbage in the legacy reserved area */
+    for (u32 kind = 0; kind < 4; kind++) {
+        record[6] = (u8)(0x15 | (kind << 6));
+        s3_sim_reset();
+        CHECK_EQ(hal_ble_start("CCCD", 123456, record, 50, 0), 1, "cccd_random_start");
+        s3_connect_as(1, record + 1, 12, 1);
+        s3_ltk_request(1, record + 23);
+        s3_enc_on(1);
+        CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, 0, "cccd_no_garbage_import");
+        s3_cccd_write(1, 0x52, 1);
+        s3_disconnect(1);
+        for (u32 type = 0; type < 4; type++) {
+            s3_connect_as(2, record + 1, 12, (u8)type);
+            s3_ltk_request(2, record + 23);
+            s3_enc_on(2);
+            CHECK_EQ(hal_s3_ble_link_info() >> 16 & 1, kind == 3 && (type & 1),
+                     "cccd_static_identity_requires_type");
+            s3_disconnect(2);
+        }
+        hal_ble_stop();
+    }
+    t_pass("xtensa_s3_cccd_typed_static_random_and_reserved_bytes");
+}
+
+/* Peer for the transport test, using exactly the SMP primitives exercised
+ * by test_ble.c. Every incoming and outgoing PDU crosses the real H4 bridge. */
+static const u8 *s3_smp(const u8 *pdu, u32 len, u8 reply) {
+    u32 before = g_s3.acl_frag_cnt;
+    s3_inject_l2cap(1, 6, pdu, len, 1);
+    if (reply) {
+        CHECK(g_s3.acl_frag_cnt > before, "cccd_smp_reply_sent");
+        CHECK_EQ(rd_le16(g_s3.acl_l2cap + 2), 6, "cccd_smp_cid");
+        CHECK_EQ(g_s3.acl_l2cap[4], reply, "cccd_smp_opcode");
+        u8 completed[8] = {4, 0x13, 5, 1, 1, 0};
+        wr_le16(completed + 6, (u16)(g_s3.acl_frag_cnt - before));
+        s3_hci_on_rx_from_ctrl(completed, sizeof(completed));
+    }
+    return g_s3.acl_l2cap + 4;
+}
+
+static void xtensa_test_cccd_pairing(void) {
+    const u8 peer[6] = {0x13,0x24,0x35,0x46,0x57,0x68};
+    const u8 *packed, *rsp;
+    u8 prior[50] = {0}, key[16];
+    s3_sim_reset();
+    CHECK_EQ(hal_ble_start("CCCD", 123456, 0, 0, 0), 1, "cccd_smp_start");
+    for (u32 distribute = 0; distribute <= 1; ++distribute) {
+        /* Same address, second handshake deliberately replaces the bond. */
+        s3_connect(1, peer, 6);
+        u8 req[65] = {1, 2, 0, 0x0d, 16, (u8)(distribute * 2), 0};
+        s3_smp(req, 7, 2);
+        u8 sk[32] = {0x31}, pk[64], remote[64], dh[32];
+        sk[31] = (u8)(1 + distribute);
+        CHECK_EQ(mc_p256_pubkey(sk, pk), 1, "cccd_smp_peer_key");
+        req[0] = 12;
+        ble_flip_copy(req + 1, pk, 32);
+        ble_flip_copy(req + 33, pk + 32, 32);
+        rsp = s3_smp(req, 65, 12);
+        ble_flip_copy(remote, rsp + 1, 32);
+        ble_flip_copy(remote + 32, rsp + 33, 32);
+        CHECK_EQ(mc_p256_ecdh(sk, remote, dh), 1, "cccd_smp_dh");
+        u8 na[16], nb[16], check[16];
+        for (u32 bit = 0; bit < 20; ++bit) {
+            memset(na, (u8)(0x40 + bit), 16);
+            mc_ble_f4(pk, remote, na, (u8)(0x80 | ((123456u >> bit) & 1)), check);
+            req[0] = 3;
+            ble_flip_copy(req + 1, check, 16);
+            s3_smp(req, 17, 3);
+            req[0] = 4;
+            ble_flip_copy(req + 1, na, 16);
+            rsp = s3_smp(req, 17, 4);
+            ble_flip_copy(nb, rsp + 1, 16);
+        }
+        u8 a1[7] = {0}, a2[7] = {0}, mk[16], ltk[16], pin[16] = {0};
+        const u8 io[3] = {0x0d,0,2};
+        ble_flip_copy(a1 + 1, peer, 6);
+        ble_flip_copy(a2 + 1, g_s3_ble_bdaddr, 6);
+        mc_ble_f5(dh, na, nb, a1, a2, mk, ltk);
+        wr_be32(pin + 12, 123456);
+        mc_ble_f6(mk, na, nb, pin, io, a1, a2, check);
+        req[0] = 13;
+        ble_flip_copy(req + 1, check, 16);
+        s3_smp(req, 17, 13);
+        ble_flip_copy(key, ltk, 16);
+        CHECK(memcmp(prior + 23, key, 16), "cccd_smp_key_changed");
+        s3_ltk_request(1, key);
+        s3_enc_on(1);
+        CHECK_EQ(hal_s3_ble_link_info() >> 16 & 3, 2, "cccd_fresh_no_inheritance");
+        s3_cccd_write(1, 0x12, 1);
+        if (distribute) {
+            /* The client wrote its CCCD before finishing identity distribution. */
+            req[0] = 8; memset(req + 1, 0xa5, 16);
+            s3_smp(req, 17, 0);
+            req[0] = 9; req[1] = 0; memcpy(req + 2, peer, 6);
+            s3_smp(req, 8, 0);
+        }
+        CHECK_EQ(hal_ble_take_bonds_dirty(&packed), 50, "cccd_smp_export");
+        CHECK_MEM(packed + 1, peer, 6, "cccd_smp_identity");
+        CHECK_MEM(packed + 23, key, 16, "cccd_smp_ltk");
+        for (u32 i = 39; i < 50; i++) CHECK_EQ(packed[i], 0, "cccd_no_persistent_marker");
+        memcpy(prior, packed, 50);
+        s3_disconnect(1);
+        s3_connect(2, peer, 6);
+        s3_ltk_request(2, key);
+        s3_enc_on(2);
+        CHECK_EQ(hal_s3_ble_link_info() >> 16 & 3, 3, "cccd_fresh_restores");
+        s3_cccd_write(2, 0x12, 0);
+        u32 dirty = 1;
+        CHECK_EQ(hal_s3_ble_snapshot_bonds(&packed, &dirty), 50, "cccd_smp_snapshot");
+        CHECK_EQ(dirty, 0, "cccd_smp_no_extra_save");
+        CHECK_MEM(prior, packed, 50, "cccd_smp_unsubscribe_preserves_export");
+        s3_cccd_write(2, 0x52, 1);
+        s3_disconnect(2);
+    }
+    hal_ble_stop();
+    t_pass("xtensa_s3_cccd_full_smp_repair_and_late_identity");
+}
+
+static void xtensa_test_bond_replacement(void) {
+    BleHost host;
+    u8 addr[6] = {0}, key[16] = {0};
+    mc_ble_init(&host, addr, 123456);
+    for (u32 i = 1; i <= 4; ++i) {
+        addr[0] = key[0] = (u8)i;
+        u32 slot = mc_ble_add_bond(&host, 0, addr, key, 0);
+        CHECK_EQ(slot, i-1, "cccd_add_slot");
+        host.bonds[slot].notify = 1;
+    }
+    host.notify_bond = 42;
+    key[0] = 5;
+    u32 slot = mc_ble_add_bond(&host, 0, addr, key, 0);
+    CHECK_EQ(slot, 3, "cccd_replace_same_slot");
+    CHECK_EQ(host.bonds[slot].notify, 0, "cccd_replace_key");
+    CHECK_EQ(host.notify_bond, 0, "cccd_invalidate_selection");
+    host.bonds[slot].notify = 1;
+    addr[0] = key[0] = 6;
+    slot = mc_ble_add_bond(&host, 0, addr, key, 0);
+    CHECK_EQ(host.bonds[slot].notify, 0, "cccd_evicted");
+    CHECK_EQ(host.bonds[2].notify, 1, "cccd_lru_retained");
+    t_pass("xtensa_s3_cccd_replacement_and_eviction");
 }
 
 static void xtensa_test_link_fixes(void) {
@@ -1589,6 +2000,11 @@ void test_main(void) {
     xtensa_test_link_maintenance();
     xtensa_test_recovery();
     xtensa_test_link_fixes();
+    xtensa_test_llcp_boundaries();
+    xtensa_test_cccd_reconnect();
+    xtensa_test_cccd_static_identity();
+    xtensa_test_bond_replacement();
+    xtensa_test_cccd_pairing();
 #endif
     t_puts("=== ALL BLE DRIVER TESTS PASSED ===\n");
     sys_exit(0);

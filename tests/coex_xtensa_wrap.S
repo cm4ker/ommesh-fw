@@ -17,11 +17,6 @@
 #endif
     .endm
     .macro coex_movi dst, val:vararg
-    /* Supply consecutive samples from the same WDEV register. */
-    .ifc "\val","S3_WDEV_NEXT"
-    movi    \dst, (regs + 0x35080)
-    .exitm
-    .endif
     .ifc "\val","ROM_S3_COEX_TIMER_SET"
     coex_timer \dst, \val, test_timer_set
     .exitm
@@ -47,8 +42,8 @@
     .endif
     .endr
     .set mock_reg, 0
-    .irp addr, 0x60006110, 0x6001C01C, 0x6001C02C, 0x6001C034, 0x6001C080, 0x6001C0A0, \
-               0x6000E0C4, 0x6000E130, 0x6000E150, 0x6000E170, 0x60035000, \
+    .irp addr, 0x60006110, S3_WMAC_BASE, (S3_WMAC_BASE+S3_WMAC_INT_CLR), 0x60033C50, 0x6001C01C, 0x6001C02C, 0x6001C034, 0x6001C080, 0x6001C0A0, \
+               0x6000E048, 0x6000E0C4, 0x6000E130, 0x6000E150, 0x6000E170, 0x60035000, \
                0x6000E168, 0x6002600C, 0x6003100C, 0x60031150, 0x6003115C, 0x60031160, \
                0x60033CA4, 0x60033CA8, 0x60033CAC, 0x60033CB0, 0x60033D04, 0x60033D08, \
                0x60034310, 0x60034320, 0x600332AC, 0x6003507C, 0x60035090, 0x60035094, 0x60035084, 0x600350A8, 0x600350AC, 0x600350B0, 0x60035100
@@ -109,3 +104,7 @@
     .globl g_s3_tx_desc
     .globl g_s3_tx_pend_buf
     .globl g_s3_tx_buf
+    .globl s3_ble_dyn_prio_get
+    .globl s3_wifi_tx_result
+    .globl g_s3_rx_desc
+    .globl _s3_wifi_i2c_rf_cfg

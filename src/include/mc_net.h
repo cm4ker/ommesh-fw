@@ -86,7 +86,10 @@ typedef struct {
     u8  mgmt_rx_pn[6];  /* +488: 802.11w unicast protected mgmt RX PN */
     u8  pmk_ready;      /* +494: 1 if PMK already computed for current pwd/ssid */
     u8  gtk_pn_set;     /* +495: 1 if rx_pn_gtk holds the last group packet number */
-    u8  rx_pn_gtk[6];   /* +496: group RX PN/TSC (6B LE) of the installed GTK */
+    union {             /* +496: group PN belongs to the GTK, not to an association */
+        u8 rx_pn_gtk[6]; /* STA RX PN/TSC */
+        u8 tx_pn_gtk[6]; /* AP TX PN persists across station reconnects */
+    };
     u8  eapol_cnt_set;  /* +502: 1 if eapol_rx_cnt is valid */
     u8  eapol_rx_cnt[8];/* +503: replay counter of the last authentic EAPOL-Key frame */
     u8  _pad_mid[1];    /* +511 */
@@ -219,38 +222,6 @@ void mc_wifi_select_ap(WifiMacState *st, const u8 *bssid6, u8 ch, u8 group_ciphe
 u32  mc_wifi_wrap_espnow(const u8 *dst6, const u8 *src6, const u8 *payload, u32 len, u8 *out80211);
 i32  mc_wifi_unwrap_espnow(const u8 *frame80211, u32 len, u8 *out_src6, u8 *out_pay, u32 cap);
 u32  mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211, u32 cap);
-/* Private S3 FIFO layout. The gap holds the first FCS and the first
- * length (LE16 at offset-2). The queue replaces it with the suffix length
- * before publication. A short pair must fit in one 832-byte DMA cell. */
-#define MC_WIFI_PAIR_BUF 1664u
-static inline u32 mc_wifi_pair_offset(u32 total) {
-    return total <= 820u ? 416u : 800u;
-}
-/* Private tags passed to the S3 FIFO. Bits 10:0 hold the length.
- * A reservation occupies the last eight bytes of one or two cells.
- * Only the encoder uses SINGLE, before publication. */
-#define MC_WIFI_PLAN 0x0800u
-#define MC_WIFI_SINGLE 0x1000u
-#define MC_WIFI_BALANCED 0x2000u
-#define MC_WIFI_TRIPLE 0x4000u
-#include "mc_wifi_layout.h"
-static inline const u16 *mc_wifi_triple_lengths(const u8 *buf, u32 parts) {
-    return mc_wifi_layout[parts & MC_WIFI_PLAN ? buf[MC_WIFI_PAIR_BUF-1u] >> 4 :
-                          !!(parts & MC_WIFI_BALANCED)];
-}
-static inline u32 mc_wifi_slow_ack48(const WifiMacState *st) {
-    return (st->ap_supp_rates_hi & 12u) == 4u && !(st->ap_basic_rates & 256u);
-}
-static inline u32 mc_wifi_pair_cap(const WifiMacState *st, u32 total) {
-    /* At MTU 1500 use at most 33 then 34 symbols on the 48M link.
-     * Beyond 1592 bytes leave both MPDUs at or below 34 symbols. */
-    return mc_wifi_slow_ack48(st) ? (total <= 1592u ? 784u : 792u) : 744u;
-}
-/* Connected STA, pairwise CCMP. Supply MC_WIFI_PAIR_BUF bytes.
- * Returns total length without FCS (tagged for three fragments) or
- * zero without consuming sequence/PN. */
-u32  mc_wifi_wrap_fragments(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out, u32 cap, u32 parts);
-u32  mc_wifi_wrap_pair(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out, u32 cap);
 i32  mc_wifi_unwrap_data(WifiMacState *st, const u8 *frame80211, u32 len, u8 *out_eth, u32 cap);
 u32  mc_wifi_build_mgmt(WifiMacState *st, u32 subtype, u8 *out80211);
 u32  mc_wifi_build_eapol(WifiMacState *st, u32 msg_num, u8 *out80211);
