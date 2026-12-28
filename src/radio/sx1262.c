@@ -258,8 +258,9 @@ u32 sx1262_init(const RadioParams *cfg) {
     }
 
     u8 one = 0x01u;
+    u8 dio2_sw = (sx_cfg.flags & 0x10u) ? 0x00u : 0x01u;
     if (sx_cmd(SX1262_CMD_SET_REGULATOR_MODE, &one, 1u) != 0u) return 2u;
-    if (sx_cmd(SX1262_CMD_SET_DIO2_RF_SWITCH, &one, 1u) != 0u) return 2u;
+    if (sx_cmd(SX1262_CMD_SET_DIO2_RF_SWITCH, &dio2_sw, 1u) != 0u) return 2u;
     if (sx_cmd(SX1262_CMD_SET_PACKET_TYPE,    &one, 1u) != 0u) return 2u;
     u8 z2[2] = { 0u, 0u };
     if (sx_cmd(SX1262_CMD_SET_BUFFER_BASE, z2, 2u) != 0u) return 2u;
@@ -672,8 +673,8 @@ void sx1262_agc_reset(void) {
     hal_delay_ms(5u);
     (void)sx_wait_busy();
     (void)sx_calibrate_image(sx_cfg.freq_hz);
-    u8 one = 0x01u;
-    (void)sx_cmd(SX1262_CMD_SET_DIO2_RF_SWITCH, &one, 1u);
+    u8 dio2_sw = (sx_cfg.flags & 0x10u) ? 0x00u : 0x01u;
+    (void)sx_cmd(SX1262_CMD_SET_DIO2_RF_SWITCH, &dio2_sw, 1u);
     u8 rxg = (sx_cfg.flags & 0x01u) ? 0x96u : 0x94u;
     (void)sx_write_reg(SX1262_REG_RX_GAIN, &rxg, 1u);
     if (sx_cfg.flags & 0x04u) {

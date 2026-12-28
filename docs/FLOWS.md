@@ -7,7 +7,7 @@
 
 ---
 
-## 1. 10-Board Hardware Matrix
+## 1. 11-Board Hardware Matrix
 
 | Board | ISA / MCU | Radio | Display (`disp_type`) | BTN Pin (Active-LOW) | Roles | Config Symbol / File |
 |---|---|---|---|---|---|---|
@@ -20,7 +20,8 @@
 | `heltec-v4` | `xtensa` / ESP32-S3 | SX1262 + FEM | `1` SSD1306 I2C OLED | `GPIO0` (PRG) | repeater, companion | `g_board_cfg` (`boards/heltec-v4/board.S`) |
 | `heltec-v3` | `xtensa` / ESP32-S3 | SX1262 | `1` SSD1306 I2C OLED | `GPIO0` (PRG) | repeater, companion | `g_board_cfg` (`boards/heltec-v3/board.S`) |
 | `heltec-paper` | `xtensa` / ESP32-S3 | SX1262 | `2` SSD1682 250x122 E-Paper | `GPIO0` (PRG) | repeater, companion | `g_board_cfg` (`boards/heltec-paper/board.S`) |
-| `t3s3` | `xtensa` / ESP32-S3 | SX1262 | `1` SSD1306 I2C OLED | `GPIO0` (BOOT) | repeater, companion | `g_board_cfg` (`boards/t3s3/board.S`) |
+| `t3s3` | `xtensa` / ESP32-S3 | SX1262 | `1` SSD1306 I2C OLED | `GPIO0` (BOOT) | repeater, companion | `g_board_desc` (`boards/t3s3/board.S`) |
+| `m5stack-e22` | `xtensa` / ESP32 | SX1262 + E22 FEM | `7` ILI9342C 320x240 SPI TFT | `GPIO38` (BtnB) | repeater, companion | `g_board_desc` (`boards/m5stack-e22/board.S`) |
 
 > Inspect any board's complete struct & `board_init`: `python tools/symbol_index.py --board <name>`.
 

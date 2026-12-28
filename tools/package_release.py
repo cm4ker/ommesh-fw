@@ -37,6 +37,7 @@ BOARD_LABELS = {
     "heltec-v3": "Heltec WiFi LoRa 32 V3 (ESP32-S3)",
     "heltec-paper": "Heltec Wireless Paper (ESP32-S3)",
     "t3s3": "LilyGO T3-S3 (ESP32-S3)",
+    "m5stack-e22": "M5Stack Core Basic + E22 (ESP32)",
 }
 
 # Exact canonical board slugs expected by fw.ommesh.ru, nw.ommesh.ru, ota-app & ota-sign.
@@ -51,6 +52,7 @@ OTA_SIGN_BOARDS = {
     "t3s3": "t3s3",
     "t096": "heltec-t096",
     "mesh-pocket": "heltec-mesh-pocket",
+    "m5stack-e22": "m5stack-e22",
 }
 
 INPLACE_NRF_BOARDS = {"promicro", "t114", "t096", "mesh-pocket"}

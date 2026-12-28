@@ -56,6 +56,7 @@ BOARD_ID_TO_NAME: dict[int, str] = {
     8: "t3s3",
     9: "heltec-t096",
     10: "heltec-mesh-pocket",
+    11: "m5stack-e22",
 }
 BOARD_NAME_TO_ID: dict[str, int] = {v: k for k, v in BOARD_ID_TO_NAME.items()}
 

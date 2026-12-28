@@ -337,6 +337,12 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 "arch/xtensa/hal/wdt_clk.S",
                 *crt, "tests/test_s3_boost.c",
             ]))
+            arch_suites.append(("m5stack-e22", "xtensa-m5stack-e22", arch, [
+                *crypto, *core, *proto_all, *ota, radio,
+                "boards/m5stack-e22/board.S",
+                "arch/xtensa/hal_esp32/rng_flash.S",
+                *crt, "tests/test_esp32_m5stack.c",
+            ]))
         for short_name, full_name, a, srcs in arch_suites:
             if suite_filter and short_name not in suite_filter and full_name not in suite_filter:
                 continue
@@ -454,7 +460,8 @@ _XTENSA_DISASM_VERIFIED: set[tuple[int, int, int]] = set()
 
 
 def verify_xtensa_disasm(board: str, role: str):
-    objdump = toolchain.XTENSA_OBJDUMP
+    cfg = toolchain.BOARDS.get(board, {})
+    objdump = toolchain.XTENSA_ESP32_OBJDUMP if cfg.get("mcu") == "esp32" else toolchain.XTENSA_OBJDUMP
     build_dir = ROOT / "build" / f"{board}-{role}"
     obj_root = build_dir / "obj"
     ltrans_dir = build_dir / "ltrans"
@@ -513,7 +520,6 @@ REQUIRED_LIVE_SYMBOLS = (
     "mc_ed25519_verify",
     "mc_ed25519_key_exchange",
     "mc_ota_handle_req",
-    "mc_p256_ecdh",
     "mc_mcep_handle_cmd",
     "mc_timesync_verify_token",
 )
@@ -535,7 +541,12 @@ def verify_live_symbols(arch: str, elf_path: Path, board: str = "", role: str = 
         if len(parts) >= 3:
             defined.add(parts[2])
     expected = list(REQUIRED_LIVE_SYMBOLS)
-    if arch in ("rv32", "xtensa"):
+    cfg = toolchain.BOARDS.get(board)
+    has_sw_ble = cfg["has_sw_ble"] if cfg else (arch in ("rv32", "xtensa"))
+    has_wifi = cfg["has_wifi"] if cfg else (arch in ("rv32", "xtensa"))
+    if arch == "arm" or has_sw_ble or has_wifi:
+        expected.append("mc_p256_ecdh")
+    if has_sw_ble:
         expected.extend(REQUIRED_ESP_BLE_SYMBOLS)
     missing = [s for s in expected if s not in defined]
     assert not missing, f"{elf_path}: missing live Phase 2 symbols (GC'd?): {missing}"

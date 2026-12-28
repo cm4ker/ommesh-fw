@@ -23,7 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ARCHES = ("arm", "rv32", "xtensa")
-SUBDIR_ORDER = ("crypto", "core", "ota", "ble", "proto", "radio", "hal", "app")
+SUBDIR_ORDER = ("crypto", "core", "ota", "ble", "proto", "radio", "hal", "hal_esp32", "app")
 
 RE_GLOB = re.compile(r"^\s*\.glob(?:al|l)\s+([A-Za-z_][A-Za-z0-9_]*)")
 RE_LABEL = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:")
@@ -432,7 +432,8 @@ def parse_boards(board_filter: str = "all"):
         if ".thumb" in text:
             arch, mcu = "arm", "nRF52840"
         elif "entry   sp" in text or "entry\tsp" in text:
-            arch, mcu = "xtensa", "ESP32-S3"
+            arch = "xtensa"
+            mcu = "ESP32" if ("LX6" in text and "ESP32-S3" not in text) else "ESP32-S3"
         else:
             arch, mcu = "rv32", "ESP32-C6"
 
@@ -454,7 +455,7 @@ def parse_boards(board_filter: str = "all"):
             m_lbl = RE_LABEL.match(line)
             if m_lbl:
                 lbl = m_lbl.group(1)
-                if lbl in ("board_config", "g_board_cfg", "board_pinout_info"):
+                if lbl in ("board_config", "g_board_cfg", "g_board_desc", "board_pinout_info"):
                     in_cfg = True
                     cfg_sym = lbl
                     cfg_start = idx
@@ -487,7 +488,7 @@ def parse_boards(board_filter: str = "all"):
                     m_pin = re.search(r"(P\d\.\d+|GPIO\d+)", f["comment"])
                     return m_pin.group(1) if m_pin else f["value"]
             for h in header_lines:
-                m_b = re.search(r"BOOT\s*=\s*(GPIO\d+)", h)
+                m_b = re.search(r"(?:BOOT|BtnB)\s*=\s*(GPIO\d+)", h)
                 if m_b:
                     return m_b.group(1)
             return "—"
@@ -498,7 +499,10 @@ def parse_boards(board_filter: str = "all"):
                 if "disp_type" in c or "display_type" in c:
                     return re.sub(r"^\+\d+\s+\w+\s*[:=]\s*", "", f["comment"]).strip()
             for h in header_lines:
-                if any(k in h for k in ("OLED", "TFT", "E-Paper", "ST77", "SSD1")):
+                if any(k in h for k in ("OLED", "ILI9342", "E-Paper", "ST77", "SSD1")):
+                    return h[:34]
+            for h in header_lines:
+                if "TFT" in h:
                     return h[:34]
             return "none (headless)"
 

@@ -15,7 +15,7 @@
 .equ SERIAL_TYPE_USB,           0
 .equ SERIAL_TYPE_UART0,         1
 
-/* --- Unified Display Type (+5 disp_type; EPD iff >= DISP_TYPE_SSD1681) --- */
+/* --- Unified Display Type (+5 disp_type; EPD iff DISP_TYPE_SSD1681..SSD1682_FC1) --- */
 .equ DISP_TYPE_NONE,            0
 .equ DISP_TYPE_SSD1306,         1
 .equ DISP_TYPE_ST7789,          2
@@ -23,6 +23,7 @@
 .equ DISP_TYPE_SSD1681,         4
 .equ DISP_TYPE_SSD1680,         5
 .equ DISP_TYPE_SSD1682_FC1,     6
+.equ DISP_TYPE_ILI9342,         7
 
 /* --- OTA Staging Layout Kind (+77 ota_stage_kind) --- */
 .equ OTA_STAGE_ESP_PART,        0

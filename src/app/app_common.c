@@ -1079,7 +1079,11 @@ void app_plat_fwstore_mount(void) {
 u32 app_plat_migrate_upstream_key(u8 *pub32, u8 *prv64) {
 #if defined(ARCH_XTENSA)
     if (g_esp_sim_flash_ptr == 0u) {
+#if defined(TARGET_BOARD_M5STACK_E22)
+        return mc_lfs_read_upstream_key((const u8 *)(uintptr_t)0x3F400020u, 1024u, pub32, prv64);
+#else
         return mc_lfs_read_upstream_key((const u8 *)(uintptr_t)0x3C000020u, 1024u, pub32, prv64);
+#endif
     }
 #else
     (void)pub32; (void)prv64;
@@ -1137,8 +1141,8 @@ u32 app_plat_boot_low_batt_check(u16 batt_mv) {
     return 0u;
 }
 
-void app_plat_sw_ble_init(const NodeState *node) {
 #if MC_HAS_SW_BLE
+void app_plat_sw_ble_init(const NodeState *node) {
 #if defined(ARCH_RV32)
     u8 addr[6];
     memcpy(addr, node->pub_key, 6u);
@@ -1154,10 +1158,8 @@ void app_plat_sw_ble_init(const NodeState *node) {
     hal_rng_fill((u8 *)&g_ble_host.prng_state, 4u);
     if (g_ble_host.prng_state == 0u) g_ble_host.prng_state = 0x5A3C9617u;
 #endif
-#else
-    (void)node;
-#endif
 }
+#endif
 
 void app_plat_ble_pre_start(void) {
 #if MC_HAS_WIFI
@@ -1241,9 +1243,9 @@ u32 app_plat_ble_tx_ready(void) {
 #define MC_BLE_TUN_SMP 0xE6u
 #define MC_BLE_TUN_RPA 0xE7u
 
+#if MC_HAS_SW_BLE
 u32 app_plat_ble_tunnel_dispatch(u8 op, const u8 *body, u32 plen, u32 now_ms,
                                  u8 *out, u32 *out_len, u32 ble_allowed) {
-#if MC_HAS_SW_BLE
 #if defined(ARCH_RV32)
     if (!ble_allowed) return 0u;
     if (op == MC_BLE_TUN_ATT) {
@@ -1277,11 +1279,9 @@ u32 app_plat_ble_tunnel_dispatch(u8 op, const u8 *body, u32 plen, u32 now_ms,
         return 1u;
     }
 #endif
-#else
-    (void)op; (void)body; (void)plen; (void)now_ms; (void)out; (void)out_len; (void)ble_allowed;
-#endif
     return 0u;
 }
+#endif
 
 #if defined(ARCH_XTENSA)
 static void _s3_write_hex_words(const char *tag, u32 tag_len, const u32 *words, u32 nwords) {
@@ -1439,9 +1439,11 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
 #endif
     u32 *wifi_up = (u32 *)mc_weak_ptr(&g_c6_wifi_up);
     if (wifi_up && *wifi_up != 0u) {
+#if MC_HAS_WIFI
         u32 (*fwf_prog)(u32 *, u32 *) =
             (u32 (*)(u32 *, u32 *))mc_weak_ptr((void *)mc_wifi_rt_fwfetch_progress);
         if (fwf_prog && fwf_prog(0, 0) != 0u) return;
+#endif
         hal_idle_sleep_ms(1u);
         return;
     }
@@ -1465,6 +1467,7 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
     if (slept > 0u) mc_powersave_record(slept, hal_millis());
 #else /* ARCH_XTENSA */
     if (active_net != 0u) return;
+#if MC_HAS_WIFI
     u32 (*wifi_awake)(void) = (u32 (*)(void))mc_weak_ptr(mc_wifi_rt_is_awake);
     u32 wifi_on = (wifi_awake && wifi_awake() != 0u) ? 1u : 0u;
     if (wifi_on) {
@@ -1472,6 +1475,9 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
             (u32 (*)(u32 *, u32 *))mc_weak_ptr((void *)mc_wifi_rt_fwfetch_progress);
         if (fwf_prog && fwf_prog(0, 0) != 0u) return;
     }
+#else
+    u32 wifi_on = 0u;
+#endif
     u32 *ble_run = (u32 *)mc_weak_ptr(&g_s3_ble_running);
     u32 ble_on = (ble_active != 0u || (ble_run && *ble_run != 0u)) ? 1u : 0u;
 #ifdef MC_ALERT_FEATURE

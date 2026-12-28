@@ -39,6 +39,7 @@ BOARDS: dict[str, dict] = {
     "heltec-v3":          {"kind": "esp", "chip": "esp32s3", "roles": ("repeater", "companion")},
     "heltec-paper":       {"kind": "esp", "chip": "esp32s3", "roles": ("repeater", "companion")},
     "t3s3":               {"kind": "esp", "chip": "esp32s3", "roles": ("repeater", "companion")},
+    "m5stack-e22":        {"kind": "esp", "chip": "esp32",   "roles": ("repeater", "companion")},
     "xiao-c6":            {"kind": "esp", "chip": "esp32c6", "roles": ("repeater", "companion")},
     "t-echo":             {"kind": "uf2", "chip": "nrf52840", "roles": ("repeater", "companion"),
                            "uf2_tokens": ("t-echo", "techo", "lilygo")},

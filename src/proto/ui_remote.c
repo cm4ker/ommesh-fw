@@ -68,7 +68,8 @@ static u8 resolve_native_surface(const NodeState *node) {
     if (bd && (bid == 0u || bid == bd->board_id)) {
         switch (bd->disp_type) {
             case DISP_TYPE_ST7735:      return 1u; /* 160x80 RGB565 */
-            case DISP_TYPE_ST7789:      return 2u; /* 240x135 RGB565 */
+            case DISP_TYPE_ST7789:
+            case DISP_TYPE_ILI9342:     return 2u; /* 240x135 RGB565 */
             case DISP_TYPE_SSD1681:     return 3u; /* 200x200 1-bit EPD */
             case DISP_TYPE_SSD1680:
             case DISP_TYPE_SSD1682_FC1: return 4u; /* 250x122 1-bit EPD */
@@ -76,7 +77,7 @@ static u8 resolve_native_surface(const NodeState *node) {
         }
     }
     if (bid == BOARD_T096) return 1u;                              /* 160x80 RGB565 */
-    if (bid == BOARD_T114) return 2u;                              /* 240x135 RGB565 */
+    if (bid == BOARD_T114 || bid == BOARD_M5STACK_E22) return 2u;  /* 240x135 RGB565 */
     if (bid == BOARD_TECHO) return 3u;                             /* 200x200 1-bit EPD */
     if (bid == BOARD_MESHPOCKET || bid == BOARD_HELTEC_PAPER) return 4u; /* 250x122 1-bit EPD */
     return 0u;                                                     /* 128x64 1-bit OLED */

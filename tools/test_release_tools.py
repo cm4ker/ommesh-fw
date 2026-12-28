@@ -191,7 +191,7 @@ class TestOmmeshFlashP0(unittest.TestCase):
 
     def test_esp_partition_table_and_active_slot_selection(self):
         factory_dir = ROOT_DIR / "tools" / "esp-factory"
-        for slug in ("heltec-v4", "heltec-v3", "heltec-paper", "t3s3", "xiao-c6"):
+        for slug in ("heltec-v4", "heltec-v3", "heltec-paper", "t3s3", "m5stack-e22", "xiao-c6"):
             raw = (factory_dir / f"{slug}.bin").read_bytes()
             parts = ommesh_flash._parse_esp_partitions(raw[0x8000:0x9000])
             self.assertIn("__ota_0__", parts)
@@ -296,7 +296,7 @@ class TestReleaseOpsAndVerifyAll(unittest.TestCase):
         toolchain.check_nrf_staging_room("t-echo", "companion", 0x90000)  # staged in QSPI
 
     def test_esp_factory_prefix_must_match_its_pinned_hash(self):
-        for board in ("heltec-v4", "heltec-v3", "heltec-paper", "t3s3", "xiao-c6"):
+        for board in ("heltec-v4", "heltec-v3", "heltec-paper", "t3s3", "m5stack-e22", "xiao-c6"):
             esp_factory.load_factory_prefix(board)
         with tempfile.TemporaryDirectory() as td:
             bad = bytearray((esp_factory.FACTORY_DIR / "xiao-c6.bin").read_bytes())

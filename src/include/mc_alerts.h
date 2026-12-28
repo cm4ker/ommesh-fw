@@ -9,10 +9,10 @@
  * (mc_board.h); only compile-time pruning guards remain for Heltec Paper & MeshPocket. */
 #if defined(ROLE_COMPANION)
 #define MC_ALERT_FEATURE        1
-#if !defined(TARGET_BOARD_MESH_POCKET) && !defined(TARGET_BOARD_HELTEC_PAPER)
+#if !defined(TARGET_BOARD_MESH_POCKET) && !defined(TARGET_BOARD_HELTEC_PAPER) && !defined(TARGET_BOARD_M5STACK_E22)
 #define MC_ALERT_EXT_LED        1
 #endif
-#if defined(TARGET_BOARD_HELTEC_PAPER)
+#if defined(TARGET_BOARD_HELTEC_PAPER) || defined(TARGET_BOARD_M5STACK_E22)
 #define MC_ALERT_HAS_PIEZO      0
 #else
 #define MC_ALERT_HAS_PIEZO      1

@@ -465,6 +465,7 @@
 .equ BOARD_HELTEC_V3,           8
 .equ BOARD_HELTEC_PAPER,        9
 .equ BOARD_T3S3,                10
+.equ BOARD_M5STACK_E22,         11
 
 /* --- Forward/Routing Action Return Codes --- */
 .equ ROUTE_DROP,                0
@@ -488,6 +489,7 @@
 .equ MCEP_BOARD_T3S3,               8
 .equ MCEP_BOARD_HELTEC_T096,        9
 .equ MCEP_BOARD_HELTEC_MESH_POCKET, 10
+.equ MCEP_BOARD_M5STACK_E22,        11
 
 .equ MCEP_ROLE_REPEATER,            1
 .equ MCEP_ROLE_COMPANION,           2
@@ -547,6 +549,7 @@
 .equ OTA_MAX_MISSING,               60
 .equ OTA_MAX_ENVELOPE,              1024
 .equ OTA_ESP_IMAGE_MAGIC,           0xE9
+.equ OTA_ESP_CHIP_ESP32,            0x0000
 .equ OTA_ESP_CHIP_ESP32S3,          0x0009
 .equ OTA_ESP_CHIP_ESP32C6,          0x000D
 .equ OTA_NRF_CHIP_NRF52840,         0x52840

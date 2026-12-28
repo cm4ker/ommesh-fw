@@ -248,8 +248,8 @@ void                   app_plat_poweroff_hw(void);
 void                   app_plat_reboot_hw(void);
 i32                    app_poll_button(McUiState *ui, u32 now_ms);
 
-/* Capability-gated platform hooks (compiled out cleanly on targets without the capability) */
-#if MC_HAS_WIFI
+/* Platform-family hooks (ESP32/ESP32-S3/ESP32-C6 & Wi-Fi-enabled unit suites vs nRF52840) */
+#if MC_HAS_WIFI || !defined(ARCH_ARM)
 void app_plat_ota_deferred_confirm(u32 now_ms, u32 trial_boot);
 void app_plat_ota_prime_running_info(void);
 void app_plat_ota_request_ready_reboot(void);

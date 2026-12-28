@@ -1034,7 +1034,7 @@ u32 role_is_busy(u32 now_ms, u32 *out_arm_ms, u32 *out_arm_alert_hold) {
     u32 ms = 1000u;
 #if MC_HAS_DISPLAY
     if (hal_is_ext_powered() == 0u && hal_ble_is_connected() == 0u) {
-        if (g_board_desc.disp_type >= DISP_TYPE_SSD1681 || !mc_ui_is_screen_lit(&g_ui_st, now_ms)) {
+        if (mc_board_is_epd() || !mc_ui_is_screen_lit(&g_ui_st, now_ms)) {
             ms = 2000u;
         }
     }

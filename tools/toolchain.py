@@ -153,6 +153,8 @@ LD_LLD = _resolve_tool("ld.lld", "LLVM_BIN", _WIN_LLVM_BIN)
 XTENSA_GCC = _resolve_tool("xtensa-esp32s3-elf-gcc", "XTENSA_BIN", _WIN_XTENSA_BIN)
 XTENSA_BIN = Path(os.environ.get("XTENSA_BIN") or (XTENSA_GCC.parent if XTENSA_GCC.is_absolute() else _WIN_XTENSA_BIN))
 XTENSA_ESP32_GCC = _resolve_tool("xtensa-esp32-elf-gcc", "XTENSA_BIN", _WIN_XTENSA_BIN)
+XTENSA_ESP32_LD = _resolve_tool("xtensa-esp32-elf-ld", "XTENSA_BIN", _WIN_XTENSA_BIN)
+XTENSA_ESP32_OBJDUMP = _resolve_tool("xtensa-esp32-elf-objdump", "XTENSA_BIN", _WIN_XTENSA_BIN)
 XTENSA_LD = _resolve_tool("xtensa-esp32s3-elf-ld", "XTENSA_BIN", _WIN_XTENSA_BIN)
 XTENSA_OBJCOPY = _resolve_tool("xtensa-esp32s3-elf-objcopy", "XTENSA_BIN", _WIN_XTENSA_BIN)
 XTENSA_OBJDUMP = _resolve_tool("xtensa-esp32s3-elf-objdump", "XTENSA_BIN", _WIN_XTENSA_BIN)
@@ -468,7 +470,7 @@ def _get_build_commit() -> str:
     return _BUILD_COMMIT
 
 
-def assemble(arch: str, src: Path, obj: Path, defines=None):
+def assemble(arch: str, src: Path, obj: Path, defines=None, mcu: str | None = None):
     inc_dirs = [ROOT / "include", src.parent, ROOT / "build" / "t-echo-installer"]
     inc = [f"-I{d}" for d in inc_dirs]
     def_list = [f'OMMESH_BUILD_COMMIT="{_get_build_commit()}"', *(defines or [])]
@@ -479,14 +481,15 @@ def assemble(arch: str, src: Path, obj: Path, defines=None):
         tool = LLVM_CLANG
         arch_flags = ["--target=riscv32-unknown-none-elf", "-march=rv32imac", "-mabi=ilp32"]
     elif arch == "xtensa":
-        tool = XTENSA_GCC
+        tool = XTENSA_ESP32_GCC if mcu == "esp32" else XTENSA_GCC
         arch_flags = []
     else:
         raise ValueError(f"Unknown arch: {arch}")
 
     def_args = [f"-D{d}" for d in def_list]
+    cache_kind = f"asm_{mcu}" if (arch == "xtensa" and mcu == "esp32") else "asm"
     _cached_compile_or_asm(
-        "asm",
+        cache_kind,
         arch,
         tool,
         arch_flags,
@@ -507,6 +510,7 @@ def link_elf(
     firmware: bool = False,
     lto: bool = False,
     ltrans_dir: Path = None,
+    mcu: str | None = None,
 ):
     elf.parent.mkdir(parents=True, exist_ok=True)
     ld_common = ROOT / "boards" / "common"
@@ -558,7 +562,8 @@ def link_elf(
             if link_out != elf:
                 shutil.copy2(link_out, elf)
         else:
-            cmd = [XTENSA_LD, "--gc-sections"]
+            ld_tool = XTENSA_ESP32_LD if mcu == "esp32" else XTENSA_LD
+            cmd = [ld_tool, "--gc-sections"]
             if ld_script:
                 cmd += [f"-L{ld_common}", "-T", ld_script]
             if entry:
@@ -692,6 +697,7 @@ BOARDS = {
     "heltec-v3":    {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "has_wifi": True,  "has_display": True,  "has_sw_ble": True,  "flash_size": "8MB"},
     "heltec-paper": {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "has_wifi": True,  "has_display": True,  "has_sw_ble": True,  "flash_size": "8MB"},
     "t3s3":         {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "has_wifi": True,  "has_display": True,  "has_sw_ble": True,  "flash_size": "4MB"},
+    "m5stack-e22":  {"arch": "xtensa", "mcu": "esp32",    "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32",   "has_wifi": False, "has_display": True,  "has_sw_ble": False, "flash_size": "4MB"},
 }
 
 
@@ -713,10 +719,11 @@ def resolve_module_source(arch: str, sub: str, name: str) -> Path:
     return ROOT / "arch" / arch / sub / f"{name}.S"
 
 
-def list_arch_sources(arch: str, sub: str):
+def list_arch_sources(arch: str, sub: str, mcu: str | None = None):
     """Collect sources for subsystem `sub`: arch/<arch>/<sub>/*.S overlaid with shared src/<sub>/*.c."""
     by_stem: dict[str, Path] = {}
-    d_arch = ROOT / "arch" / arch / sub
+    arch_sub = f"hal_{mcu}" if (sub == "hal" and arch == "xtensa" and mcu == "esp32") else sub
+    d_arch = ROOT / "arch" / arch / arch_sub
     if d_arch.exists():
         for p in sorted(d_arch.glob("*.S")):
             by_stem[p.stem] = p
@@ -730,13 +737,14 @@ def list_arch_sources(arch: str, sub: str):
 def collect_board_sources(board: str, role: str):
     cfg = BOARDS[board]
     arch = cfg["arch"]
+    mcu = cfg.get("mcu")
     srcs = []
     rt_dir = ROOT / "src" / "runtime"
     if rt_dir.exists():
         srcs.extend(sorted(rt_dir.glob("*.c")))
     subs = ("crypto", "core", "ota", "ble", "proto", "net", "hal") if cfg["has_wifi"] else ("crypto", "core", "ota", "ble", "proto", "hal")
     for sub in subs:
-        for p in list_arch_sources(arch, sub):
+        for p in list_arch_sources(arch, sub, mcu=mcu):
             # Exclude companion-only core modules from repeater firmware so weak
             # guards never bind to comp_state.o (~56 KB dead BSS).
             if role == "repeater" and sub == "core" and (p.name == "companion.c" or p.name.startswith("comp_")):
@@ -861,14 +869,14 @@ def build_board(board: str, role: str, quiet: bool = False,
         if s.suffix.lower() == ".c":
             compile_c(arch, s, obj, defines=[role_macro, board_macro, *cap_macros, *rel_macros], firmware=True, lto=use_lto)
         else:
-            assemble(arch, s, obj, defines=[role_macro, board_macro, *cap_macros, *asm_rel_macros])
+            assemble(arch, s, obj, defines=[role_macro, board_macro, *cap_macros, *asm_rel_macros], mcu=cfg.get("mcu"))
         objs.append(obj)
 
     ld_script = ROOT / "boards" / board / "linker.ld"
     if not ld_script.exists():
         ld_script = ROOT / "arch" / arch / "hal" / "linker.ld"
     elf = dist_dir / f"{board}-{role}.elf"
-    link_elf(arch, objs, elf, ld_script=ld_script, firmware=True, lto=use_lto, ltrans_dir=ltrans_dir if use_lto else None)
+    link_elf(arch, objs, elf, ld_script=ld_script, firmware=True, lto=use_lto, ltrans_dir=ltrans_dir if use_lto else None, mcu=cfg.get("mcu"))
 
     if cfg["pkg"] == "uf2":
         zip_path = (dist_dir / f"{board}-{role}.zip") if (board == "promicro" and role == "companion") else None

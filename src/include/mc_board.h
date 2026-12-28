@@ -16,7 +16,7 @@ typedef struct McBoardDesc {
     u8          radio_chip;       /* +2  RADIO_CHIP_SX1262 (0) / RADIO_CHIP_LR2021 (1) */
     u8          radio_flags;      /* +3  bit0=rx_boost, bit1=tcxo, bit2=rx_patch, bit3=has_fem */
     i8          default_tx_dbm;   /* +4  22 (std), 10 (Heltec V4), 9 (T096) */
-    u8          disp_type;        /* +5  Unified DISP_TYPE_* (EPD iff >= DISP_TYPE_SSD1681) */
+    u8          disp_type;        /* +5  Unified DISP_TYPE_* (EPD iff SSD1681..SSD1682_FC1) */
     u8          serial_type;      /* +6  SERIAL_TYPE_USB (0) / SERIAL_TYPE_UART0 (1) */
     u8          lfclk_src;        /* +7  nRF: 0=RC, 1=XTAL; ESP: 0 */
 
@@ -164,7 +164,7 @@ static inline u32 mc_board_has_cap(u32 cap) {
 
 static inline u32 mc_board_is_epd(void) {
     const McBoardDesc *bd = mc_board_desc();
-    return (bd && bd->disp_type >= DISP_TYPE_SSD1681) ? 1u : 0u;
+    return (bd && bd->disp_type >= DISP_TYPE_SSD1681 && bd->disp_type <= DISP_TYPE_SSD1682_FC1) ? 1u : 0u;
 }
 
 #endif /* MC_BOARD_H */

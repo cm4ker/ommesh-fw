@@ -200,7 +200,7 @@ static u8 mcep_resolve_board(const NodeState *node) {
     if (bd && (bid == 0u || bid == bd->board_id)) {
         return bd->mcep_board_id;
     }
-    static const u8 k_bid_to_mcep[11] = {
+    static const u8 k_bid_to_mcep[12] = {
         0u,
         MCEP_BOARD_PROMICRO,            /* 1  BOARD_PROMICRO */
         MCEP_BOARD_T_ECHO,              /* 2  BOARD_TECHO */
@@ -212,8 +212,9 @@ static u8 mcep_resolve_board(const NodeState *node) {
         MCEP_BOARD_HELTEC_V3,           /* 8  BOARD_HELTEC_V3 */
         MCEP_BOARD_HELTEC_PAPER,        /* 9  BOARD_HELTEC_PAPER */
         MCEP_BOARD_T3S3,                /* 10 BOARD_T3S3 */
+        MCEP_BOARD_M5STACK_E22,         /* 11 BOARD_M5STACK_E22 */
     };
-    if (bid >= 1u && bid <= 10u) return k_bid_to_mcep[bid];
+    if (bid >= 1u && bid <= 11u) return k_bid_to_mcep[bid];
 #if defined(ARCH_RV32)
     return MCEP_BOARD_XIAO_C6;
 #elif defined(ARCH_XTENSA)
