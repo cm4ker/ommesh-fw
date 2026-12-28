@@ -91,6 +91,8 @@
 
     .equ NRF_SPIM1_BASE,        0x40004000
     .equ SPIM_TASKS_START,      0x010
+    .equ SPIM_TASKS_STOP,       0x014
+    .equ SPIM_EVENTS_STOPPED,   0x104
     .equ SPIM_EVENTS_END,       0x118
     .equ SPIM_ENABLE,           0x500
     .equ SPIM_PSEL_SCK,         0x508
@@ -279,7 +281,8 @@ hal_twim_init:
     str     r5, [r3, #TWIM_PSEL_SDA]
     ldr     r0, =TWIM_FREQ_100K
     str     r0, [r3, #TWIM_FREQUENCY]
-    movs    r0, #6                  /* Enable TWIM0 */
+    /* Leave TWIM0 disabled between transfers (0 uA in sleep; enabled per-op) */
+    movs    r0, #0
     str     r0, [r3, #TWIM_ENABLE]
     ldr     r0, =twim0_inited
     movs    r1, #1
@@ -320,6 +323,8 @@ hal_twim_write:
     blo     1b
 
     ldr     r3, =NRF_TWIM0_BASE
+    movs    r0, #6
+    str     r0, [r3, #TWIM_ENABLE]
     str     r4, [r3, #TWIM_ADDRESS]
     str     r6, [r3, #TWIM_TXD_PTR]
     str     r5, [r3, #TWIM_TXD_MAXCNT]
@@ -334,6 +339,8 @@ hal_twim_write:
     str     r0, [r3, #TWIM_TASKS_STARTTX]
 
     bl      _twim_wait_done
+    movs    r1, #0
+    str     r1, [r3, #TWIM_ENABLE]
     cmp     r0, #0
     bne     .Ltw_err
 .Ltw_ok:
@@ -368,6 +375,8 @@ hal_twim_read:
 
     ldr     r7, =twim_rx_bounce
     ldr     r3, =NRF_TWIM0_BASE
+    movs    r0, #6
+    str     r0, [r3, #TWIM_ENABLE]
     str     r4, [r3, #TWIM_ADDRESS]
     str     r7, [r3, #TWIM_RXD_PTR]
     str     r6, [r3, #TWIM_RXD_MAXCNT]
@@ -382,6 +391,8 @@ hal_twim_read:
     str     r0, [r3, #TWIM_TASKS_STARTRX]
 
     bl      _twim_wait_done
+    movs    r1, #0
+    str     r1, [r3, #TWIM_ENABLE]
     cmp     r0, #0
     bne     .Ltr_err
 
@@ -441,6 +452,8 @@ hal_twim_write_read:
 
     ldr     r1, =twim_rx_bounce
     ldr     r3, =NRF_TWIM0_BASE
+    movs    r0, #6
+    str     r0, [r3, #TWIM_ENABLE]
     str     r4, [r3, #TWIM_ADDRESS]
     str     r8, [r3, #TWIM_TXD_PTR]
     str     r5, [r3, #TWIM_TXD_MAXCNT]
@@ -457,6 +470,8 @@ hal_twim_write_read:
     str     r0, [r3, #TWIM_TASKS_STARTTX]
 
     bl      _twim_wait_done
+    movs    r1, #0
+    str     r1, [r3, #TWIM_ENABLE]
     cmp     r0, #0
     bne     .Ltwr_err
 
@@ -493,6 +508,8 @@ hal_twim_probe:
     movs    r0, #0
     strb    r0, [r1, #0]
     ldr     r3, =NRF_TWIM0_BASE
+    movs    r0, #6
+    str     r0, [r3, #TWIM_ENABLE]
     str     r4, [r3, #TWIM_ADDRESS]
     str     r1, [r3, #TWIM_TXD_PTR]
     movs    r0, #1
@@ -508,6 +525,8 @@ hal_twim_probe:
     str     r0, [r3, #TWIM_TASKS_STARTTX]
 
     bl      _twim_wait_done
+    movs    r1, #0
+    str     r1, [r3, #TWIM_ENABLE]
     cmp     r0, #0
     beq     .Ltp_ack
     tst     r0, #0x200
@@ -561,7 +580,7 @@ _disp_spim1_init:
     str     r0, [r5, #SPIM_FREQUENCY]
     movs    r0, #0
     str     r0, [r5, #SPIM_CONFIG]
-    movs    r0, #7
+    /* Leave SPIM1 disabled between display transfers (0 uA in sleep) */
     str     r0, [r5, #SPIM_ENABLE]
     pop     {r4-r5, pc}
     .size _disp_spim1_init, . - _disp_spim1_init
@@ -593,21 +612,36 @@ _disp_spi_tx:
 .Ldst_ready:
 
     ldr     r5, =NRF_SPIM1_BASE
+    movs    r0, #7
+    str     r0, [r5, #SPIM_ENABLE]
     str     r4, [r5, #SPIM_TXD_PTR]
     str     r1, [r5, #SPIM_TXD_MAXCNT]
     movs    r0, #0
     str     r0, [r5, #SPIM_RXD_MAXCNT]
     str     r0, [r5, #SPIM_EVENTS_END]
+    str     r0, [r5, #SPIM_EVENTS_STOPPED]
     movs    r0, #1
     str     r0, [r5, #SPIM_TASKS_START]
     ldr     r2, =200000
 2:
     ldr     r0, [r5, #SPIM_EVENTS_END]
     cmp     r0, #0
-    bne     3f
+    bne     21f
     subs    r2, r2, #1
     bne     2b
+21:
+    movs    r0, #1
+    str     r0, [r5, #SPIM_TASKS_STOP]
+    ldr     r2, =10000
+22:
+    ldr     r0, [r5, #SPIM_EVENTS_STOPPED]
+    cmp     r0, #0
+    bne     3f
+    subs    r2, r2, #1
+    bne     22b
 3:
+    movs    r0, #0
+    str     r0, [r5, #SPIM_ENABLE]
     dsb
     pop     {r4-r5, pc}
     .size _disp_spi_tx, . - _disp_spi_tx
@@ -785,7 +819,6 @@ hal_display_init:
     ldr     r0, =disp_last_hash
     movs    r1, #0
     str     r1, [r0]
-    bl      hal_twim_init
 
     ldrb    r5, [r4, #BDESC_DISP_TYPE]
 #if ARM_DISP_SSD1306
@@ -816,6 +849,7 @@ hal_display_init:
  * (1024 bytes) while panel is dark, THEN issue display ON (0xAF)! */
 .Ldisp_ssd1306:
     push    {r6-r7}
+    bl      hal_twim_init
     ldrb    r6, [r4, #BDESC_DISP_I2C_ADDR]
     mov     r0, r6
     ldr     r1, =.Lssd1306_init_seq
@@ -858,10 +892,10 @@ hal_display_init:
 #endif /* ARM_DISP_SSD1306 */
 
 #if ARM_DISP_ST7789
-/* Type 2: ST7789 SPI TFT (t114) — keeps backlight OFF (P0.15 HIGH) until first frame! */
+/* Type 2: ST7789 SPI TFT (t114) — uses dedicated P0.03 TFT_VDD_CTL (NOT P0.21 VEXT/GPS_EN!)
+ * and keeps backlight OFF (P0.15 HIGH) until first frame! */
 .Ldisp_st7789:
     ldrb    r0, [r4, #BDESC_DISP_BL];   movs r1, #1; bl hal_gpio_cfg_out /* backlight OFF (active low) */
-    ldrb    r0, [r4, #BDESC_VEXT_PIN];  movs r1, #1; bl hal_gpio_cfg_out /* VEXT ON */
     ldrb    r0, [r4, #BDESC_DISP_BUSY]; movs r1, #0; bl hal_gpio_cfg_out /* TFT power ON (active low) */
     bl      _disp_spim1_init
     movs    r0, #10; bl hal_delay_ms

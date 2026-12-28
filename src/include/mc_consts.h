@@ -644,6 +644,7 @@
 #define HW_CAP_BATT_POL_FLIP             (0x2000)
 #define HW_CAP_ALERT_EXT_LED             (0x4000)
 #define HW_CAP_DEFAULT_PIN_123456        (0x8000)
+#define HW_CAP_DCDC                      (0x00010000)
 #define BDESC_BOARD_ID                   (0)
 #define BDESC_MCEP_BOARD_ID              (1)
 #define BDESC_RADIO_CHIP                 (2)

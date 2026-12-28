@@ -352,6 +352,14 @@ sd_ble_poll:
     ldrh    r5, [r4, #0]            /* evt_id */
     ldrh    r6, [r4, #4]            /* conn_handle */
 
+    /* Record last 4 BLE event IDs in ble_diag_w2 for `ble diag` */
+    ldr     r0, =ble_diag_w2
+    ldr     r1, [r0]
+    lsls    r1, r1, #8
+    and     r2, r5, #0xFF
+    orrs    r1, r1, r2
+    str     r1, [r0]
+
     cmp     r5, #BLE_GAP_EVT_CONNECTED
     beq     .Levt_connected
     cmp     r5, #BLE_GAP_EVT_DISCONNECTED
@@ -388,6 +396,10 @@ sd_ble_poll:
 
 /* --- 0x10 BLE_GAP_EVT_CONNECTED --- */
 .Levt_connected:
+    ldr     r0, =ble_diag_w0
+    ldr     r1, [r0]
+    add     r1, r1, #0x00010000     /* conn_cnt++ */
+    str     r1, [r0]
     ldr     r0, =ble_conn_handle;     strh r6, [r0]
     movs    r0, #0
 #if defined(ROLE_COMPANION)
@@ -404,12 +416,19 @@ sd_ble_poll:
     bl      _sd_memcpy
     movs    r0, #3                  /* BLE_GAP_TX_POWER_ROLE_CONN */
     mov     r1, r6
-    movs    r2, #8                  /* +8 dBm */
+    movs    r2, #4                  /* +4 dBm (matches official MeshCore BLE_TX_POWER) */
     svc     #SVC_SD_GAP_TX_POWER_SET
     b       .Lsbp_evt_loop
 
 /* --- 0x11 BLE_GAP_EVT_DISCONNECTED --- */
 .Levt_disconnected:
+    ldr     r0, =ble_diag_w0
+    ldr     r1, [r0]
+    bic     r1, r1, #0xFF
+    add     r1, r1, #0x00000100     /* disc_cnt++ */
+    ldrb    r2, [r4, #8]            /* HCI disconnect reason */
+    orr     r1, r1, r2
+    str     r1, [r0]
     /* If pairing began but ended before completion (abandoned prompt), undo lockout! */
     ldr     r0, =ble_pairing_started
     ldrb    r1, [r0]
@@ -450,6 +469,10 @@ sd_ble_poll:
 
 /* --- 0x13 BLE_GAP_EVT_SEC_PARAMS_REQUEST --- */
 .Levt_sec_params:
+    ldr     r0, =ble_diag_w1
+    ldr     r1, [r0]
+    add     r1, r1, #0x00010000     /* sec_params_cnt++ */
+    str     r1, [r0]
     /* Brute-force backoff check (3 free attempts, then 60s..3600s) */
     ldr     r0, =ble_pair_lock_until_ms
     ldr     r1, [r0]
@@ -543,6 +566,10 @@ sd_ble_poll:
 
 /* --- 0x14 BLE_GAP_EVT_SEC_INFO_REQUEST (Bonded Reconnect!) --- */
 .Levt_sec_info:
+    ldr     r0, =ble_diag_w1
+    ldr     r1, [r0]
+    add     r1, r1, #0x01000000     /* sec_info_cnt++ */
+    str     r1, [r0]
     /* ev[8..15]=addr7, ev[16..18]=ediv, ev[18..26]=rand8 */
     ldrh    r7, [r4, #16]           /* ediv */
     mov     r0, r7
@@ -640,6 +667,13 @@ sd_ble_poll:
 
 /* --- 0x19 BLE_GAP_EVT_AUTH_STATUS --- */
 .Levt_auth_status:
+    ldr     r0, =ble_diag_w1
+    ldr     r1, [r0]
+    bic     r1, r1, #0xFF
+    add     r1, r1, #0x00000100     /* auth_cnt++ */
+    ldrb    r2, [r4, #8]            /* auth status */
+    orr     r1, r1, r2
+    str     r1, [r0]
     movs    r0, #0
     ldr     r1, =ble_pairing_started; strb r0, [r1]
     ldr     r1, =g_ui_ble_pin_active
@@ -764,7 +798,7 @@ sd_ble_poll:
     movhs   r2, #1
 1:  ldr     r1, =ble_authenticated; strb r2, [r1]
     ldr     r1, =g_ble_connected;   str  r2, [r1]
-    /* Request low-latency 7.5..15 ms BLE connection interval once authenticated */
+    /* Request low-power 15..30 ms latency=4 BLE connection interval once authenticated */
     cmp     r2, #0
     beq     .Lsbp_evt_loop
     mov     r0, r6
@@ -886,4 +920,51 @@ sd_ble_poll:
     add     sp, sp, #112
     pop     {r4-r10, pc}
     .size sd_ble_poll, . - sd_ble_poll
+    .ltorg
+
+/* void hal_ble_diag(u32 out[4]) — live S140 diagnostics for `ble diag` CLI:
+ *   out[0] = (conn_cnt<<16) | (disc_cnt<<8) | last_disc_reason
+ *   out[1] = (sec_info_cnt<<24) | (sec_params_cnt<<16) | (auth_cnt<<8) | last_auth_status
+ *   out[2] = last 4 BLE event IDs (most recent in LSB)
+ *   out[3] = (dcdc_rc<<24) | (bond_cnt<<22) | (has_conn<<21) | (connected<<20) | (lfclkstat&0x1FFFF) */
+    .section .text.hal_ble_diag, "ax", %progbits
+    .balign 4
+    .global hal_ble_diag
+    .type hal_ble_diag, %function
+    .thumb_func
+hal_ble_diag:
+    ldr     r1, =ble_diag_w0
+    ldr     r2, [r1]
+    str     r2, [r0, #0]
+    ldr     r1, =ble_diag_w1
+    ldr     r2, [r1]
+    str     r2, [r0, #4]
+    ldr     r1, =ble_diag_w2
+    ldr     r2, [r1]
+    str     r2, [r0, #8]
+    ldr     r1, =sd_boot_lfclkstat
+    ldr     r2, [r1]
+    ldr     r3, =0x0001FFFF
+    and     r2, r2, r3
+    ldr     r1, =sd_dcdc_rc
+    ldr     r3, [r1]
+    orr     r2, r2, r3, lsl #24
+    ldr     r1, =g_ble_connected
+    ldr     r3, [r1]
+    cmp     r3, #0
+    it      ne
+    orrne   r2, r2, #(1 << 20)
+    ldr     r1, =ble_conn_handle
+    ldrh    r3, [r1]
+    movw    r1, #BLE_NO_CONN
+    cmp     r3, r1
+    it      ne
+    orrne   r2, r2, #(1 << 21)
+    ldr     r1, =g_sd_bond_cnt
+    ldr     r3, [r1]
+    and     r3, r3, #3
+    orr     r2, r2, r3, lsl #22
+    str     r2, [r0, #12]
+    bx      lr
+    .size hal_ble_diag, . - hal_ble_diag
     .ltorg

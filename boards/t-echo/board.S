@@ -23,7 +23,7 @@ g_board_desc:
     /* +8..+11  Hardware capability flags */
     .word (HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_BLE | HW_CAP_GPS | \
            HW_CAP_ADC_MULT | HW_CAP_QSPI | HW_CAP_OTA_ROLLBACK | HW_CAP_TOUCH | \
-           HW_CAP_LED_ACT_LOW | HW_CAP_ALERT_EXT_LED)
+           HW_CAP_LED_ACT_LOW | HW_CAP_ALERT_EXT_LED | HW_CAP_DCDC)
     /* +12..+25 Radio SPI & Control pins */
     .byte 19                        /* +12 radio_sck:  P0.19 */
     .byte 22                        /* +13 radio_mosi: P0.22 */

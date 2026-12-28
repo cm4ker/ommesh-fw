@@ -19,11 +19,11 @@ g_board_desc:
     .byte 22                        /* +4  default_tx_dbm */
     .byte DISP_TYPE_ST7789          /* +5  disp_type: ST7789 240x135 SPI TFT */
     .byte SERIAL_TYPE_USB           /* +6  serial_type */
-    .byte 0                         /* +7  lfclk_src: 0 (RC) */
+    .byte 1                         /* +7  lfclk_src: 1 (External 32.768 kHz XTAL) */
     /* +8..+11  Hardware capability flags */
     .word (HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_BLE | HW_CAP_GPS | \
            HW_CAP_ADC_MULT | HW_CAP_LED_ACT_LOW | HW_CAP_BATT_EN_ACT_HIGH | \
-           HW_CAP_ALERT_EXT_LED)
+           HW_CAP_ALERT_EXT_LED | HW_CAP_DCDC)
     /* +12..+25 Radio SPI & Control pins */
     .byte 19                        /* +12 radio_sck:  P0.19 */
     .byte 22                        /* +13 radio_mosi: P0.22 */
@@ -89,9 +89,10 @@ g_board_desc:
     .thumb_func
 board_init:
     push    {r4, lr}
-    /* LED P1.03 off (high), VEXT P0.21 low until display init, BTN P1.10 pull-up, BATT_EN P0.06 low */
+    /* LED P1.03 off (high), VEXT/GPS_EN P0.21 low (off), GPS_RST P1.06 low, BATT_EN P0.06 low, BTN P1.10 pull-up */
     movs    r0, #(32 + 3);  movs r1, #1; bl hal_gpio_cfg_out
     movs    r0, #21;        movs r1, #0; bl hal_gpio_cfg_out
+    movs    r0, #(32 + 6);  movs r1, #0; bl hal_gpio_cfg_out
     movs    r0, #6;         movs r1, #0; bl hal_gpio_cfg_out
     movs    r0, #(32 + 10); movs r1, #3; bl hal_gpio_cfg_in
     bl      hal_radio_gpio_spi_init

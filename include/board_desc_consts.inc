@@ -49,6 +49,7 @@
 .equ HW_CAP_BATT_POL_FLIP,      0x2000
 .equ HW_CAP_ALERT_EXT_LED,      0x4000
 .equ HW_CAP_DEFAULT_PIN_123456, 0x8000
+.equ HW_CAP_DCDC,               0x00010000
 
 /* --- McBoardDesc Exact Byte Offsets (sizeof == 80, 4-byte aligned) --- */
 .equ BDESC_BOARD_ID,            0

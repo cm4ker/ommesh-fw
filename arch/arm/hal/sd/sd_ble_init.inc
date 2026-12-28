@@ -194,10 +194,10 @@ _sd_start_advertising:
     ldrb    r0, [r0]
     strh    r0, [sp, #12]
 
-    /* AdvParams @ sp+16 */
+    /* AdvParams @ sp+16: 152.5 ms (244 * 0.625 ms, matches official MeshCore & Apple QA1931) */
     movs    r0, #0x01               /* connectable scannable undirected */
     strb    r0, [sp, #16]
-    movs    r0, #160                /* 100 ms (0.625 ms units) */
+    movs    r0, #244                /* 152.5 ms (0.625 ms units) */
     str     r0, [sp, #(16 + 8)]
     movs    r0, #1                  /* 1M PHY */
     strb    r0, [sp, #(16 + 21)]
@@ -213,7 +213,7 @@ _sd_start_advertising:
     ldr     r0, =ble_adv_handle
     ldrb    r1, [r0]
     movs    r0, #1                  /* BLE_GAP_TX_POWER_ROLE_ADV */
-    movs    r2, #8                  /* +8 dBm */
+    movs    r2, #4                  /* +4 dBm (matches official MeshCore BLE_TX_POWER) */
     svc     #SVC_SD_GAP_TX_POWER_SET
 
     ldr     r0, =ble_adv_handle
@@ -602,13 +602,26 @@ sd_ble_start:
     ldr     r0, =SD_APP_VECTORS
     svc     #SVC_SD_VTOR_SET
 
-    /* LFCLK config from g_board_desc[BDESC_LFCLK_SRC]: XTAL [1,0,0,0] or RC [0,16,2,1] */
+    /* LFCLK config from g_board_desc[BDESC_LFCLK_SRC]: XTAL [1,0,0,5=50ppm] or RC [0,16,2,1=500ppm].
+     * If LFCLK is already WDT-locked to RC (e.g. soft-reset upgrade from old RC firmware),
+     * LFCLKSTAT (0x40000418) reads STATE=1, SRC=0 -> stay on RC this boot instead of failing! */
+    ldr     r1, =NRF_POWER_BASE
+    ldr     r1, [r1, #0x418]        /* CLOCK->LFCLKSTAT (safe before SD enable) */
+    ldr     r2, =sd_boot_lfclkstat
+    str     r1, [r2]
     ldr     r0, =g_board_desc
     ldrb    r0, [r0, #BDESC_LFCLK_SRC]
     cmp     r0, #1
     bne     3f
+    tst     r1, #(1 << 16)          /* running? */
+    beq     29f
+    ands    r1, r1, #3              /* SRC: 0=RC, 1=XTAL */
+    cmp     r1, #1
+    bne     3f                      /* WDT-locked to RC: stay on RC for this soft-reset boot */
+29:
     movs    r0, #1; strb r0, [sp, #16]
-    movs    r0, #0; strb r0, [sp, #17]; strb r0, [sp, #18]; strb r0, [sp, #19]
+    movs    r0, #0; strb r0, [sp, #17]; strb r0, [sp, #18]
+    movs    r0, #5; strb r0, [sp, #19]  /* NRF_CLOCK_LF_ACCURACY_50_PPM */
     b       4f
 3:  movs    r0, #0;  strb r0, [sp, #16]
     movs    r0, #16; strb r0, [sp, #17]
@@ -623,6 +636,17 @@ sd_ble_start:
     ldr     r1, =sd_enabled_flag
     movs    r0, #1
     str     r0, [r1]
+
+    /* Re-enable REG1 DC/DC under SoftDevice on DCDC-capable boards (SD enable resets DCDCEN=0!) */
+    ldr     r0, =g_board_desc
+    ldr     r0, [r0, #BDESC_HW_CAPS]
+    tst     r0, #HW_CAP_DCDC
+    beq     41f
+    movs    r0, #1                  /* NRF_POWER_DCDC_ENABLE */
+    svc     #SVC_SD_POWER_DCDC_MODE_SET
+    ldr     r1, =sd_dcdc_rc
+    str     r0, [r1]
+41:
 
     /* Enable SoftDevice USB VBUS events & keep 32 MHz HFCLK alive if USB plugged in! */
     movs    r0, #1; svc #SVC_SD_USBDETECTED_EN

@@ -42,6 +42,7 @@
     .equ CLK_EVENTS_HFSTARTED,          0x100
     .equ PWR_INTENCLR,                  0x308
     .equ POWER_USBREGSTATUS,            0x438
+    .equ PWR_DCDCEN,                    0x578
 
     .include "board_desc_consts.inc"
 
@@ -53,6 +54,8 @@
     .equ SVC_SD_FLASH_WRITE,            0x29
     .equ SVC_SD_RAND_GET,               0x31
     .equ SVC_SD_SYS_OFF,                0x33
+    .equ SVC_SD_POWER_DCDC_MODE_SET,    0x3F
+    .equ SVC_SD_APP_EVT_WAIT,           0x41
     .equ SVC_SD_HFCLK_REQ,              0x42
     .equ SVC_SD_HFCLK_REL,              0x43
     .equ SVC_SD_HFCLK_IS_RUN,           0x44
@@ -133,6 +136,7 @@
  * ============================================================================ */
     .bss
     .balign 4
+    .global sd_enabled_flag
 sd_enabled_flag:        .word 0
 sd_ble_running:         .word 0
 sd_usb_hfclk:           .word 0
@@ -167,6 +171,11 @@ ble_fixed_pin:          .word 0
 ble_pair_failures:      .word 0
 ble_pair_lock_until_ms: .word 0
 ble_peer_addr:          .space 8        /* 7B ble_gap_addr_t + 1B pad */
+sd_boot_lfclkstat:      .word 0         /* CLOCK->LFCLKSTAT captured before SVC_SD_ENABLE */
+sd_dcdc_rc:             .word 0         /* SVC_SD_POWER_DCDC_MODE_SET return code */
+ble_diag_w0:            .word 0         /* (conn<<16)|(disc<<8)|disc_reason */
+ble_diag_w1:            .word 0         /* (sec_info<<24)|(sec_params<<16)|(auth<<8)|auth_st */
+ble_diag_w2:            .word 0         /* last 4 BLE event IDs (most recent in LSB) */
 
 /* Persistent SoftDevice Shared Buffers (must remain valid across SVCs!) */
     .balign 4
@@ -208,10 +217,11 @@ ble_txq_buf:            .space (BLE_TXQ_SLOTS * BLE_TXQ_STRIDE)
 .Lnus_base_uuid:
     .byte 0x9E,0xCA,0xDC,0x24,0x0E,0xE5,0xA9,0xE0,0x93,0xF3,0xA3,0xB5,0x00,0x00,0x40,0x6E
 
-/* Fast connection parameters: 7.5..15 ms, latency 0, timeout 5 s (iOS/Android/Win compatible) */
+/* Low-power active connection parameters (matches official MeshCore):
+ * 15..30 ms interval, slave latency 4 (idle wake every 75..150 ms), timeout 5 s */
     .balign 2
 .Lactive_conn_params:
-    .hword 6, 12, 0, 500
+    .hword 12, 24, 4, 500
 /* Fast connection parameters for OTA upload: 7.5..15 ms, latency 0, timeout 20 s */
     .balign 2
 .Lupload_conn_params:
@@ -533,6 +543,16 @@ sd_disable_if_enabled:
     str     r0, [r1]
     dsb
     isb
+
+    /* Restore REG1 DC/DC if board supports it (SoftDevice disable leaves DCDCEN=0) */
+    ldr     r0, =g_board_desc
+    ldr     r0, [r0, #BDESC_HW_CAPS]
+    tst     r0, #HW_CAP_DCDC
+    beq     0f
+    ldr     r1, =NRF_POWER_BASE
+    movs    r0, #1
+    str     r0, [r1, #PWR_DCDCEN]
+0:
 
     /* Re-start 32 MHz HFCLK directly ONLY if USB VBUS is present */
     ldr     r1, =NRF_POWER_BASE

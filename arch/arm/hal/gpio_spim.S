@@ -235,7 +235,8 @@ hal_radio_gpio_spi_init:
     str     r0, [r5, #SPIM_CONFIG]
     str     r0, [r5, #SPIM_ORC]
 
-    movs    r0, #7                  /* Enable SPIM2 */
+    /* Leave SPIM2 disabled between transfers so EasyDMA / HFINT draws 0 uA in sleep */
+    movs    r0, #0
     str     r0, [r5, #SPIM_ENABLE]
 
     /* Enable zero-power GPIOTE PORT wake on SX1262 DIO1 rising edge (instant WFE wake on RX_DONE) */
@@ -635,8 +636,10 @@ hal_spi_xfer:
     movs    r1, #0
     bl      hal_gpio_write
 
-    /* Trigger SPIM2 EasyDMA */
+    /* Trigger SPIM2 EasyDMA (enable only for transaction, stop+disable after to avoid ~500 uA sleep leak) */
     ldr     r7, =NRF_SPIM2_BASE
+    movs    r0, #7
+    str     r0, [r7, #SPIM_ENABLE]
     str     r4, [r7, #SPIM_TXD_PTR]
     cmp     r4, #0
     ite     ne
@@ -656,11 +659,12 @@ hal_spi_xfer:
 2:
     ldr     r0, [r7, #SPIM_EVENTS_END]
     cmp     r0, #0
-    bne     3f
+    bne     21f
     subs    r1, r1, #1
     bne     2b
-    /* Timed out: explicitly stop/flush SPIM before releasing NSS (#46/#53) */
     movs    r9, #1
+21:
+    /* Always stop & disable SPIM2 after every transfer (nRF52840 EasyDMA sleep power fix) */
     movs    r0, #1
     str     r0, [r7, #SPIM_TASKS_STOP]
     ldr     r1, =10000
@@ -671,6 +675,8 @@ hal_spi_xfer:
     subs    r1, r1, #1
     bne     22b
 3:
+    movs    r0, #0
+    str     r0, [r7, #SPIM_ENABLE]
     /* Flush bus writes before NSS deassert (#46/#53) */
     dsb
     ldrb    r0, [r8, #BDESC_RADIO_NSS]

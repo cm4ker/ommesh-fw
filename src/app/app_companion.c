@@ -1274,7 +1274,7 @@ u32 role_is_busy(u32 now_ms, u32 *out_arm_ms, u32 *out_arm_alert_hold) {
     (void)now_ms;
     u32 busy = (g_comp_txq.count != 0u) || (g_comp_contact_iter != 0u) ||
                ((g_node_state.flags & (NODE_FLAG_TX_PENDING | NODE_FLAG_ADVERT | NODE_FLAG_RADIO_DIRTY)) != 0u);
-    u32 ms = (g_app_ble_active != 0u && hal_ble_is_connected()) ? 100u : 1000u;
+    u32 ms = 1000u;
 #ifdef MC_ALERT_FEATURE
     u32 alert_wait = mc_alert_wait(hal_millis());
     if (alert_wait && alert_wait < ms) ms = alert_wait;

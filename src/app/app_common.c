@@ -791,11 +791,22 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
         (void)hal_idle_sleep_ms(20u);
         return;
     }
-    if (ps_on && !busy) {
+#if MC_HAS_DISPLAY
+    if (!busy && mc_ui_btn_busy(&g_ui_st) != 0u) busy = 1u;
+#endif
+    if (!busy) {
+        u32 wait_ms = role_limit_idle_ms(arm_ms);
+        /* T-Echo capacitive touch pad is polled (no GPIOTE SENSE): keep responsive 100 ms
+         * cadence while powersaving is off; all other nRF52840 wake sources are IRQ-driven. */
+        if (!ps_on && (g_board_desc.hw_caps & HW_CAP_TOUCH) && wait_ms > 100u) {
+            wait_ms = 100u;
+        }
         hal_btn_wake_arm(1u);
-        u32 slept = hal_idle_sleep_ms(role_limit_idle_ms(arm_ms));
+        u32 slept = hal_idle_sleep_ms(wait_ms);
         hal_btn_wake_arm(0u);
-        mc_powersave_record(slept, hal_millis());
+        if (slept > 0u) {
+            mc_powersave_record(slept, hal_millis());
+        }
     } else {
         hal_sleep_wfe();
     }
@@ -812,6 +823,10 @@ static void _arm_shutdown_hw(void) {
     if (APP_IS_REPEATER || g_app_ble_active != 0u) {
         hal_ble_stop();
         g_app_ble_active = 0u;
+    }
+    {
+        void (*gpwr)(u32) = (void (*)(u32))mc_weak_ptr((void *)hal_gps_set_power);
+        if (gpwr) gpwr(0u);
     }
     hal_display_off();
     hal_delay_ms(10u);

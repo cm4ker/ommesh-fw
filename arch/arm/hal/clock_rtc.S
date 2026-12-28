@@ -46,12 +46,16 @@
     .equ NVIC_IPR_RTC1,         0xE000E411  /* IRQ 17 priority byte (P3 = 0x60 for SoftDevice!) */
     .equ RTC1_IRQ_BIT,          (1 << 17)
     .equ FPU_IRQ_BIT,           (1 << 6)  /* nRF52840 IRQ 38 = FPU (38 - 32 = 6) */
+    .equ SVC_SD_APP_EVT_WAIT,   0x41
 
     .include "board_desc_consts.inc"
 
     .weak usbd_rx_head
     .weak usbd_rx_tail
+    .weak gps_rx_head
+    .weak gps_rx_tail
     .weak sd_evt_pending
+    .weak sd_enabled_flag
     .weak hal_radio_irq
     .weak hal_gpio_read
     .weak g_board_desc
@@ -75,8 +79,17 @@ hal_clock_init:
     push    {r4-r5, lr}
     ldr     r4, =NRF_CLOCK_BASE
 
-    /* Keep REG1 in safe LDO mode (matching embassy-nrf Config::default / t096) —
-     * enabling DCDCEN=1 on boards without an external DCC inductor drops DEC4! */
+    /* Enable REG1 DC/DC converter ONLY on boards with external DCC inductor (HW_CAP_DCDC),
+     * cutting active CPU/radio power nearly in half; keep LDO on boards without inductor! */
+    ldr     r5, =g_board_desc
+    cmp     r5, #0
+    beq     0f
+    ldr     r0, [r5, #BDESC_HW_CAPS]
+    tst     r0, #HW_CAP_DCDC
+    beq     0f
+    movs    r0, #1
+    str     r0, [r4, #PWR_DCDCEN]
+0:
 
     /* Start 32 MHz HFCLK crystal ONLY when USB VBUS is present (bit 0 of POWER->USBREGSTATUS);
      * on battery, keep HFINT (auto-off in WFE -> ~2-3 uA) and let SoftDevice manage HFXO! */
@@ -118,7 +131,7 @@ hal_clock_init:
     str     r0, [r4, #CLK_EVENTS_LFSTARTED]
     movs    r0, #1
     str     r0, [r4, #CLK_TASKS_LFCLKSTART]
-    ldr     r1, =400000
+    ldr     r1, =8000000            /* ~625 ms max guard for 32.768 kHz LFXO startup */
 3:
     ldr     r0, [r4, #CLK_EVENTS_LFSTARTED]
     cmp     r0, #0
@@ -350,6 +363,17 @@ hal_sleep_wfe:
     movs    r0, #FPU_IRQ_BIT
     str     r0, [r1]                /* unpend FPU_IRQn (IRQ 38) */
     dsb
+    /* When SoftDevice S140 is active, use sd_app_evt_wait() so internal BLE radio/timer
+     * interrupts stay asleep instead of waking app_main() on every BLE packet. */
+    ldr     r0, =sd_enabled_flag
+    cmp     r0, #0
+    beq     1f
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq     1f
+    svc     #SVC_SD_APP_EVT_WAIT
+    bx      lr
+1:
     wfe
     bx      lr
     .size hal_sleep_wfe, . - hal_sleep_wfe
@@ -431,7 +455,17 @@ hal_sleep_wfe_ms:
     ldr     r1, [r1]
     cmp     r0, r1
     bne     .Lsms_wake
-1:  ldr     r0, =sd_evt_pending
+1:  ldr     r0, =gps_rx_head
+    ldr     r1, =gps_rx_tail
+    cmp     r0, #0
+    beq     15f
+    cmp     r1, #0
+    beq     15f
+    ldr     r0, [r0]
+    ldr     r1, [r1]
+    cmp     r0, r1
+    bne     .Lsms_wake
+15: ldr     r0, =sd_evt_pending
     cmp     r0, #0
     beq     2f
     ldr     r0, [r0]

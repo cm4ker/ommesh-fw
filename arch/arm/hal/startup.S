@@ -39,7 +39,7 @@ _isr_vector:
     /* nRF52840 External Interrupts (IRQ 0..47) */
     .word Default_Handler           /* IRQ 0:  POWER_CLOCK */
     .word Default_Handler           /* IRQ 1:  RADIO */
-    .word Default_Handler           /* IRQ 2:  UARTE0_UART0 */
+    .word UARTE0_UART0_IRQHandler   /* IRQ 2:  UARTE0_UART0 (GPS NMEA RX) */
     .word Default_Handler           /* IRQ 3:  SPIM0_SPIS0_TWIM0_TWIS0 */
     .word Default_Handler           /* IRQ 4:  SPIM1_SPIS1_TWIM1_TWIS1 */
     .word Default_Handler           /* IRQ 5:  NFCT */
@@ -166,6 +166,9 @@ Reset_Handler:
     .thumb_func
 Default_Handler:
     b       Default_Handler
+
+    .weak   UARTE0_UART0_IRQHandler
+    .thumb_set UARTE0_UART0_IRQHandler, Default_Handler
 
 /* ----------------------------------------------------------------------------
  * Fault_Handler (F-STAB-003): save the stacked PC/LR/EXC_RETURN in the .noinit
