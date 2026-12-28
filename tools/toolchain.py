@@ -694,6 +694,7 @@ BOARDS = {
     "mesh-pocket":  {"arch": "arm",    "mcu": "nrf52840", "radio": "sx1262", "roles": ["companion"],             "pkg": "uf2",     "has_wifi": False, "has_display": True,  "has_sw_ble": False},
     "xiao-c6":      {"arch": "rv32",   "mcu": "esp32c6",  "radio": "lr2021", "roles": ["repeater", "companion"], "pkg": "esp32c6", "has_wifi": True,  "has_display": False, "has_sw_ble": True,  "flash_size": "4MB"},
     "heltec-v4":    {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "has_wifi": True,  "has_display": True,  "has_sw_ble": True,  "flash_size": "16MB"},
+    "heltec-v4-r8": {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "has_wifi": True,  "has_display": True,  "has_sw_ble": True,  "flash_size": "16MB"},
     "heltec-v3":    {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "has_wifi": True,  "has_display": True,  "has_sw_ble": True,  "flash_size": "8MB"},
     "heltec-paper": {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "has_wifi": True,  "has_display": True,  "has_sw_ble": True,  "flash_size": "8MB"},
     "t3s3":         {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "has_wifi": True,  "has_display": True,  "has_sw_ble": True,  "flash_size": "4MB"},

@@ -14,7 +14,7 @@
 #if defined(TARGET_BOARD_HELTEC_PAPER)
 #  define XTS_DISP_HAS_OLED 0
 #  define XTS_DISP_HAS_EPD  1
-#elif defined(TARGET_BOARD_HELTEC_V3) || defined(TARGET_BOARD_HELTEC_V4) || defined(TARGET_BOARD_T3S3)
+#elif defined(TARGET_BOARD_HELTEC_V3) || defined(TARGET_BOARD_HELTEC_V4) || defined(TARGET_BOARD_HELTEC_V4_R8) || defined(TARGET_BOARD_T3S3)
 #  define XTS_DISP_HAS_OLED 1
 #  define XTS_DISP_HAS_EPD  0
 #else

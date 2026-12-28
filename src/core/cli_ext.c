@@ -8,7 +8,7 @@ extern u8  g_comp_led_en __attribute__((weak));
 extern u32 mc_acl_add(const u8 *pub6, u8 perm) __attribute__((weak));
 extern void mc_acl_clear(void) __attribute__((weak));
 
-static const char *const k_board_names[11] = {
+static const char *const k_board_names[12] = {
     "promicro",
     "t-echo",
     "t114",
@@ -20,9 +20,10 @@ static const char *const k_board_names[11] = {
     "heltec-paper",
     "t3s3",
     "m5stack-e22",
+    "heltec-v4-r8",
 };
 
-static const char *const k_mcep_board_names[11] = {
+static const char *const k_mcep_board_names[12] = {
     "heltec-v4",
     "heltec-v3",
     "xiao-c6",
@@ -34,6 +35,7 @@ static const char *const k_mcep_board_names[11] = {
     "t096",
     "mesh-pocket",
     "m5stack-e22",
+    "heltec-v4-r8",
 };
 
 static bool parse_u32_trim(const u8 *s, u32 len, u32 *out) {
@@ -202,7 +204,7 @@ u32 mc_cli_format_mcep(NodeState *node, u8 *resp, u32 cap) {
             }
             mc_buf_puts(resp, cap, &pos, " local, ");
             u8 bid = buf[3];
-            const char *name = (bid >= 1u && bid <= 11u) ? k_mcep_board_names[bid - 1u] : "ommesh-fw";
+            const char *name = (bid >= 1u && bid <= 12u) ? k_mcep_board_names[bid - 1u] : "ommesh-fw";
             if (bid == MCEP_BOARD_HELTEC_V4) name = mc_cli_board_name(BOARD_HELTEC_V4, name);
             mc_buf_puts(resp, cap, &pos, name);
             mc_buf_putc(resp, cap, &pos, '/');
@@ -400,7 +402,7 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
     /* 1. board */
     if (mc_str_eq(cmd, cmd_len, "board")) {
         u8 bid = node->board_id;
-        const char *name = (bid >= 1u && bid <= 11u) ? k_board_names[bid - 1u] : "ommesh-fw";
+        const char *name = (bid >= 1u && bid <= 12u) ? k_board_names[bid - 1u] : "ommesh-fw";
         mc_buf_puts(resp, resp_cap, &pos, mc_cli_board_name(bid, name));
         return pos;
     }

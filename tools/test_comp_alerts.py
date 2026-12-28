@@ -6,7 +6,7 @@ import toolchain
 root = Path(__file__).resolve().parents[1]
 
 ARM_BOARDS = ("t096", "t114", "promicro", "t-echo", "mesh-pocket")
-XTENSA_BOARDS = ("heltec-v3", "heltec-v4", "t3s3", "heltec-paper")
+XTENSA_BOARDS = ("heltec-v3", "heltec-v4", "heltec-v4-r8", "t3s3", "heltec-paper")
 RV32_BOARDS = ("xiao-c6",)
 
 
@@ -45,4 +45,4 @@ for b in XTENSA_BOARDS:
     run_board("xtensa", b)
 for b in RV32_BOARDS:
     run_board("rv32", b)
-print("ALL 10 BOARDS COMP-ALERTS QEMU TESTS PASSED!")
+print("ALL 11 BOARDS COMP-ALERTS QEMU TESTS PASSED!")

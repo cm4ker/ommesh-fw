@@ -99,6 +99,8 @@ hal_gps_init:
 
     movi    a8, BOARD_HELTEC_V4
     beq     a6, a8, .Lginit_v4
+    movi    a8, BOARD_HELTEC_V4_R8
+    beq     a6, a8, .Lginit_v4_r8
     movi    a8, BOARD_HELTEC_V3
     beq     a6, a8, .Lginit_v3
     j       .Lginit_done
@@ -110,6 +112,15 @@ hal_gps_init:
     movi    a8, 34;   s8i a8, a4, 2
     movi    a8, 0;    s8i a8, a4, 3
     movi    a8, 42;   s8i a8, a4, 4
+    j       .Lginit_hw
+
+.Lginit_v4_r8:
+    /* Heltec V4 R8 (ESP32-S3R8): RX=39, TX=38, EN=42 (act LOW), RST=none (GPIO34 is Octal PSRAM) */
+    movi    a8, 39;   s8i a8, a4, 0
+    movi    a8, 38;   s8i a8, a4, 1
+    movi    a8, 42;   s8i a8, a4, 2
+    movi    a8, 0;    s8i a8, a4, 3
+    movi    a8, 0xFF; s8i a8, a4, 4
     j       .Lginit_hw
 
 .Lginit_v3:

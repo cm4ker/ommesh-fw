@@ -200,7 +200,7 @@ static u8 mcep_resolve_board(const NodeState *node) {
     if (bd && (bid == 0u || bid == bd->board_id)) {
         return bd->mcep_board_id;
     }
-    static const u8 k_bid_to_mcep[12] = {
+    static const u8 k_bid_to_mcep[13] = {
         0u,
         MCEP_BOARD_PROMICRO,            /* 1  BOARD_PROMICRO */
         MCEP_BOARD_T_ECHO,              /* 2  BOARD_TECHO */
@@ -213,8 +213,9 @@ static u8 mcep_resolve_board(const NodeState *node) {
         MCEP_BOARD_HELTEC_PAPER,        /* 9  BOARD_HELTEC_PAPER */
         MCEP_BOARD_T3S3,                /* 10 BOARD_T3S3 */
         MCEP_BOARD_M5STACK_E22,         /* 11 BOARD_M5STACK_E22 */
+        MCEP_BOARD_HELTEC_V4_R8,        /* 12 BOARD_HELTEC_V4_R8 */
     };
-    if (bid >= 1u && bid <= 11u) return k_bid_to_mcep[bid];
+    if (bid >= 1u && bid <= 12u) return k_bid_to_mcep[bid];
 #if defined(ARCH_RV32)
     return MCEP_BOARD_XIAO_C6;
 #elif defined(ARCH_XTENSA)
@@ -243,7 +244,9 @@ static u32 mcep_build_features(const NodeState *node, u8 wire_board, u8 wire_rol
         caps = HW_CAP_LED | HW_CAP_WIFI;
 #elif defined(ARCH_XTENSA)
         caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_WIFI | HW_CAP_ADC_MULT;
-        if (wire_board == MCEP_BOARD_HELTEC_V4) caps |= HW_CAP_FEM_LNA;
+        if (wire_board == MCEP_BOARD_HELTEC_V4 || wire_board == MCEP_BOARD_HELTEC_V4_R8) {
+            caps |= HW_CAP_FEM_LNA;
+        }
 #else
         caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_ADC_MULT;
         if (wire_board == MCEP_BOARD_T_ECHO || wire_board == MCEP_BOARD_HELTEC_T114) {

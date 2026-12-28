@@ -108,6 +108,8 @@ MCRS_BOARDS = {
     8: "t3s3",
     9: "heltec-t096",
     10: "heltec-mesh-pocket",
+    11: "m5stack-e22",
+    12: "heltec-v4-r8",
 }
 MCRS_ROLES = {1: "repeater", 2: "companion"}
 

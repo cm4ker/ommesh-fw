@@ -34,6 +34,7 @@ BOARD_LABELS = {
     "mesh-pocket": "Heltec Mesh Pocket (nRF52840)",
     "xiao-c6": "Seeed XIAO ESP32-C6 + LR2021",
     "heltec-v4": "Heltec WiFi LoRa 32 V4 (ESP32-S3)",
+    "heltec-v4-r8": "Heltec WiFi LoRa 32 V4 R8 (ESP32-S3R8)",
     "heltec-v3": "Heltec WiFi LoRa 32 V3 (ESP32-S3)",
     "heltec-paper": "Heltec Wireless Paper (ESP32-S3)",
     "t3s3": "LilyGO T3-S3 (ESP32-S3)",
@@ -43,6 +44,7 @@ BOARD_LABELS = {
 # Exact canonical board slugs expected by fw.ommesh.ru, nw.ommesh.ru, ota-app & ota-sign.
 OTA_SIGN_BOARDS = {
     "heltec-v4": "heltec-v4",
+    "heltec-v4-r8": "heltec-v4-r8",
     "heltec-v3": "heltec-v3",
     "xiao-c6": "xiao-c6",
     "t-echo": "t-echo",

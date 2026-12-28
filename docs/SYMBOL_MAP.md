@@ -25,9 +25,9 @@
 | `hal` | `ble_c6.S` | — | 20 | — |
 | `hal` | `ble_s3.S` | — | — | 28 |
 | `hal` | `clock_rtc.S` | 490 | — | — |
-| `hal` | `gpio_spi2.S` | — | 517 | 765 |
+| `hal` | `gpio_spi2.S` | — | 517 | 778 |
 | `hal` | `gpio_spim.S` | 751 | — | — |
-| `hal` | `gps_uart.S` | — | — | 402 |
+| `hal` | `gps_uart.S` | — | — | 413 |
 | `hal` | `i2c_c6.S` | — | 531 | — |
 | `hal` | `i2c_display.S` | — | — | 1421 |
 | `hal` | `i2c_s3.S` | — | — | 517 |
@@ -234,10 +234,10 @@
 | `hal_gpio_set_output` | func | — | — | `gpio_spi2.S:L69-L105` (37L) |
 | `hal_gpio_spi2_init` | func | — | `gpio_spi2.S:L74-L155` (82L) | — |
 | `hal_gpio_write` | func | `gpio_spim.S:L98-L116` (19L) | `gpio_spi2.S:L390-L401` (12L) | `gpio_spi2.S:L156-L190` (35L) |
-| `hal_gps_init` | func | — | — | `gps_uart.S:L80-L207` (128L) |
-| `hal_gps_read_byte` | func | — | — | `gps_uart.S:L343-L361` (19L) |
-| `hal_gps_set_power` | func | — | — | `gps_uart.S:L219-L331` (113L) |
-| `hal_gps_write` | func | — | — | `gps_uart.S:L373-L402` (30L) |
+| `hal_gps_init` | func | — | — | `gps_uart.S:L80-L218` (139L) |
+| `hal_gps_read_byte` | func | — | — | `gps_uart.S:L354-L372` (19L) |
+| `hal_gps_set_power` | func | — | — | `gps_uart.S:L230-L342` (113L) |
+| `hal_gps_write` | func | — | — | `gps_uart.S:L384-L413` (30L) |
 | `hal_i2c0_hw_reset` | func | — | — | `i2c_s3.S:L82-L133` (52L) |
 | `hal_i2c_init` | func | `twim_display.S:L220-L223` (4L) | `i2c_c6.S:L216-L288` (73L) | `i2c_s3.S:L238-L311` (74L) |
 | `hal_i2c_probe` | func | `twim_display.S:L485-L488` (4L) | `i2c_c6.S:L297-L330` (34L) | `i2c_s3.S:L368-L376` (9L) |
@@ -257,8 +257,8 @@
 | `hal_qspi_read` | func | `qspi.S:L181-L261` (81L) | — | — |
 | `hal_qspi_write` | func | `qspi.S:L272-L343` (72L) | — | — |
 | `hal_radio_busy` | func | `gpio_spim.S:L701-L708` (8L) | `gpio_spi2.S:L314-L322` (9L) | `gpio_spi2.S:L598-L605` (8L) |
-| `hal_radio_fem_init` | func | — | — | `gpio_spi2.S:L628-L706` (79L) |
-| `hal_radio_fem_mode` | func | `gpio_spim.S:L718-L751` (34L) | `gpio_spi2.S:L349-L351` (3L) | `gpio_spi2.S:L712-L765` (54L) |
+| `hal_radio_fem_init` | func | — | — | `gpio_spi2.S:L628-L715` (88L) |
+| `hal_radio_fem_mode` | func | `gpio_spim.S:L718-L751` (34L) | `gpio_spi2.S:L349-L351` (3L) | `gpio_spi2.S:L721-L778` (58L) |
 | `hal_radio_gpio_spi_init` | func | `gpio_spim.S:L210-L265` (56L) | — | — |
 | `hal_radio_irq` | func | `gpio_spim.S:L709-L717` (9L) | `gpio_spi2.S:L331-L339` (9L) | `gpio_spi2.S:L610-L622` (13L) |
 | `hal_radio_reset` | func | `gpio_spim.S:L692-L700` (9L) | `gpio_spi2.S:L293-L305` (13L) | `gpio_spi2.S:L586-L593` (8L) |

@@ -666,8 +666,13 @@ hal_radio_fem_init:
     movi    a10, 2
     call8   hal_delay_ms
 
-    /* Probe FEM CSD (GPIO2) idle pull: LOW=GC1109(0), HIGH=KCT8103L(1) */
+    /* Probe FEM CSD (GPIO2) idle pull: LOW=GC1109(0), HIGH=KCT8103L(1).
+     * When BDESC_FEM_CPS == 0xFF (e.g. Heltec V4 R8, where GPIO46 is TX LED),
+     * the board uses KCT8103L exclusively — skip probing and force g_fem_kind=1. */
     l8ui    a6, a4, BDESC_FEM_CSD
+    l8ui    a8, a4, BDESC_FEM_CPS
+    movi    a9, 0xFF
+    beq     a8, a9, .Lfemi_kct_only
     mov     a10, a6
     movi    a11, 0
     call8   hal_gpio_set_input
@@ -675,9 +680,13 @@ hal_radio_fem_init:
     call8   hal_delay_ms
     mov     a10, a6
     call8   hal_gpio_read
-    movi    a8, g_fem_kind
-    s32i    a10, a8, 0
     mov     a7, a10                 /* a7 = fem_kind */
+    j       .Lfemi_store_kind
+.Lfemi_kct_only:
+    movi    a7, 1
+.Lfemi_store_kind:
+    movi    a8, g_fem_kind
+    s32i    a7, a8, 0
 
     /* Drive CSD HIGH (FEM enabled) */
     mov     a10, a6
@@ -719,8 +728,12 @@ hal_radio_fem_mode:
     movi    a8, g_fem_kind
     l32i    a7, a8, 0
     l8ui    a6, a4, BDESC_FEM_CPS
+    movi    a8, 0xFF
+    beq     a6, a8, .Lfemm_kct
     beqz    a7, .Lfemm_switch
+.Lfemm_kct:
     l8ui    a6, a4, BDESC_FEM_CTX
+    movi    a7, 1
 
 .Lfemm_switch:
     beqz    a2, .Lfemm_off

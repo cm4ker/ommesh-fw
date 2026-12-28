@@ -36,6 +36,7 @@ UF2_VOLUME_HINTS = ("TECHOBOOT", "PROMICRO", "NICENANO", "HT-N5262", "HT-N5262G"
 
 BOARDS: dict[str, dict] = {
     "heltec-v4":          {"kind": "esp", "chip": "esp32s3", "roles": ("repeater", "companion")},
+    "heltec-v4-r8":       {"kind": "esp", "chip": "esp32s3", "roles": ("repeater", "companion")},
     "heltec-v3":          {"kind": "esp", "chip": "esp32s3", "roles": ("repeater", "companion")},
     "heltec-paper":       {"kind": "esp", "chip": "esp32s3", "roles": ("repeater", "companion")},
     "t3s3":               {"kind": "esp", "chip": "esp32s3", "roles": ("repeater", "companion")},
@@ -55,6 +56,8 @@ BOARDS: dict[str, dict] = {
 
 BOARD_ALIASES = {
     "heltec-v4.3": "heltec-v4",
+    "heltec-v4r8": "heltec-v4-r8",
+    "v4r8": "heltec-v4-r8",
     "t114": "heltec-t114",
     "t096": "heltec-t096",
     "mesh-pocket": "heltec-mesh-pocket",

@@ -7,7 +7,7 @@
 
 ---
 
-## 1. 11-Board Hardware Matrix
+## 1. 12-Board Hardware Matrix
 
 | Board | ISA / MCU | Radio | Display (`disp_type`) | BTN Pin (Active-LOW) | Roles | Config Symbol / File |
 |---|---|---|---|---|---|---|
@@ -17,7 +17,8 @@
 | `t096` | `arm` / nRF52840 | SX1262 + FEM | `3` ST7735 160x80 SPI TFT | `P1.10` (`32+10`) | companion | `board_config` (`boards/t096/board.S`) |
 | `mesh-pocket` | `arm` / nRF52840 | SX1262 | `5` SSD1680 250x122 E-Paper | `P1.10` (`32+10`) | companion | `board_config` (`boards/mesh-pocket/board.S`) |
 | `xiao-c6` | `rv32` / ESP32-C6 | LR2021 | headless (no display) | `GPIO9` (BOOT) | repeater, companion | `board_pinout_info` (`boards/xiao-c6/board.S`) |
-| `heltec-v4` | `xtensa` / ESP32-S3 | SX1262 + FEM | `1` SSD1306 I2C OLED | `GPIO0` (PRG) | repeater, companion | `g_board_cfg` (`boards/heltec-v4/board.S`) |
+| `heltec-v4` | `xtensa` / ESP32-S3 | SX1262 + FEM | `1` SSD1306 I2C OLED | `GPIO0` (PRG) | repeater, companion | `g_board_desc` (`boards/heltec-v4/board.S`) |
+| `heltec-v4-r8` | `xtensa` / ESP32-S3R8 | SX1262 + KCT8103L FEM | `1` SSD1306 I2C OLED | `GPIO0` (PRG) | repeater, companion | `g_board_desc` (`boards/heltec-v4-r8/board.S`) |
 | `heltec-v3` | `xtensa` / ESP32-S3 | SX1262 | `1` SSD1306 I2C OLED | `GPIO0` (PRG) | repeater, companion | `g_board_cfg` (`boards/heltec-v3/board.S`) |
 | `heltec-paper` | `xtensa` / ESP32-S3 | SX1262 | `2` SSD1682 250x122 E-Paper | `GPIO0` (PRG) | repeater, companion | `g_board_cfg` (`boards/heltec-paper/board.S`) |
 | `t3s3` | `xtensa` / ESP32-S3 | SX1262 | `1` SSD1306 I2C OLED | `GPIO0` (BOOT) | repeater, companion | `g_board_desc` (`boards/t3s3/board.S`) |

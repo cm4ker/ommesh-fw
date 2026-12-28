@@ -15,13 +15,12 @@ extern u32  g_fem_lna_en   __attribute__((weak));
 extern void hal_radio_fem_mode(u32 mode) __attribute__((weak));
 
 const char *mc_cli_board_name(u8 board_id, const char *fallback) {
+    if (board_id == BOARD_HELTEC_V4_R8) return "heltec-v4-r8";
 #if MC_HAS_WIFI
     if (board_id == BOARD_HELTEC_V4) {
         /* Report the detected FEM variant without changing the OTA board ID. */
         return mc_heltec_v4_has_kct8103l() ? "heltec-v4.3" : "heltec-v4";
     }
-#else
-    (void)board_id;
 #endif
     return fallback;
 }
@@ -31,13 +30,14 @@ static bool board_has_fem_rxgain(const NodeState *node) {
     const McBoardDesc *bd = mc_board_desc();
     if (bd && (node->board_id == 0u || node->board_id == bd->board_id)) {
         if ((bd->hw_caps & HW_CAP_FEM_LNA) == 0u) return false;
+        if (bd->board_id == BOARD_HELTEC_V4_R8) return true; /* KCT8103L always present */
         u32 *fk = (u32 *)mc_weak_ptr((void *)&g_fem_kind);
         /* On Xtensa V4 hardware, g_fem_kind is 0 for GC1109 (V4.0/V4.2, no LNA bypass)
          * and 1 for KCT8103L (V4.3, controllable RX LNA). When absent (ARM T096 or
          * non-HAL unit tests), treat FEM_LNA board as supporting FEM RX gain. */
         return fk ? (*fk != 0u) : true;
     }
-    if (node->board_id == BOARD_T096) return true;
+    if (node->board_id == BOARD_T096 || node->board_id == BOARD_HELTEC_V4_R8) return true;
     if (node->board_id == BOARD_HELTEC_V4) {
         u32 *fk = (u32 *)mc_weak_ptr((void *)&g_fem_kind);
         return fk ? (*fk != 0u) : true;

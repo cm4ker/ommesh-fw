@@ -28,8 +28,8 @@ __attribute__((weak)) void mc_companion_ui_mark_seen(void);
  * T096/T114 TFT dirty-frame hashing. QEMU / unit-test builds (no TARGET_BOARD_*)
  * keep all 3 layouts compiled. */
 #if defined(TARGET_BOARD_PROMICRO) || defined(TARGET_BOARD_HELTEC_V3) || \
-    defined(TARGET_BOARD_HELTEC_V4) || defined(TARGET_BOARD_T3S3) || \
-    defined(TARGET_BOARD_XIAO_C6)
+    defined(TARGET_BOARD_HELTEC_V4) || defined(TARGET_BOARD_HELTEC_V4_R8) || \
+    defined(TARGET_BOARD_T3S3) || defined(TARGET_BOARD_XIAO_C6)
 #  define UI_HAS_TFT160    0
 #  define UI_HAS_LARGE     0
 #  define UI_HAS_PAPER250  0

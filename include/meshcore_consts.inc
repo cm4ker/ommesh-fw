@@ -466,6 +466,7 @@
 .equ BOARD_HELTEC_PAPER,        9
 .equ BOARD_T3S3,                10
 .equ BOARD_M5STACK_E22,         11
+.equ BOARD_HELTEC_V4_R8,        12
 
 /* --- Forward/Routing Action Return Codes --- */
 .equ ROUTE_DROP,                0
@@ -490,6 +491,7 @@
 .equ MCEP_BOARD_HELTEC_T096,        9
 .equ MCEP_BOARD_HELTEC_MESH_POCKET, 10
 .equ MCEP_BOARD_M5STACK_E22,        11
+.equ MCEP_BOARD_HELTEC_V4_R8,       12
 
 .equ MCEP_ROLE_REPEATER,            1
 .equ MCEP_ROLE_COMPANION,           2

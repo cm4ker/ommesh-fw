@@ -23,6 +23,15 @@ const McBoardDesc g_board_desc = {
     .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_WIFI | HW_CAP_FEM_LNA | HW_CAP_ADC_MULT | HW_CAP_OTA_ROLLBACK | HW_CAP_ALERT_EXT_LED | HW_CAP_DEFAULT_PIN_123456,
     .piezo_a_pin = 4u, .piezo_b_pin = 6u, .ext_led_pin = 47u, .alert_outputs = 7u,
 };
+#elif defined(TARGET_BOARD_HELTEC_V4_R8)
+#define BID BOARD_HELTEC_V4_R8
+#define OTHER_BID BOARD_HELTEC_V4
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_HELTEC_V4_R8, .mcep_board_id = MCEP_BOARD_HELTEC_V4_R8,
+    .disp_type = DISP_TYPE_SSD1306,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_WIFI | HW_CAP_FEM_LNA | HW_CAP_ADC_MULT | HW_CAP_OTA_ROLLBACK | HW_CAP_ALERT_EXT_LED | HW_CAP_DEFAULT_PIN_123456,
+    .piezo_a_pin = 4u, .piezo_b_pin = 6u, .ext_led_pin = 47u, .alert_outputs = 7u,
+};
 #elif defined(TARGET_BOARD_T3S3)
 #define BID BOARD_T3S3
 #define OTHER_BID BOARD_HELTEC_V4

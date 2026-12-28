@@ -586,6 +586,15 @@ static void test_sec03_info_identity_acl(void) {
                 memcmp(t_out + 23u, "ommesh-fw", sizeof("ommesh-fw")) == 0, "ommesh-fw");
     n = comp_cmd("mcep");
     expect_has("comp: T114 wire ID is not a V4 board ID", t_resp, n, "t114/companion");
+    t_node_r[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4_R8;
+    t_node_c[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4_R8;
+    g_fem_kind = 0u;
+    n = rptr_cmd("board");
+    expect_eq("rptr: board V4 R8", t_resp, n, "heltec-v4-r8");
+    n = comp_cmd("board");
+    expect_eq("comp: board V4 R8", t_resp, n, "heltec-v4-r8");
+    n = rptr_cmd("mcep");
+    expect_has("rptr: mcep V4 R8 board slug", t_resp, n, "heltec-v4-r8/repeater");
     t_node_r[NODE_OFF_BOARD_ID] = BOARD_T096;
     n = rptr_cmd("board");
     expect_eq("rptr: board other target with KCT8103L test flag", t_resp, n, "t096");
@@ -3471,6 +3480,13 @@ static void test_sec20_issues_14_24(void) {
     expect_eq("#23: V4.2 (GC1109) rejects set radio.fem.rxgain", t_resp, n, "Error: unsupported");
     n = rptr_cmd("get radio.fem.rxgain");
     expect_eq("#23: V4.2 (GC1109) rejects get radio.fem.rxgain", t_resp, n, "Error: unsupported");
+
+    t_node_r[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4_R8;
+    g_fem_kind = 0u; /* V4 R8 always has KCT8103L */
+    n = rptr_cmd("set radio.fem.rxgain on");
+    expect_eq("V4 R8 set radio.fem.rxgain on OK", t_resp, n, "OK - LoRa FEM RX gain on");
+    n = rptr_cmd("get radio.fem.rxgain");
+    expect_eq("V4 R8 get radio.fem.rxgain on", t_resp, n, "> on");
     g_fem_kind = 1u;
     g_fem_lna_en = 1u;
 

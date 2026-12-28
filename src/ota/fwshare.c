@@ -102,6 +102,7 @@ const char *mc_fwshare_board_name(u8 board) {
         case MCEP_BOARD_HELTEC_T096:        return "heltec-t096";
         case MCEP_BOARD_HELTEC_MESH_POCKET: return "heltec-mesh-pocket";
         case MCEP_BOARD_M5STACK_E22:        return "m5stack-e22";
+        case MCEP_BOARD_HELTEC_V4_R8:       return "heltec-v4-r8";
         default:                            return "?";
     }
 }
