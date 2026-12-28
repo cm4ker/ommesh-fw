@@ -158,7 +158,7 @@ static u32 mqtt_connect_core(const u8 *cid, u32 clen,
         p = mqtt_put_str(p, wpay, wplen);
     }
     p = mqtt_put_str(p, user, ulen);
-    p = mqtt_put_str(p, pass, plen);
+    (void)mqtt_put_str(p, pass, plen);
     return total;
 }
 

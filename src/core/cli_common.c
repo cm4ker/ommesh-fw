@@ -1107,15 +1107,18 @@ u32 mc_cli_sensor_ext(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
     (void)node;
     mc_cli_prefs_ensure_init();
     CliPrefs *cp = &g_cli_prefs;
+    const u32 max_descs = (u32)(sizeof(cp->sensor_descs) / sizeof(cp->sensor_descs[0]));
+    u32 scnt = cp->sensor_desc_cnt;
+    if (scnt > max_descs) scnt = max_descs;
     u32 pos = 0u;
     u32 pfx;
 
     if (mc_str_eq(cmd, len, "sensor list")) {
-        if (cp->sensor_desc_cnt == 0u) {
+        if (scnt == 0u) {
             mc_buf_puts(resp, cap, &pos, "(none)");
             return pos;
         }
-        for (u32 i = 0u; i < cp->sensor_desc_cnt; i++) {
+        for (u32 i = 0u; i < scnt; i++) {
             if (i > 0u) mc_buf_putc(resp, cap, &pos, '\n');
             mc_buf_puts(resp, cap, &pos, cp->sensor_descs[i]);
         }
@@ -1136,21 +1139,21 @@ u32 mc_cli_sensor_ext(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
             return pos;
         }
         /* Replace existing descriptor with same name, or append up to 8 */
-        u32 slot = cp->sensor_desc_cnt;
-        for (u32 i = 0u; i < cp->sensor_desc_cnt; i++) {
+        u32 slot = scnt;
+        for (u32 i = 0u; i < scnt; i++) {
             u32 el = first_tok_len(cp->sensor_descs[i]);
             if (el == name_len && memcmp(cp->sensor_descs[i], line, name_len) == 0) {
                 slot = i;
                 break;
             }
         }
-        if (slot >= 8u) {
+        if (slot >= max_descs) {
             mc_buf_puts(resp, cap, &pos, "err: too many sensors");
             return pos;
         }
         memcpy(cp->sensor_descs[slot], line, llen);
         cp->sensor_descs[slot][llen] = '\0';
-        if (slot == cp->sensor_desc_cnt) cp->sensor_desc_cnt++;
+        if (slot == scnt) cp->sensor_desc_cnt = (u8)(scnt + 1u);
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -1158,13 +1161,14 @@ u32 mc_cli_sensor_ext(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
     if ((pfx = mc_str_starts(cmd, len, "sensor del ")) != 0u) {
         const u8 *nm = cmd + pfx;
         u32 nlen = len - pfx;
-        for (u32 i = 0u; i < cp->sensor_desc_cnt; i++) {
+        for (u32 i = 0u; i < scnt; i++) {
             u32 el = first_tok_len(cp->sensor_descs[i]);
             if (el == nlen && memcmp(cp->sensor_descs[i], nm, nlen) == 0) {
-                for (u32 j = i; j + 1u < cp->sensor_desc_cnt; j++) {
-                    memcpy(cp->sensor_descs[j], cp->sensor_descs[j + 1u], 96u);
+                if (i + 1u < scnt) {
+                    memmove(cp->sensor_descs[i], cp->sensor_descs[i + 1u],
+                            (scnt - 1u - i) * sizeof(cp->sensor_descs[0]));
                 }
-                cp->sensor_desc_cnt--;
+                cp->sensor_desc_cnt = (u8)(scnt - 1u);
                 mc_buf_puts(resp, cap, &pos, "OK");
                 return pos;
             }

@@ -951,12 +951,14 @@ u32 app_plat_trial_boot(u8 *log_buf, u32 log_cap) {
     }
     mc_fault_marker_report();
     mc_fwstate_init(&g_fw_st);
-#if defined(ARCH_RV32)
+#if defined(ARCH_RV32) && APP_IS_REPEATER
     u32 cl = mc_crash_format(&g_crash_log, log_buf, log_cap < 256u ? log_cap : 256u);
-    if (APP_IS_REPEATER && cl > 0u) {
+    if (cl > 0u) {
         hal_serial_write(log_buf, cl);
         app_rt_serial_puts("\r\n");
     }
+#elif defined(ARCH_RV32)
+    (void)log_buf; (void)log_cap;
 #else
     (void)log_buf; (void)log_cap;
     mc_fwstate_boot_trial(&g_fw_st);

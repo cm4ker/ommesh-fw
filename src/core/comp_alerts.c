@@ -726,7 +726,7 @@ u32 mc_alert_cli_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap)
             mc_buf_puts(resp, cap, &pos, err ? err : "Error: use alert test <led> <tone> <pattern>");
             return pos;
         }
-        tok = alert_next_tok(cmd, len, &off, &tl);
+        (void)alert_next_tok(cmd, len, &off, &tl);
         if (tl != 0u) {
             mc_buf_puts(resp, cap, &pos, "Error: use alert test <led> <tone> <pattern>");
             return pos;
@@ -799,9 +799,9 @@ u32 mc_alert_cli_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap)
         mc_wr_le16(next + 3u, from);
         mc_wr_le16(next + 5u, to);
         u32 has_rem = 0u, rem_mins = 0u;
+#if MC_ALERT_HAS_PIEZO
         tok = alert_next_tok(cmd, len, &off, &tl);
         if (tl != 0u) {
-#if MC_ALERT_HAS_PIEZO
             if (!mc_str_eq(tok, tl, "off")) {
                 if (!mc_cli_parse_u32(tok, tl, &rem_mins) || rem_mins > MC_ALERT_REPEAT_MAX_MINUTES) {
                     mc_buf_puts(resp, cap, &pos, "Error: must be off or 0-1440");
@@ -809,16 +809,19 @@ u32 mc_alert_cli_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap)
                 }
             }
             has_rem = 1u;
-#else
-            mc_buf_puts(resp, cap, &pos, "Error: buzzer not supported");
-            return pos;
-#endif
-            tok = alert_next_tok(cmd, len, &off, &tl);
+            (void)alert_next_tok(cmd, len, &off, &tl);
             if (tl != 0u) {
                 mc_buf_puts(resp, cap, &pos, "Error: too many arguments");
                 return pos;
             }
         }
+#else
+        (void)alert_next_tok(cmd, len, &off, &tl);
+        if (tl != 0u) {
+            mc_buf_puts(resp, cap, &pos, "Error: buzzer not supported");
+            return pos;
+        }
+#endif
         alert_apply_cfg(next);
 #if MC_ALERT_HAS_PIEZO
         if (has_rem) {
@@ -962,8 +965,8 @@ u32 mc_alert_cli_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap)
 #endif
         return pos;
     }
-    if ((pfx = mc_str_starts(cmd, len, "set alert.reminder ")) != 0u) {
 #if MC_ALERT_HAS_PIEZO
+    if ((pfx = mc_str_starts(cmd, len, "set alert.reminder ")) != 0u) {
         const u8 *a = cmd + pfx;
         u32 alen = len - pfx;
         while (alen > 0u && *a == ' ') { a++; alen--; }
@@ -983,11 +986,14 @@ u32 mc_alert_cli_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap)
         }
         if (!repeat_saved && native_store) pending = 1u;
         mc_buf_puts(resp, cap, &pos, "OK");
-#else
-        mc_buf_puts(resp, cap, &pos, "Error: buzzer not supported");
-#endif
         return pos;
     }
+#else
+    if (mc_str_starts(cmd, len, "set alert.reminder ") != 0u) {
+        mc_buf_puts(resp, cap, &pos, "Error: buzzer not supported");
+        return pos;
+    }
+#endif
 
     return 0u;
 }

@@ -782,7 +782,7 @@ static u32 comp_load_layout_contacts(const FlashOps *fl, u32 comp_base, u32 comp
 /* Only recognize existing text prefs in the documented primary pair; never
  * reinterpret a valid generic blob (e.g. identity/keys) as prefs. */
 static u32 alert_is_prefs(const u8 *buf, u32 n) {
-    if (n < 5u || (memcmp(buf, "name=", 5u) && memcmp(buf, "freq=", 5u))) return 0u;
+    if (n < 5u || (memcmp(buf, "name=", 5u) != 0 && memcmp(buf, "freq=", 5u) != 0)) return 0u;
     for (u32 i = 0u; i < n; ++i) if (!buf[i]) return 0u;
     return 1u;
 }
@@ -1056,7 +1056,7 @@ static inline __attribute__((always_inline)) u32 comp_load_mcrs_flash(
                         if (key == 0u && dlen == 96u) {
                             if (strict_id && mc_identity_decode(scratch_4k, 0u, NULL, NULL) != MC_ID_OK)
                                 return MC_ID_HOLD;
-                            if (strict_id && got_id && memcmp(node->pub_key, scratch_4k + 64u, 32u))
+                            if (strict_id && got_id && memcmp(node->pub_key, scratch_4k + 64u, 32u) != 0)
                                 return MC_ID_HOLD;
                             apply_id(node, scratch_4k);
                             got_id = 1u;
@@ -1178,7 +1178,7 @@ u32 mc_promicro_companion_identity_boot(NodeState *node, const FlashOps *fl, u8 
     u32 named = mc_identity_read_lfs(lfs, lfs_size, scratch);
     if (named == MC_ID_HOLD) return MC_ID_HOLD;
     if (named == MC_ID_OK &&
-        ((old == MC_ID_OK && memcmp(node->pub_key, scratch, 32u)) ||
+        ((old == MC_ID_OK && memcmp(node->pub_key, scratch, 32u) != 0) ||
          mc_identity_decode(scratch, 1u, node->prv_key, node->pub_key) != MC_ID_OK))
         return MC_ID_HOLD;
 

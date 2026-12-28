@@ -3455,7 +3455,6 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                 g_wifi_net.dhcp_ms = now_ms;
                 if (dst == DHCP_ST_REQUEST && g_wifi_dhcp_tries >= 3u) {
                     g_wifi_net.dhcp_state = DHCP_ST_DISCOVER;
-                    dst = DHCP_ST_DISCOVER;
                     g_wifi_dhcp_tries = 0u;
                 } else if (dst == DHCP_ST_DISCOVER && g_wifi_dhcp_tries >= 5u) {
                     /* No DHCP OFFER after 10s (both 6M tries 1-3 and 1M tries 4-5 failed): re-auth cleanly */
@@ -4118,7 +4117,8 @@ static i32 wrt_process_rx_frame(u32 now_ms, u32 rx_len) {
                 if (hrc == 1 || hrc == 2 || hrc == 4 || hrc < 0 || peer_fin) {
                     u32 clen = mc_tcp_close(&g_wifi_net, app_sock, g_wifi_eth_tx);
                     if (clen > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, clen);
-                    if (g_wifi_net.socks[app_sock].state == TCP_ST_CLOSED &&
+                    if (app_sock < TCPSOCK_MAX &&
+                        g_wifi_net.socks[app_sock].state == TCP_ST_CLOSED &&
                         g_wifi_app.ota_active != 0u) {
                         i32 osk = mc_tcp_listen(&g_wifi_net, TCP_PORT_HTTP, TCP_ROLE_HTTP_OTA);
                         if (osk >= 0) g_wifi_app.ota_sock = (u8)osk;

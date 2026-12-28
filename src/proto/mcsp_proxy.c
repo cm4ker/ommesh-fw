@@ -96,7 +96,7 @@ static void proxy_record_tag(McspProxy *p, u32 tag, u8 peer_pub0) {
 }
 
 static u32 proxy_err(u8 *out, u32 out_cap, u8 code) {
-    if (out_cap < 2u) return 0u;
+    if (!out || out_cap < 2u) return 0u;
     out[0] = RESP_CODE_ERR;
     out[1] = code;
     return 2u;

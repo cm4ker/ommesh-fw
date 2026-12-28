@@ -1015,6 +1015,7 @@ u32 mc_companion_decrypt_dm_ro(const NodeState *node, const u8 *raw, u32 raw_len
     memcpy(synth.payload, raw, raw_len);
 
     RxPeerCtx rc;
+    memset(&rc, 0, sizeof(rc));
     i32 dlen = rx_decrypt_peer_dg(node, &synth, &rc, 5);
     if (dlen < 5) return MCSP_INGEST_NO_KEY;
 

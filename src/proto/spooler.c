@@ -492,10 +492,7 @@ static void zone_scan_mount(SpoolServer *srv, u32 z_idx) {
         while (off + MCSP_FLASH_HDR_SIZE <= SPOOL_SECTOR_SIZE) {
             SpoolFlashHdr h;
             u32 rsz = spool_verify_record(&srv->fl, s_base + off, s_end, &h, NULL);
-            if (rsz == 0u) {
-                if (h.magic == 0xFFFFFFFFu) break;
-                break;
-            }
+            if (rsz == 0u) break;
             z->live_count++;
             if (h.seq_id >= srv->next_seq) srv->next_seq = h.seq_id + 1u;
             if (h.boot_gen > srv->max_flash_boot_gen) srv->max_flash_boot_gen = h.boot_gen;
@@ -1030,10 +1027,13 @@ typedef struct {
 
 static void cand_insert_sorted(SpoolCand *cands, u32 *cnt, u32 max_cands,
                                u32 seq_id, u32 addr, u32 sec_end, u32 utc_ts) {
+    if (max_cands == 0u) return;
     u32 n = *cnt;
+    if (n > max_cands) n = max_cands;
     if (n >= max_cands && seq_id >= cands[n - 1u].seq_id) return;
     u32 pos = 0u;
     while (pos < n && cands[pos].seq_id < seq_id) pos++;
+    if (pos >= max_cands) return;
     if (pos < n && cands[pos].seq_id == seq_id) return;
     u32 end = (n < max_cands) ? n : (max_cands - 1u);
     for (u32 j = end; j > pos; j--) cands[j] = cands[j - 1u];
@@ -1046,10 +1046,13 @@ static void cand_insert_sorted(SpoolCand *cands, u32 *cnt, u32 max_cands,
 
 static void cand_insert_sorted_desc(SpoolCand *cands, u32 *cnt, u32 max_cands,
                                     u32 seq_id, u32 addr, u32 sec_end, u32 utc_ts) {
+    if (max_cands == 0u) return;
     u32 n = *cnt;
+    if (n > max_cands) n = max_cands;
     if (n >= max_cands && seq_id <= cands[n - 1u].seq_id) return;
     u32 pos = 0u;
     while (pos < n && cands[pos].seq_id > seq_id) pos++;
+    if (pos >= max_cands) return;
     if (pos < n && cands[pos].seq_id == seq_id) return;
     u32 end = (n < max_cands) ? n : (max_cands - 1u);
     for (u32 j = end; j > pos; j--) cands[j] = cands[j - 1u];

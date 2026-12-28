@@ -83,7 +83,7 @@ static u32 mqu_put_origin(u8 *out, u32 cap, u32 pos, const NodeState *node) {
         else if (c == (u8)'\r') esc = (u8)'r';
         else if (c == (u8)'\t') esc = (u8)'t';
         if (esc != 0u) {
-            if (pos + 2u > cap) break;
+            if (pos >= cap || cap - pos < 2u) break;
             out[pos++] = (u8)'\\';
             out[pos++] = esc;
         } else {

@@ -617,13 +617,14 @@ u32 role_poll_ble(u32 now_ms) {
     }
     hal_ble_poll(now_ms);
     if (app_plat_ble_ui_redraw() != 0u) app_rt_refresh_ui(now_ms);   /* PIN screen */
+#if MC_HAS_SW_BLE
     u32 did_work = 0u;
+#endif
     for (;;) {
         if (app_plat_ble_tx_ready() == 0u) break;
 #if !MC_HAS_SW_BLE
         u32 n = hal_ble_recv_frame(g_frm_in + 3, 244u);
         if (n == 0u) break;
-        did_work = 1u;
         g_frm_in[0] = COMP_FRAME_IN;
         g_frm_in[1] = (u8)(n & 0xFFu);
         g_frm_in[2] = (u8)(n >> 8);
@@ -661,7 +662,11 @@ u32 role_poll_ble(u32 now_ms) {
         }
 #endif
     }
-    return (!MC_HAS_SW_BLE) ? 1u : did_work;
+#if !MC_HAS_SW_BLE
+    return 1u;
+#else
+    return did_work;
+#endif
 }
 
 static void rep_process_rx(u32 raw_len, u32 now_ms, bool counted);

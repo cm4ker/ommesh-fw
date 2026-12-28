@@ -40,9 +40,12 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: build/.objcache
-          key: objcache-${{ env.CI_IMAGE }}-${{ hashFiles('src/**', 'arch/**', 'boards/**', 'include/**', 'tools/toolchain.py') }}
+          key: objcache-${{ env.CI_IMAGE }}-${{ hashFiles('src/**', 'arch/**', 'boards/**', 'include/**', 'tools/toolchain.py', 'tools/static_analyze.py') }}
           restore-keys: |
             objcache-${{ env.CI_IMAGE }}-
+
+      - name: Static analysis & stack-usage gate (Clang SA + GCC -fanalyzer)
+        run: python3 tools/static_analyze.py --tools clang-sa,gcc --max-stack 5120 --json-out build/static-analysis.json
 
       - name: Test autonomous ota_sign.py, installer & release tooling
         run: |

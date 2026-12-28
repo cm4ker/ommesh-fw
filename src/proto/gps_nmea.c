@@ -101,7 +101,7 @@ u32 mc_gps_parse_nmea(GpsState *g, const u8 *line, u32 len, u32 now_ms) {
 
     const u8 *fp[14];
     u32 fl[14];
-    memset(fp, 0, sizeof(fp));
+    memset((void *)fp, 0, sizeof(fp));
     memset(fl, 0, sizeof(fl));
 
     const u8 *p = line + 1u;

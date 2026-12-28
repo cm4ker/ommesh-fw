@@ -391,7 +391,7 @@ u32 mc_ble_handle_att(BleHost *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_c
             if (!h->authenticated) {
                 werr = h->keyed ? (u8)ATT_ERR_INSUFF_ENC : (u8)ATT_ERR_INSUFF_AUTH;
             } else if (vlen > (u32)COMP_MAX_FRAME_SIZE &&
-                       (vlen > sizeof(h->rx_buf) || vlen > MC_COMP_FRAME_IN_MAX ||
+                       (vlen > MC_COMP_FRAME_IN_MAX ||
                         req[3] != MCEP_OPCODE || req[4] != MCEP_SUB_TX_QUEUE_SEND)) {
                 werr = (u8)ATT_ERR_INVALID_LEN;
             } else {

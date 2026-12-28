@@ -377,9 +377,8 @@ u32 mc_wifi_parse_beacon_ies(const u8 *frame, u32 len, u8 *out_ch, u8 *out_group
             akm = (u8)WIFI_AKM_WPA2_SHA256;
         } else if (rsn_akm_mask & 0x04u) {
             akm = (u8)WIFI_AKM_WPA3_SAE;
-        } else if (rsn_akm_mask & 0x01u) {
-            akm = (u8)WIFI_AKM_WPA2_PSK;
         } else {
+            /* WPA2-PSK fallback (including PMF-required PSK-only APs). */
             akm = (u8)WIFI_AKM_WPA2_PSK;
         }
     } else if (has_wpa1 && wpa1_ccmp_pw) {
@@ -511,7 +510,7 @@ u32 mc_wifi_wrap_espnow(const u8 *dst6, const u8 *src6, const u8 *payload, u32 l
 }
 
 i32 mc_wifi_unwrap_espnow(const u8 *f, u32 len, u8 *out_src6, u8 *out_pay, u32 cap) {
-    if (len < 39u) return -1;
+    if (!f || !out_pay || len < 39u) return -1;
     if (f[0] != (u8)WLAN_SUB_ACTION || f[24] != (u8)WLAN_ESPNOW_CAT ||
         f[25] != (u8)WLAN_ESPNOW_OUI0 || f[26] != (u8)WLAN_ESPNOW_OUI1 || f[27] != (u8)WLAN_ESPNOW_OUI2 ||
         f[32] != 0xDDu ||
@@ -906,6 +905,7 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
 
     u8 fc0 = frame[0];
     if (fc0 == (u8)WLAN_SUB_ACTION) {
+        if (!eth_out) return 0;
         i32 n = mc_wifi_unwrap_espnow(frame, len, eth_out, eth_out + 6u, (u32)WLAN_ESPNOW_MAX_PAYLOAD);
         if (n < 0) return 0;
         *eth_len_out = (u32)n + 6u;

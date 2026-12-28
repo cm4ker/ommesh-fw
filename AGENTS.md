@@ -66,6 +66,9 @@ python tools/verify_all.py --only-build --board promicro,xiao-c6,heltec-v4
 # Full end-to-end verification (hygiene + 33 QEMU suites + 18 firmware images + 2 installers, cached in build/.objcache/):
 python tools/verify_all.py
 
+# Static analysis & stack-usage gate across multi-ISA/board profiles (Clang SA + GCC -fanalyzer + Clang-Tidy, cached in build/.objcache/sa/):
+python tools/static_analyze.py --tools auto --max-stack 5120
+
 # Interactive QEMU emulator (Companion TCP bridge / Repeater CLI / Tri-ISA virtual LoRa mesh):
 python tools/emu.py --arch arm --role companion --tcp 5555
 python tools/emu.py --arch xtensa --role repeater

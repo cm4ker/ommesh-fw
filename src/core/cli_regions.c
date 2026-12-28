@@ -332,6 +332,7 @@ u32 mc_cli_region_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
     u32 pl[4];
     u32 n = split_ws(cmd, len, p, pl, 4u);
 
+    if (n == 0u) return 0u;
     if (n == 1u) {
         return rmap_export_tree(&g_rmap, resp, cap);
     }

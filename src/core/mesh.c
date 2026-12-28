@@ -436,6 +436,7 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
 }
 
 u32 mc_mesh_route_counted_rx(NodeState *node, Packet *pkt) {
+    if (!node || !pkt) return ROUTE_DROP;
     u8 hdr   = pkt->header;
     u8 route = hdr & MC_PH_ROUTE_MASK;
     u8 ptype = (u8)((hdr >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
