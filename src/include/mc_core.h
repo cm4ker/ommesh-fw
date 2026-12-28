@@ -229,13 +229,18 @@ typedef struct {
     u32 rx_air_secs;    /* accumulated RX airtime (whole seconds) */
     u32 flood_expired;  /* floods not forwarded due to max_hops / path full */
     u32 resent_direct;  /* subset of sent_direct that were PR #2670 resends */
+    u32 air_last_ms;    /* last node->uptime_ms folded into air_elapsed_ms */
+    u64 air_elapsed_ms; /* monotonic elapsed ms since boot / last mc_stats_reset */
 } McNodeStats;
 
 extern McNodeStats g_node_stats;
+extern u32 g_ui_air_tx_permille;
+extern u32 g_ui_air_rx_permille;
 
 void mc_stats_reset(NodeState *node);
 void mc_stats_note_rx_radio(i16 rssi_dbm, i8 snr_x4, u32 air_ms);
 void mc_stats_note_tx_packet(const Packet *pkt, u32 air_ms);
+void mc_stats_update_air_ui(const NodeState *node);
 void mc_stats_note_rx_err(NodeState *node);
 void mc_stats_note_fwd_done(NodeState *node);
 void mc_stats_note_err_event(void);

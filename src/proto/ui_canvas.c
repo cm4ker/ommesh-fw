@@ -894,12 +894,36 @@ char *ui_fmt_rssi_lbl(char *p, const NodeState *node, u32 wide) {
     return ui_fmt_cstr(p, wide ? " \xC2\xB7 RX/TX" : " RX/TX");
 }
 
+static u32 ui_calc_permille_u64(u64 num, u64 den) {
+    if (den == 0u || num == 0u) return 0u;
+    if (num >= den) return 1000u;
+    while (den > 0xFFFFFFFFull) {
+        num >>= 1;
+        den >>= 1;
+    }
+    /* Shift-add *1000 avoids 64-bit mul/muluh on Xtensa dc232b; num < den <= 2^32-1 so no u64 overflow. */
+    u64 scaled = ((num << 10) - (num << 4) - (num << 3)) + (den >> 1);
+    u32 pm = mc_udiv64_32((u32)(scaled >> 32), (u32)scaled, (u32)den);
+    return (pm > 1000u) ? 1000u : pm;
+}
+
+char *ui_fmt_rx_err_pct(char *p, const NodeState *node) {
+    u32 crc = node ? node->err_count : 0u;
+    u32 rx  = node ? node->rx_count  : 0u;
+    u64 total = (u64)crc + (u64)rx;
+    return ui_fmt_permille_pct(p, ui_calc_permille_u64((u64)crc, total));
+}
+
 char *ui_fmt_airtime_val(char *p) {
-    const u16 *txp = (const u16 *)mc_weak_ptr((void *)&g_ui_air_tx_permille);
-    const u16 *rxp = (const u16 *)mc_weak_ptr((void *)&g_ui_air_rx_permille);
-    p = ui_fmt_permille_pct(p, txp ? (u32)(*txp) : 0u);
+    const u32 *txp = (const u32 *)mc_weak_ptr((void *)&g_ui_air_tx_permille);
+    const u32 *rxp = (const u32 *)mc_weak_ptr((void *)&g_ui_air_rx_permille);
+    u32 tx = txp ? *txp : 0u;
+    u32 rx = rxp ? *rxp : 0u;
+    if (tx > 1000u) tx = 1000u;
+    if (rx > 1000u) rx = 1000u;
+    p = ui_fmt_permille_pct(p, tx);
     p = ui_fmt_cstr(p, " / ");
-    return ui_fmt_permille_pct(p, rxp ? (u32)(*rxp) : 0u);
+    return ui_fmt_permille_pct(p, rx);
 }
 
 char *ui_fmt_powersave_val(char *p, const NodeState *node) {

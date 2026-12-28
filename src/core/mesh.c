@@ -4,6 +4,21 @@
 #include "mc_core.h"
 
 McNodeStats g_node_stats;
+u32 g_ui_air_tx_permille;
+u32 g_ui_air_rx_permille;
+
+static u32 stats_calc_permille_u64(u64 num, u64 den) {
+    if (den == 0u || num == 0u) return 0u;
+    if (num >= den) return 1000u;
+    while (den > 0xFFFFFFFFull) {
+        num >>= 1;
+        den >>= 1;
+    }
+    /* Shift-add *1000 avoids 64-bit mul/muluh on Xtensa dc232b; num < den <= 2^32-1 so no u64 overflow. */
+    u64 scaled = ((num << 10) - (num << 4) - (num << 3)) + (den >> 1);
+    u32 pm = mc_udiv64_32((u32)(scaled >> 32), (u32)scaled, (u32)den);
+    return (pm > 1000u) ? 1000u : pm;
+}
 
 void mc_stats_reset(NodeState *node) {
     if (node) {
@@ -17,8 +32,11 @@ void mc_stats_reset(NodeState *node) {
     memset(&g_node_stats, 0, sizeof(g_node_stats));
     g_node_stats.noise_floor = nf;
     if (node) {
+        g_node_stats.air_last_ms = node->uptime_ms;
         mc_ack_dedup_reset(node);
     }
+    g_ui_air_tx_permille = 0u;
+    g_ui_air_rx_permille = 0u;
 }
 
 /* Per-owner table of last accepted 0-hop advert timestamps for direct neighbors.
@@ -80,6 +98,24 @@ void mc_stats_note_tx_packet(const Packet *pkt, u32 air_ms) {
         g_node_stats.tx_air_secs += add;
         g_node_stats.tx_air_ms_rem = (u16)(tot - add * 1000u);
     }
+}
+
+void mc_stats_update_air_ui(const NodeState *node) {
+    if (!node) return;
+    u32 now_ms = node->uptime_ms;
+    u32 delta = now_ms - g_node_stats.air_last_ms;
+    if (g_node_stats.air_elapsed_ms == 0u || (i32)delta > 0) {
+        g_node_stats.air_last_ms = now_ms;
+        g_node_stats.air_elapsed_ms += (u64)delta;
+    }
+
+    u64 tx_s = (u64)g_node_stats.tx_air_secs;
+    u64 rx_s = (u64)g_node_stats.rx_air_secs;
+    u64 tx_ms = ((tx_s << 10) - (tx_s << 4) - (tx_s << 3)) + (u64)g_node_stats.tx_air_ms_rem;
+    u64 rx_ms = ((rx_s << 10) - (rx_s << 4) - (rx_s << 3)) + (u64)g_node_stats.rx_air_ms_rem;
+
+    g_ui_air_tx_permille = stats_calc_permille_u64(tx_ms, g_node_stats.air_elapsed_ms);
+    g_ui_air_rx_permille = stats_calc_permille_u64(rx_ms, g_node_stats.air_elapsed_ms);
 }
 
 void mc_stats_note_rx_err(NodeState *node) {

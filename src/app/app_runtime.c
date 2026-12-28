@@ -141,10 +141,11 @@ void app_rt_refresh_ui(u32 now_ms) {
     u8 dirty = 0u;
     u8 sm = role_get_screen_mode(&dirty);
     if (dirty != 0u) {
-        u32 is_epd = (g_board_desc.disp_type >= DISP_TYPE_SSD1681) ? 1u : 0u;
+        u32 is_epd = mc_board_is_epd();
         mc_ui_apply_screen_prefs(&g_ui_st, g_cli_prefs.screen_timeout_s, g_cli_prefs.screen_home, now_ms);
         mc_ui_apply_screen_mode(&g_ui_st, &s_applied_screen_mode, sm, is_epd, now_ms);
     }
+    mc_stats_update_air_ui(&g_node_state);
     role_on_ui_render_pre(now_ms);
     if (mc_ui_render(&g_ui_st, &g_node_state, now_ms, g_ui_fb) != 0u) {
         app_plat_display_blit(g_ui_fb);
@@ -621,6 +622,7 @@ static void app_rt_boot(void) {
 #endif
 
     u32 now = hal_millis();
+    g_node_state.uptime_ms = now;
     s_nf.last_start_ms   = now;
     g_last_sec_ms        = now;
     g_last_batt_ms       = now;
@@ -685,6 +687,7 @@ void app_main(void) {
             g_last_sec_ms += 1000u;
             g_node_state.rtc_sec++;
             g_unix_ms += 1000u;
+            mc_stats_update_air_ui(&g_node_state);
             role_tick_1hz(now_ms);
         }
 

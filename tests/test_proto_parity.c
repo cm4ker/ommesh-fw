@@ -74,12 +74,15 @@ extern u32  mc_fwpull_is_ready(void);
 extern void mc_stats_reset(void *node);
 extern void mc_stats_note_rx_radio(i16 rssi_dbm, i8 snr_x4, u32 air_ms);
 extern void mc_stats_note_tx_packet(const void *pkt, u32 air_ms);
+extern void mc_stats_update_air_ui(const void *node);
 extern void mc_stats_note_rx_err(void *node);
 extern void mc_stats_note_err_event(void);
 extern void mc_stats_set_noise_floor(i16 nf_dbm);
 
 extern u8   g_ps_state[];
 extern u8   g_ui_sleep_pct;
+extern u32  g_ui_air_tx_permille;
+extern u32  g_ui_air_rx_permille;
 
 extern u8  g_comp_tx_pkt[];
 extern u8  g_comp_txq[];
@@ -1403,6 +1406,39 @@ static void test_9_v119_packet1_bugfixes(void) {
     CHECK_EQ(rd_le16(dec + 50),      0xFFFFu,"t9_status_flood_dups_saturated");
     CHECK_EQ(rd_le32(dec + 52),      2u,     "t9_status_rx_air_secs");
     CHECK_EQ(rd_le32(dec + 56),      2u,     "t9_status_recv_errors");
+
+    /* 2b. Live UI airtime permille: sub-second accuracy, stale-ts guard, 32-bit wrap & clear-stats reset */
+    /* init_node() set uptime_ms=5000 before mc_stats_reset(), so +100000ms lands at 105000ms. */
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 105000u);
+    mc_stats_update_air_ui(t_node_r); /* tx=3000ms, rx=2500ms over 100000ms -> 30 & 25 permille */
+    CHECK_EQ(g_ui_air_tx_permille, 30u, "t9_air_ui_tx_30");
+    CHECK_EQ(g_ui_air_rx_permille, 25u, "t9_air_ui_rx_25");
+    /* Out-of-order stale timestamp (backwards by 5 ms) must not underflow elapsed ms */
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 104995u);
+    mc_stats_update_air_ui(t_node_r);
+    CHECK_EQ(g_ui_air_tx_permille, 30u, "t9_air_ui_stale_tx");
+    CHECK_EQ(g_ui_air_rx_permille, 25u, "t9_air_ui_stale_rx");
+    /* Reset re-anchors elapsed ms to current uptime_ms */
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 500000u);
+    mc_stats_reset(t_node_r);
+    CHECK_EQ(g_ui_air_tx_permille, 0u, "t9_air_ui_reset_tx");
+    CHECK_EQ(g_ui_air_rx_permille, 0u, "t9_air_ui_reset_rx");
+    mc_stats_note_tx_packet(t_pkt3, 210000u);
+    mc_stats_note_rx_radio(-104, 23, 875000u);
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 500000u + 7122000u);
+    mc_stats_update_air_ui(t_node_r); /* 210/7122 = 29.5 -> 29; 875/7122 = 122.9 -> 123 */
+    CHECK_EQ(g_ui_air_tx_permille, 29u,  "t9_air_ui_tx_29");
+    CHECK_EQ(g_ui_air_rx_permille, 123u, "t9_air_ui_rx_123");
+    /* 32-bit uptime_ms wraparound (49.7d) advances elapsed smoothly */
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 0xFFFFFC18u);
+    mc_stats_reset(t_node_r);
+    mc_stats_note_tx_packet(t_pkt3, 500u);
+    mc_stats_note_rx_radio(-100, 12, 1500u);
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 0x00002328u); /* delta = 10000 ms across 2^32 wrap */
+    mc_stats_update_air_ui(t_node_r);
+    CHECK_EQ(g_ui_air_tx_permille, 50u,  "t9_air_ui_wrap_tx");
+    CHECK_EQ(g_ui_air_rx_permille, 150u, "t9_air_ui_wrap_rx");
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 0u);
 
     /* Also verify flood vs direct RX and dup counting through mc_mesh_route_rx */
     mc_stats_reset(t_node_r);

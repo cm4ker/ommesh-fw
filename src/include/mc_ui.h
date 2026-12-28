@@ -210,6 +210,7 @@ void  ui_fmt_nbr_entry_paper(const NodeState *node, u32 idx, u32 is_comp, char *
 char *ui_fmt_nbr_count_ru(char *p, u32 n);
 char *ui_fmt_noise(char *p, u32 with_unit);
 char *ui_fmt_rssi_lbl(char *p, const NodeState *node, u32 wide);
+char *ui_fmt_rx_err_pct(char *p, const NodeState *node);
 char *ui_fmt_airtime_val(char *p);
 char *ui_fmt_powersave_val(char *p, const NodeState *node);
 char *ui_fmt_duty_val(char *p);

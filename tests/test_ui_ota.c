@@ -44,6 +44,8 @@ extern void mc_ui_apply_screen_prefs(void *ui, u16 timeout_s, u8 home_page, u32 
 extern void mc_ui_wake_to_home(void *ui, u32 now_ms);
 extern void mc_ui_msg_next(void);
 extern char *ui_fmt_msg_ts_ex(char *p, const void *node, u32 msg_ts, u32 compact);
+extern char *ui_fmt_rx_err_pct(char *p, const void *node);
+extern char *ui_fmt_airtime_val(char *p);
 
 extern u32 mc_ui_render(void *ui, void *node, u32 now_ms, u8 *fb);
 /* Canonical McUiState offsets: lit_until=+12, mode=+24, page_idx=+25, role=+27, manual_off=+32 */
@@ -884,6 +886,96 @@ int test_main(void) {
         CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, 4u) != 0u, "nbr_6_overflow_paper");
         CHECK(t_fnv1a(t_surf, 3904) != h_two_paper, "nbr_6_overflow_distinct");
         t_pass("ui_neighbors_filter_sort_and_paper250");
+    }
+
+    /* 14. Repeater Traffic page: ERR = CRC / (CRC + RX) * 100% & live TX/RX airtime permille */
+    {
+        reset_all();
+        char fmt[32];
+
+        /* 0/0 -> 0.0% */
+        wr_le32(t_node + NODE_OFF_RX_COUNT, 0u);
+        wr_le32(t_node + NODE_OFF_ERR_COUNT, 0u);
+        ui_fmt_rx_err_pct(fmt, t_node);
+        CHECK_EQ(strlen(fmt), 4u, "err_pct_zero_len");
+        CHECK_MEM(fmt, "0.0%", 4u, "err_pct_zero");
+
+        /* Issue #122 screenshot: RX=787, CRC=26 -> 26/813 = 3.198% -> 3.2% */
+        wr_le32(t_node + NODE_OFF_RX_COUNT, 787u);
+        wr_le32(t_node + NODE_OFF_ERR_COUNT, 26u);
+        ui_fmt_rx_err_pct(fmt, t_node);
+        CHECK_EQ(strlen(fmt), 4u, "err_pct_issue122_len");
+        CHECK_MEM(fmt, "3.2%", 4u, "err_pct_issue122");
+
+        /* Live repeater sample: RX=2159, CRC=251 -> 251/2410 = 10.415% -> 10.4% */
+        wr_le32(t_node + NODE_OFF_RX_COUNT, 2159u);
+        wr_le32(t_node + NODE_OFF_ERR_COUNT, 251u);
+        ui_fmt_rx_err_pct(fmt, t_node);
+        CHECK_EQ(strlen(fmt), 5u, "err_pct_10_4_len");
+        CHECK_MEM(fmt, "10.4%", 5u, "err_pct_10_4");
+
+        /* All errors, zero RX -> 100.0% */
+        wr_le32(t_node + NODE_OFF_RX_COUNT, 0u);
+        wr_le32(t_node + NODE_OFF_ERR_COUNT, 5u);
+        ui_fmt_rx_err_pct(fmt, t_node);
+        CHECK_EQ(strlen(fmt), 6u, "err_pct_100_len");
+        CHECK_MEM(fmt, "100.0%", 6u, "err_pct_100");
+
+        /* Large counts (> 2^32 sum) without 32-bit overflow -> 50.0% */
+        wr_le32(t_node + NODE_OFF_RX_COUNT, 0xFFFFFF00u);
+        wr_le32(t_node + NODE_OFF_ERR_COUNT, 0xFFFFFF00u);
+        ui_fmt_rx_err_pct(fmt, t_node);
+        CHECK_EQ(strlen(fmt), 5u, "err_pct_u64_len");
+        CHECK_MEM(fmt, "50.0%", 5u, "err_pct_u64_no_overflow");
+
+        /* Airtime formatter + clamp > 1000 */
+        g_ui_air_tx_permille = 0u;
+        g_ui_air_rx_permille = 0u;
+        ui_fmt_airtime_val(fmt);
+        CHECK_EQ(strlen(fmt), 11u, "air_fmt_zero_len");
+        CHECK_MEM(fmt, "0.0% / 0.0%", 11u, "air_fmt_zero");
+
+        g_ui_air_tx_permille = 29u;
+        g_ui_air_rx_permille = 123u;
+        ui_fmt_airtime_val(fmt);
+        CHECK_EQ(strlen(fmt), 12u, "air_fmt_live_len");
+        CHECK_MEM(fmt, "2.9% / 12.3%", 12u, "air_fmt_live");
+
+        g_ui_air_tx_permille = 1500u;
+        g_ui_air_rx_permille = 1000u;
+        ui_fmt_airtime_val(fmt);
+        CHECK_EQ(strlen(fmt), 15u, "air_fmt_clamp_len");
+        CHECK_MEM(fmt, "100.0% / 100.0%", 15u, "air_fmt_clamp");
+
+        /* Render Repeater Traffic across all 5 surfaces and verify ERR & airtime change pixels */
+        ui_set_mode(t_ui, 1); /* MANUAL lit */
+        ui_set_role(t_ui, t_node, MC_ADV_TYPE_REPEATER);
+        ui_set_page(t_ui, 2); /* Трафик */
+        wr_le16(t_node + NODE_OFF_BATT_MV, 4210u);
+        wr_le32(t_node + NODE_OFF_RX_COUNT, 787u);
+        wr_le32(t_node + NODE_OFF_TX_COUNT, 462u);
+        wr_le32(t_node + NODE_OFF_FWD_COUNT, 52u);
+        wr_le32(t_node + NODE_OFF_ERR_COUNT, 0u);
+        g_ui_air_tx_permille = 0u;
+        g_ui_air_rx_permille = 0u;
+        CHECK(ui_call_surface(t_ui, t_node, 4000, t_surf, 4u) != 0u, "traffic_paper_zero");
+        u32 h_zero = t_fnv1a(t_surf, 3904);
+
+        wr_le32(t_node + NODE_OFF_ERR_COUNT, 26u);
+        CHECK(ui_call_surface(t_ui, t_node, 4000, t_surf, 4u) != 0u, "traffic_paper_err");
+        u32 h_err = t_fnv1a(t_surf, 3904);
+        CHECK(h_err != h_zero, "traffic_paper_err_pct_updates_pixels");
+
+        g_ui_air_tx_permille = 29u;
+        g_ui_air_rx_permille = 123u;
+        CHECK(ui_call_surface(t_ui, t_node, 4000, t_surf, 4u) != 0u, "traffic_paper_air");
+        u32 h_air = t_fnv1a(t_surf, 3904);
+        CHECK(h_air != h_err, "traffic_paper_airtime_updates_pixels");
+
+        for (u32 m = 0u; m < 5u; m++) {
+            CHECK(ui_call_surface(t_ui, t_node, 4000, t_surf, m) != 0u, "traffic_all_5_surfaces");
+        }
+        t_pass("ui_rptr_traffic_err_pct_and_airtime");
     }
 
     t_puts("=== ALL UI + OTA TESTS PASSED ===\n");

@@ -39,7 +39,7 @@ __attribute__((weak)) void mc_companion_ui_mark_seen(void);
 #  define UI_HAS_LARGE     0
 #  define UI_HAS_PAPER250  0
 #  define UI_HAS_COLOR_TFT 1
-#elif defined(TARGET_BOARD_T114)
+#elif defined(TARGET_BOARD_T114) || defined(TARGET_BOARD_M5STACK_E22)
 #  define UI_HAS_TFT160    0
 #  define UI_HAS_LARGE     1
 #  define UI_HAS_PAPER250  0
@@ -815,7 +815,7 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_fmt_u32(b2, node->rx_count);  ui_cv_kv_row(ctx, 1, 127, 15, "RX", b2);
         ui_fmt_u32(b2, node->tx_count);  ui_cv_kv_row(ctx, 1, 127, 26, "TX", b2);
         ui_fmt_u32(b2, node->fwd_count); ui_cv_kv_row(ctx, 1, 127, 37, "FWD", b2);
-        ui_fmt_u32(b2, node->err_count); ui_cv_kv_row(ctx, 1, 127, 48, "CRC", b2);
+        ui_fmt_rx_err_pct(b2, node);     ui_cv_kv_row(ctx, 1, 127, 48, "ERR", b2);
     } else if (page == 3u) {
         ui_fmt_freq_mhz(b1, node->radio.freq_hz);
         ctx->scale = 2;
@@ -1113,7 +1113,7 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_fmt_u32(b2, node->rx_count);  ui_cv_kv_row(ctx, 10, 76, 23, "RX", b2);
         ui_fmt_u32(b2, node->tx_count);  ui_cv_kv_row(ctx, 84, 150, 23, "TX", b2);
         ui_fmt_u32(b2, node->fwd_count); ui_cv_kv_row(ctx, 10, 76, 38, "FWD", b2);
-        ui_fmt_u32(b2, node->err_count); ui_cv_kv_row(ctx, 84, 150, 38, "CRC", b2);
+        ui_fmt_rx_err_pct(b2, node);     ui_cv_kv_row(ctx, 84, 150, 38, "ERR", b2);
         ui_fmt_airtime_val(b2);
         ui_cv_kv_row(ctx, 10, 150, 53, "\xD0\xAD\xD1\x84\xD0\xB8\xD1\x80", b2);
     } else if (page == 3u) {
@@ -1587,7 +1587,7 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_fmt_u32(b2, node->rx_count);  ui_cv_kv_row(ctx, 14, (W >> 1) - 8, 40, "RX", b2);
         ui_fmt_u32(b2, node->tx_count);  ui_cv_kv_row(ctx, (W >> 1) + 6, W - 14, 40, "TX", b2);
         ui_fmt_u32(b2, node->fwd_count); ui_cv_kv_row(ctx, 14, (W >> 1) - 8, 62, "FWD", b2);
-        ui_fmt_u32(b2, node->err_count); ui_cv_kv_row(ctx, (W >> 1) + 6, W - 14, 62, "CRC", b2);
+        ui_fmt_rx_err_pct(b2, node);     ui_cv_kv_row(ctx, (W >> 1) + 6, W - 14, 62, "ERR", b2);
         ui_fmt_airtime_val(b2);
         ui_cv_kv_row(ctx, 14, W - 14, 84, "\xD0\xAD\xD1\x84\xD0\xB8\xD1\x80", b2);
     } else if (page == 3u) {
@@ -1989,7 +1989,7 @@ static void draw_paper250_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_fmt_u32(b2, node->rx_count);  ui_cv_kv_row(ctx, P250_M, 118, 28, "RX", b2);
         ui_fmt_u32(b2, node->tx_count);  ui_cv_kv_row(ctx, 130, P250_R, 28, "TX", b2);
         ui_fmt_u32(b2, node->fwd_count); ui_cv_kv_row(ctx, P250_M, 118, 51, "FWD", b2);
-        ui_fmt_u32(b2, node->err_count); ui_cv_kv_row(ctx, 130, P250_R, 51, "CRC", b2);
+        ui_fmt_rx_err_pct(b2, node);     ui_cv_kv_row(ctx, 130, P250_R, 51, "ERR", b2);
         ui_cv_fill_rect(ctx, 123, 27, 2, 40, ctx->fg);
         ui_cv_hline(ctx, P250_M, P250_R, 70, ctx->fg);
         ui_cv_hline(ctx, P250_M, P250_R, 71, ctx->fg);
