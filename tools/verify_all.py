@@ -548,8 +548,49 @@ def verify_live_symbols(arch: str, elf_path: Path, board: str = "", role: str = 
         expected.append("mc_p256_ecdh")
     if has_sw_ble:
         expected.extend(REQUIRED_ESP_BLE_SYMBOLS)
+    if role == "companion":
+        expected.extend(("mc_alert_tick", "mc_alert_silence", "mc_alert_wait"))
     missing = [s for s in expected if s not in defined]
     assert not missing, f"{elf_path}: missing live Phase 2 symbols (GC'd?): {missing}"
+
+
+def verify_companion_alert_wiring(arch: str, board: str, role: str):
+    """Guard against #if defined(MC_ALERT_FEATURE) before #include "mc_alerts.h"
+    silently stripping mc_alert_tick()/mc_alert_silence() from app_main() (#90)."""
+    if role != "companion":
+        return
+    nm_tool = toolchain.XTENSA_NM if arch == "xtensa" else toolchain.LLVM_NM
+    obj_root = ROOT / "build" / f"{board}-{role}" / "obj"
+
+    def undef_syms(obj_path: Path) -> set[str] | None:
+        if not obj_path.exists():
+            return None
+        all_res = subprocess.run([str(nm_tool), str(obj_path)], capture_output=True, text=True, check=True)
+        if "__gnu_lto_slim" in all_res.stdout:
+            return None
+        res = subprocess.run([str(nm_tool), "-u", str(obj_path)], capture_output=True, text=True, check=True)
+        syms = set()
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if parts:
+                syms.add(parts[-1])
+        return syms
+
+    rt_undef = undef_syms(obj_root / "src" / "app" / "app_runtime.o")
+    if rt_undef is not None:
+        missing = [s for s in ("mc_alert_tick", "mc_alert_silence") if s not in rt_undef]
+        assert not missing, (
+            f"{board}-{role}: app_runtime.o does not reference {missing} "
+            f"(is mc_alerts.h included unconditionally?)"
+        )
+
+    if arch in ("rv32", "xtensa"):
+        cm_undef = undef_syms(obj_root / "src" / "app" / "app_common.o")
+        if cm_undef is not None:
+            assert "mc_alert_wait" in cm_undef, (
+                f"{board}-{role}: app_common.o does not reference mc_alert_wait "
+                f"(is mc_alerts.h included unconditionally?)"
+            )
 
 
 def parse_size(arch: str, elf_path: Path):
@@ -564,6 +605,7 @@ def _build_and_verify_board(board: str, role: str, cfg, quiet: bool = False):
     toolchain.build_board(board, role, quiet=quiet)
     elf = ROOT / "dist" / f"{board}-{role}.elf"
     verify_live_symbols(arch, elf, board=board, role=role)
+    verify_companion_alert_wiring(arch, board, role)
     text_b, data_b, bss_b = parse_size(arch, elf)
     if cfg["pkg"] == "uf2":
         uf2 = ROOT / "dist" / f"{board}-{role}.uf2"

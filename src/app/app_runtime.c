@@ -9,9 +9,7 @@
 #include "mc_comp.h"
 #endif
 #include "app_runtime.h"
-#if defined(MC_ALERT_FEATURE)
 #include "mc_alerts.h"
-#endif
 
 extern u32 g_ui_ble_pin_active __attribute__((weak));
 
