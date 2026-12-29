@@ -692,8 +692,10 @@ static u32 alert_parse_hhmm(const u8 *s, u32 len, u32 *used, u16 *out_min) {
 
 static void alert_apply_cfg(const u8 *next) {
     if (memcmp(mc_alert_config, next, MC_ALERT_CFG_LEN) != 0) {
+        u8 old_tone = mc_alert_config[1];
         mc_alert_silence();
         memcpy(mc_alert_config, next, MC_ALERT_CFG_LEN);
+        if (next[1] < old_tone) mc_alert_board_tone(0u, 0u);
         committed = 0u;
     }
     if (!committed) pending = 1u;

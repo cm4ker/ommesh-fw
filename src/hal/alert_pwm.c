@@ -98,35 +98,45 @@ void mc_alert_board_ext_led(u8 on) {
 /* 1 MHz / 500 = 2 kHz. A and B have opposite polarity, zero-duty tail before STOP. */
 static volatile u16 samples[8] __attribute__((aligned(4))) =
     {250u, 0x8000u | 250u, PWM_LOW, PWM_LOW, PWM_LOW, PWM_LOW, PWM_LOW, PWM_LOW};
-static u8 claimed;
+static u8 claimed, held;
 
-static void tone_stop(void) {
-    if (!claimed) return;
-    PWM1_REG(0x200) = 0u; /* SHORTS: clear before STOP to avoid LOOPSDONE/SEQEND race */
-    PWM1_REG(0x514) = 0u; /* LOOP */
-    if (!PWM1_REG(0x104)) {
-        PWM1_REG(0x004) = 1u; /* TASKS_STOP */
-#ifndef MC_ALERT_TEST_REGS
-        for (u32 budget = 65536u; budget && !PWM1_REG(0x104); --budget) {}
-#endif
-    }
-    PWM1_REG(0x500) = 0u; /* ENABLE */
-    PWM1_REG(0x104) = 0u; /* Clear EVENTS_STOPPED */
-    PWM1_REG(0x560) = DISCONNECTED;
-    PWM1_REG(0x564) = DISCONNECTED;
-    PWM1_REG(0x568) = DISCONNECTED;
-    PWM1_REG(0x56c) = DISCONNECTED;
-#ifndef MC_ALERT_TEST_REGS
-    __asm__ volatile ("dsb" ::: "memory");
-#endif
-    /* Release claimed piezo pin(s) back to High-Z (exact reset state, zero DC idle leak). */
-    u32 pa = mc_alert_piezo_a_pin();
-    if (pa != BDESC_PIN_NONE) nrf_pin_hiz(pa);
-    if (claimed == 2u) {
+static void piezo_release_unused(u8 keep_mode) {
+    if (held == 2u && keep_mode < 2u) {
         u32 pb = mc_alert_piezo_b_pin();
         if (pb != BDESC_PIN_NONE) nrf_pin_hiz(pb);
+        held = 1u;
     }
-    claimed = 0u;
+    if (held >= 1u && keep_mode == 0u) {
+        u32 pa = mc_alert_piezo_a_pin();
+        if (pa != BDESC_PIN_NONE) nrf_pin_hiz(pa);
+        held = 0u;
+    }
+}
+
+static void tone_stop(void) {
+    if (claimed) {
+        PWM1_REG(0x200) = 0u; /* SHORTS: clear before STOP to avoid LOOPSDONE/SEQEND race */
+        PWM1_REG(0x514) = 0u; /* LOOP */
+        if (!PWM1_REG(0x104)) {
+            PWM1_REG(0x004) = 1u; /* TASKS_STOP */
+#ifndef MC_ALERT_TEST_REGS
+            for (u32 budget = 65536u; budget && !PWM1_REG(0x104); --budget) {}
+#endif
+        }
+        PWM1_REG(0x500) = 0u; /* ENABLE */
+        PWM1_REG(0x104) = 0u; /* Clear EVENTS_STOPPED */
+        PWM1_REG(0x560) = DISCONNECTED;
+        PWM1_REG(0x564) = DISCONNECTED;
+        PWM1_REG(0x568) = DISCONNECTED;
+        PWM1_REG(0x56c) = DISCONNECTED;
+#ifndef MC_ALERT_TEST_REGS
+        __asm__ volatile ("dsb" ::: "memory");
+#endif
+        claimed = 0u;
+    }
+    /* Keep configured piezo pin(s) clamped LOW (OUT=0, INPUT=disconnect, 0 uA DC on passive
+     * piezo) to shunt adjacent I2C/BLE crosstalk; release unconfigured/preview pins to Hi-Z. */
+    piezo_release_unused(mc_alert_config[1]);
 }
 
 static void tone_pins(u8 mode) {
@@ -135,6 +145,7 @@ static void tone_pins(u8 mode) {
     /* Do not touch B in single-ended mode or claim any pins on quiet boot. */
     hal_gpio_cfg_out(pa, 0);
     if (mode == 2u) hal_gpio_cfg_out(pb, 0);
+    if (mode > held) held = mode;
     PWM1_REG(0x560) = pa;
     PWM1_REG(0x564) = (mode == 2u) ? pb : DISCONNECTED;
     PWM1_REG(0x568) = DISCONNECTED;
@@ -330,37 +341,52 @@ void mc_alert_board_ext_led(u8 on) {
 u32 mc_alert_board_ext_stopped(void) { return 0u; }
 #endif
 
-static u8 esp_claimed_mode;
+static u8 esp_claimed_mode, esp_held_mode;
 
-static void esp_tone_stop(void) {
-    if (!esp_claimed_mode) return;
 #if MC_ALERT_HAS_PIEZO
-    u32 pa = mc_alert_piezo_a_pin();
-    u32 pb = mc_alert_piezo_b_pin();
-    /* Drive both claimed piezo lines equal-low before disabling LEDC. */
-    esp_pin_level(pa, 0u);
-    esp_pin_func(pa, ESP_SIG_GPIO_OUT);
-    if (esp_claimed_mode == 2u) {
-        esp_pin_level(pb, 0u);
-        esp_pin_func(pb, ESP_SIG_GPIO_OUT);
-    }
-    LEDC_REG(0x00) = (1u << 4); /* SIG_OUT_EN=0, IDLE_LV=0, PARA_UP=1 */
-#if defined(ARCH_XTENSA)
-    LEDC_REG(0xA0) = (1u << 22) | (1u << 23); /* PAUSE | RST */
-#else
-    LEDC_REG(0xA0) = (1u << 23) | (1u << 24); /* PAUSE | RST */
-#endif
-    LEDC_REG(ESP_LEDC_CONF_OFF) = 0u;
-    esp_ledc_clk(0u);
-    /* Release claimed piezo pin(s) to High-Z after discharging piezo capacitance to 0V. */
-    esp_pin_enable(pa, 0u);
-    esp_pin_iomux(pa, ESP_IOMUX_HIZ_VAL);
-    if (esp_claimed_mode == 2u) {
+static void esp_piezo_release_unused(u8 keep_mode) {
+    if (esp_held_mode == 2u && keep_mode < 2u) {
+        u32 pb = mc_alert_piezo_b_pin();
         esp_pin_enable(pb, 0u);
         esp_pin_iomux(pb, ESP_IOMUX_HIZ_VAL);
+        esp_held_mode = 1u;
     }
+    if (esp_held_mode >= 1u && keep_mode == 0u) {
+        u32 pa = mc_alert_piezo_a_pin();
+        esp_pin_enable(pa, 0u);
+        esp_pin_iomux(pa, ESP_IOMUX_HIZ_VAL);
+        esp_held_mode = 0u;
+    }
+}
 #endif
+
+static void esp_tone_stop(void) {
+#if MC_ALERT_HAS_PIEZO
+    if (esp_claimed_mode) {
+        u32 pa = mc_alert_piezo_a_pin();
+        u32 pb = mc_alert_piezo_b_pin();
+        /* Drive claimed piezo line(s) equal-low before disabling LEDC. */
+        esp_pin_level(pa, 0u);
+        esp_pin_func(pa, ESP_SIG_GPIO_OUT);
+        if (esp_claimed_mode == 2u) {
+            esp_pin_level(pb, 0u);
+            esp_pin_func(pb, ESP_SIG_GPIO_OUT);
+        }
+        LEDC_REG(0x00) = (1u << 4); /* SIG_OUT_EN=0, IDLE_LV=0, PARA_UP=1 */
+#if defined(ARCH_XTENSA)
+        LEDC_REG(0xA0) = (1u << 22) | (1u << 23); /* PAUSE | RST */
+#else
+        LEDC_REG(0xA0) = (1u << 23) | (1u << 24); /* PAUSE | RST */
+#endif
+        LEDC_REG(ESP_LEDC_CONF_OFF) = 0u;
+        esp_ledc_clk(0u);
+        esp_claimed_mode = 0u;
+    }
+    esp_piezo_release_unused(mc_alert_config[1]);
+#else
     esp_claimed_mode = 0u;
+    esp_held_mode = 0u;
+#endif
 }
 
 #if MC_ALERT_HAS_PIEZO
@@ -406,6 +432,7 @@ void mc_alert_board_freq(u8 mode, u32 freq_hz) {
         esp_pin_enable(pb, 1u);
     }
     esp_claimed_mode = mode;
+    if (mode > esp_held_mode) esp_held_mode = mode;
 #else
     (void)mode; (void)freq_hz;
 #endif

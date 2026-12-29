@@ -278,9 +278,21 @@ static void preview(void) {
     CHECK_EQ(REG(0x564),0x80000000u,"single disconnects B");
     op(3,0);CHECK_EQ(REG(0x500)|mc_alert_wait(0),0,"silence stops");
     CHECK_EQ(REG(0x200)|REG(0x514),0,"SHORTS and LOOP cleared on stop");
-    CHECK(hiz_pins==(1ULL<<PIN_A),"single stop releases only A to Hi-Z");
+    CHECK(hiz_pins==(1ULL<<PIN_A),"draft single preview releases A to Hi-Z when tone is off");
     hiz_pins=0; op(2,draft); op(3,0);
-    CHECK(hiz_pins==((1ULL<<PIN_A)|(1ULL<<PIN_B)),"bridge stop releases A and B to Hi-Z");
+    CHECK(hiz_pins==((1ULL<<PIN_A)|(1ULL<<PIN_B)),"draft bridge preview releases A and B to Hi-Z when tone is off");
+    /* Saved tone keeps active piezo pin(s) clamped LOW after stop to shunt crosstalk;
+     * lowering bridge->single or alert off releases unused pin(s) back to Hi-Z. */
+    hiz_pins=0; op(1,single); op(2,single); op(3,0);
+    CHECK_EQ(hiz_pins,0,"saved single keeps A clamped LOW after stop");
+    op(2,draft); op(3,0);
+    CHECK(hiz_pins==(1ULL<<PIN_B),"bridge draft under saved single releases only B to Hi-Z");
+    hiz_pins=0; op(1,draft); op(2,draft); op(3,0);
+    CHECK_EQ(hiz_pins,0,"saved bridge keeps A and B clamped LOW after stop");
+    op(1,single);
+    CHECK(hiz_pins==(1ULL<<PIN_B),"bridge->single immediately releases B to Hi-Z");
+    hiz_pins=0; op(1,defaults);
+    CHECK(hiz_pins==(1ULL<<PIN_A),"tone off immediately releases A to Hi-Z");
     t_pass("real PWM register program (mock MMIO), bridge/single, idle, wrap, LED/TX and silence");
 }
 static void quiet(void) {

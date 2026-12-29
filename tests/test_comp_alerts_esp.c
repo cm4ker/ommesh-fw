@@ -251,8 +251,17 @@ static void test_ledc_and_ext_led(void) {
     CHECK_EQ(pin_en(TEST_PIEZO_A), 1u, "single enables A");
     CHECK_EQ(pin_en(TEST_PIEZO_B), 0u, "single never touches B");
     mc_alert_silence();
-    CHECK_EQ(pin_en(TEST_PIEZO_A), 0u, "single silence releases A Hi-Z");
-    CHECK_EQ(mc_alert_test_iomux[TEST_PIEZO_A], 0x00001000u, "single silence A IOMUX Hi-Z");
+    CHECK_EQ(pin_en(TEST_PIEZO_A), 0u, "draft single silence releases A Hi-Z");
+    CHECK_EQ(mc_alert_test_iomux[TEST_PIEZO_A], 0x00001000u, "draft single silence A IOMUX Hi-Z");
+    /* Saved single clamps A LOW after stop; alert off releases A to Hi-Z. */
+    CHECK_EQ(cli_send("set alert off single tiny off"), 2u, "save single profile");
+    n.uptime_ms = 4000u;
+    CHECK_EQ(cli_send("alert test"), 2u, "saved single preview");
+    mc_alert_silence();
+    CHECK_EQ(pin_en(TEST_PIEZO_A), 1u, "saved single keeps A clamped LOW");
+    CHECK_EQ(pin_lv(TEST_PIEZO_A), 0u, "saved single A level 0V");
+    CHECK_EQ(cli_send("alert off"), 2u, "alert off");
+    CHECK_EQ(pin_en(TEST_PIEZO_A), 0u, "alert off releases A Hi-Z");
     t_pass("ESP LEDC 2kHz/Tiny/bridge inversion + ext LED 500/500/500ms high-Z");
 #else
     /* Onboard LED only (Heltec Wireless Paper) */
