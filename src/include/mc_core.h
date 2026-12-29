@@ -548,6 +548,7 @@ typedef struct {
     u8  acl_ts_dirty;     /* volatile: an admin's last_ts moved since the last ACL save */
     u32 acl_ts_since_ms;  /* volatile: uptime of the first such unsaved command */
     u8  fw_root_off;      /* 1 = the owner unpinned the root on purpose ("set fw.root off") */
+    u8  wifi_tcp;         /* Companion opt-in: 1 = serve full Companion protocol on TCP :5000 (default 0) */
 } CliPrefs;
 
 #define MC_COMP_ADV_LOCAL 1u

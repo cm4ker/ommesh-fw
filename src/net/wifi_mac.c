@@ -526,11 +526,17 @@ i32 mc_wifi_unwrap_espnow(const u8 *f, u32 len, u8 *out_src6, u8 *out_pay, u32 c
     return (i32)plen;
 }
 
-u32 mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211, u32 cap) {
-    if (eth_len < (u32)ETH_HDR_LEN) return 0u;
-    u32 pay_len = eth_len - (u32)ETH_HDR_LEN;
-    if (pay_len > 1520u) return 0u;
+/* CCMP transmits only the low 48 bits. Reject exhaustion before modifying the frame. */
+static u32 wmac_next_pn(u8 *out, const u8 *prev) {
+    u32 lo = mc_rd_le32(prev) + 1u;
+    u32 hi = mc_rd_le16(prev + 4u) + (lo == 0u);
+    if (hi > 0xFFFFu) return 0u;
+    mc_wr_le32(out, lo);
+    mc_wr_le16(out + 4u, (u16)hi);
+    return 1u;
+}
 
+static void wmac_data_header(WifiMacState *st, const u8 *eth, u8 *out80211) {
     out80211[0] = (u8)WLAN_FC_TYPE_DATA;
     out80211[2] = 0u; out80211[3] = 0u;
     if (st->mode == (u8)WIFI_MODE_AP) {
@@ -545,25 +551,37 @@ u32 mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211
         memcpy(out80211 + 16u, eth,       6u);
     }
     wmac_next_seq(st, out80211);
+}
+
+u32 mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211, u32 cap) {
+    if (eth_len < (u32)ETH_HDR_LEN) return 0u;
+    u32 pay_len = eth_len - (u32)ETH_HDR_LEN;
+    if (pay_len > 1520u || cap < pay_len + 32u) return 0u;
+    /* The receiver (Addr1) selects the key. Even a broadcast Ethernet
+     * payload is unicast on the STA -> AP hop. The AP advertises GTK 1
+     * in M3 and keeps its group PN across pairwise key changes. */
+    u32 group = st->mode == WIFI_MODE_AP && (eth[0] & 1u);
+    u8 *pn = group ? st->tx_pn_gtk : st->tx_pn;
+    if ((st->flags & WIFI_FLG_PTK_VALID) &&
+        (cap < pay_len + 48u || (group && !(st->flags & WIFI_FLG_GTK_VALID)) ||
+         !wmac_next_pn(pn, pn))) return 0u;
+    wmac_data_header(st, eth, out80211);
 
     /* IEEE 802.11i: once PTK is installed, encrypt ALL unicast data frames including
      * Group Key M2 (EAPOL); 4-way M1..M4 run before WIFI_FLG_PTK_VALID is set. */
     if ((st->flags & WIFI_FLG_PTK_VALID) != 0u) {
-        if (cap < pay_len + 48u) return 0u;
         out80211[1] |= (u8)WLAN_FC1_PROTECTED;
         u8 llc_pt[1536];
         memcpy(llc_pt, k_llc_hdr, 6u);
         llc_pt[6] = eth[12]; llc_pt[7] = eth[13];
         memcpy(llc_pt + 8u, eth + ETH_HDR_LEN, pay_len);
 
-        u32 lo = mc_rd_le32(st->tx_pn) + 1u;
-        mc_wr_le32(st->tx_pn, lo);
-        if (lo == 0u) mc_wr_le32(st->tx_pn + 4u, mc_rd_le32(st->tx_pn + 4u) + 1u);
-
-        return 24u + mc_ccmp_encrypt(st->ptk + 32u, out80211, st->tx_pn, llc_pt, pay_len + 8u, out80211 + 24u);
+        u32 n = mc_ccmp_encrypt(group ? st->gtk : st->ptk + 32u, out80211, pn,
+                                llc_pt, pay_len + 8u, out80211 + 24u);
+        if (group) out80211[27] |= (u8)(st->gtk_idx << 6);
+        return 24u + n;
     }
 
-    if (cap < pay_len + 32u) return 0u;
     memcpy(out80211 + 24u, k_llc_hdr, 6u);
     out80211[30] = eth[12]; out80211[31] = eth[13];
     memcpy(out80211 + 32u, eth + ETH_HDR_LEN, pay_len);
@@ -571,7 +589,7 @@ u32 mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211
 }
 
 i32 mc_wifi_unwrap_data(WifiMacState *st, const u8 *frame, u32 len, u8 *out_eth, u32 cap) {
-    if (len < 32u || (frame[0] & 0x0Cu) != (u8)WLAN_FC_TYPE_DATA) return -1;
+    if (cap < ETH_HDR_LEN || len < 32u || (frame[0] & 0x0Cu) != (u8)WLAN_FC_TYPE_DATA) return -1;
     u32 hlen = (frame[0] & 0x80u) ? 26u : 24u;
     if (len < hlen) return -1;
     u32 blen = len - hlen;
@@ -601,7 +619,9 @@ i32 mc_wifi_unwrap_data(WifiMacState *st, const u8 *frame, u32 len, u8 *out_eth,
         u32 tid = (frame[0] & 0x80u) ? (u32)(frame[24] & 0x07u) : 0u;
         u8 pn6[6];
         i32 d;
-        if (blen > sizeof(dec_buf)) return -1;
+        /* Both ciphers strip the 8-byte IV before writing plaintext.
+         * TKIP also writes MIC and ICV, so only discount the IV. */
+        if (blen > sizeof(dec_buf) + 8u) return -1;
 
         if (is_mcast) {
             if (!(st->flags & WIFI_FLG_GTK_VALID)) return -1;

@@ -119,6 +119,7 @@ extern u32          g_comp_channels_dirty;
 #define COMP_LINK_NONE   0u
 #define COMP_LINK_SERIAL 1u
 #define COMP_LINK_BLE    2u
+#define COMP_LINK_TCP    3u
 
 extern u32          g_comp_contact_cnt;
 extern u32          g_comp_contact_iter;
@@ -226,6 +227,7 @@ void mc_companion_periodic_advert_poll(NodeState *node, u32 now_ms, Packet *scra
 
 u32  mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
                                u8 *out_frame, u32 out_cap);
+u32  mc_companion_handle_tcp(NodeState *node, const u8 *frame, u32 len, u8 *out);
 u32  mc_companion_poll_iter_frame(u8 *out_frame);
 u32  mc_companion_poll_iter_for_link(u8 link, u8 *out_frame, u32 (*send_fn)(const u8 *, u32));
 void mc_companion_cancel_iter(u8 owner);

@@ -1740,6 +1740,18 @@ static void test_sec16_companion_cli(void) {
     expect_eq("comp: set wifi.enabled 1", t_resp, n, "> wifi.enabled is now 1 (reboot to apply)");
     n = comp_cmd("get wifi.enabled");
     expect_eq("comp: get wifi.enabled -> 1", t_resp, n, "> 1");
+    n = comp_cmd("get wifi.tcp");
+    expect_eq("comp: default wifi.tcp -> 0", t_resp, n, "> 0");
+    n = comp_cmd("set wifi.tcp on");
+    expect_eq("comp: set wifi.tcp on", t_resp, n, "OK - wifi.tcp on");
+    n = comp_cmd("get wifi.tcp");
+    expect_eq("comp: get wifi.tcp -> 1", t_resp, n, "> 1");
+    n = comp_cmd("set wifi.tcp bad");
+    expect_pfx("comp: set wifi.tcp invalid", t_resp, n, "Err");
+    n = comp_cmd("set wifi.tcp 0");
+    expect_eq("comp: set wifi.tcp 0", t_resp, n, "OK - wifi.tcp off");
+    n = comp_cmd("get wifi.tcp");
+    expect_eq("comp: get wifi.tcp -> 0", t_resp, n, "> 0");
     n = comp_cmd("get wifi.status");
     expect_pfx("comp: get wifi.status", t_resp, n, "> ");
     n = comp_cmd("get wifi.ip");
@@ -5609,6 +5621,7 @@ static void test_sec26_comp_full_persistence(void) {
     comp_cmd("set wifi.ssid CompNet");
     comp_cmd("set wifi.pwd SecretPass99");
     comp_cmd("set wifi.enabled 1");
+    comp_cmd("set wifi.tcp on");
     comp_cmd("set fw.auto download");
     comp_cmd("set fw.channel dev");
     comp_cmd("set fw.server ota.example.net");
@@ -5779,6 +5792,7 @@ static void test_sec26_comp_full_persistence(void) {
     n = comp_cmd("get wifi.ssid");             expect_eq("c26: get wifi.ssid", t_resp, n, "> CompNet");
     n = comp_cmd("get wifi.pwd");              expect_eq("c26: get wifi.pwd", t_resp, n, "> SecretPass99");
     n = comp_cmd("get wifi.enabled");          expect_eq("c26: get wifi.enabled", t_resp, n, "> 1");
+    n = comp_cmd("get wifi.tcp");              expect_eq("c26: get wifi.tcp persisted", t_resp, n, "> 1");
     n = comp_cmd("get fw.auto");               expect_eq("c26: get fw.auto", t_resp, n, "> download");
     n = comp_cmd("get fw.channel");            expect_eq("c26: get fw.channel", t_resp, n, "> dev");
     n = comp_cmd("get fw.server");             expect_eq("c26: get fw.server", t_resp, n, "> ota.example.net");

@@ -63,6 +63,11 @@ u32 mc_ble_add_bond(BleHost *h, u8 addr_type, const u8 *addr6_air,
     else       memset(dst->irk, 0, 16u);
     dst->authenticated = 1u;
     dst->bonded        = 1u;
+#if defined(ARCH_XTENSA)
+    /* A replacement (including re-pairing in place) never inherits consent. */
+    dst->notify = 0u;
+    h->notify_bond = 0u;
+#endif
 
     /* A new or re-paired peer is the most recently used one */
     slot = (u32)mc_ble_bond_touch(h, (i32)slot);
@@ -88,6 +93,9 @@ i32 mc_ble_bond_touch(BleHost *h, i32 idx) {
         if (h->bonds[i].valid) last = i;
     }
     if (last == (u32)idx) return idx;
+#if defined(ARCH_XTENSA)
+    h->notify_bond = 0u;
+#endif
     BleBond tmp = h->bonds[idx];
     for (u32 i = (u32)idx; i < last; i++) h->bonds[i] = h->bonds[i + 1u];
     h->bonds[last] = tmp;

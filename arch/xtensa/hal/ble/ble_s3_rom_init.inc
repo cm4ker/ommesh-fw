@@ -123,20 +123,25 @@ g_s3_ble_bdaddr:        .space 8            /* 6-byte LE public BD_ADDR from eFu
 g_s3_ble_diag_stage:    .space 4            /* boot progress diagnostic word */
 g_s3_coex_last_us:      .space 4            /* last TDM phase switch (ms) */
     .globl g_s3_coex_phase
-g_s3_coex_phase:        .space 4            /* 0 = Wi-Fi phase (28ms), 1 = BT phase (39ms) */
+g_s3_coex_phase:        .space 4            /* 0 = Wi-Fi, 1 = BT */
 g_s3_coex_bt_boost_ms:  .space 4            /* hold BT phase until this ms (3.5s conn setup) */
 g_s3_llcp_txq_wait_ms:  .space 4            /* start ms of bounded 2ms TXQ0 wait on LLCP hold */
 g_s3_coex_et_wait_ms:   .space 4            /* start ms of bounded ET active grace across TDM edge */
-g_s3_coex_et_forced:    .space 4            /* count of TDM edges forced past +8ms ET grace */
+    .globl g_s3_coex_tx_aborts
+g_s3_coex_tx_aborts:    .space 4            /* TXQ0 preemptions since boot */
+g_s3_coex_et_forced:    .space 4            /* count of idle/stale ET overrides after 250ms */
 g_s3_coex_sw_irq:       .space 4            /* g_xt_irq_rwble snapshot at last live TDM switch */
 g_s3_coex_sw_ms:        .space 4            /* now_ms of last TDM switch while RWBLE IRQs live */
 g_s3_coex_sw_info:      .space 4            /* [new_phase | (et_skips & 0xFF)<<8 | total_forced<<16] */
     .globl g_s3_coex_et_skips
 g_s3_coex_et_skips:     .space 4            /* P1->P0 edges deferred past the 8ms ET grace (not forced) */
-g_s3_coex_skip_pend:    .space 4            /* 1 = current P1->P0 edge already counted in et_skips */
+g_s3_coex_skip_pend:    .space 4            /* P1: ET skip counted. P0: bit0 forced READY, bit1 short TX spent */
 g_s3_tdm_irq_seen:      .space 4            /* last g_xt_irq_rwble value seen by the TDM */
-g_s3_tdm_irq_ms:        .space 4            /* now_ms when g_xt_irq_rwble last changed (BLE event end) */
-g_s3_tdm_p0_len:        .space 4            /* event-synchronous Phase 0 length in ms (0 = 28/25ms) */
+g_s3_tdm_sample_ms:     .space 4            /* previous IRQ counter sample, not the last edge */
+g_s3_tdm_irq_ms:        .space 4            /* earliest possible BLE IRQ for window sizing */
+g_s3_tdm_observed_ms:   .space 4            /* latest observation for fallback timeouts */
+    .globl g_s3_tdm_p0_len
+g_s3_tdm_p0_len:        .space 4            /* committed Wi-Fi grant in ms, fixed until release */
 g_s3_tdm_sleep_ms:      .space 4            /* start of a Wi-Fi-asleep Phase 1 hold (0 = none) */
 g_s3_llc_enc_state:     .space 4            /* 4B LLC encryption state bitmap for ROM */
 g_s3_ble_qa_cfg:        .space 40           /* 40B ble_ll_qa_config for ROM */
@@ -259,7 +264,7 @@ g_s3_osi_funcs:
     .word s3_ret0                   /* +164 btdm_sleep_exit_phase2 */
     .word s3_ret0                   /* +168 btdm_sleep_exit_phase3 */
     .word s3_ret0                   /* +172 coex_wifi_sleep_set */
-    .word s3_ret0                   /* +176 coex_core_ble_conn_dyn_prio_get */
+    .word s3_ble_dyn_prio_get       /* +176 coex_core_ble_conn_dyn_prio_get */
     .word s3_ret0                   /* +180 coex_schm_register_btdm_callback */
     .word s3_ret0                   /* +184 coex_schm_status_bit_set */
     .word s3_ret0                   /* +188 coex_schm_status_bit_clear */
@@ -301,6 +306,26 @@ s3_ret1:
     entry   sp, 16
     movi    a2, 1
     retw.n
+
+    /* S3 rev0 ROM 0x40039370 writes one byte to each output. No SDK
+     * coex_env is installed here. Fixed PTI disables both dynamic flags. */
+    .pushsection .text.s3_ble_dyn_prio_get, "ax", @progbits
+    .align 4
+    .type s3_ble_dyn_prio_get, @function
+s3_ble_dyn_prio_get:
+    entry   sp, 16
+    movi    a4, 0
+    beqz    a2, 1f
+    s8i     a4, a2, 0
+1:  beqz    a3, 2f
+    s8i     a4, a3, 0
+    beqz    a2, 2f
+    movi    a2, 0
+    retw.n
+2:  movi    a2, 0x102
+    retw.n
+    .size s3_ble_dyn_prio_get, .-s3_ble_dyn_prio_get
+    .popsection
 
     .align 4
 s3_coex_pti_tbl_get:
@@ -1490,6 +1515,7 @@ s3_ble_ctrl_start:
     call8   hal_millis
     movi    a4, g_s3_coex_phase;   movi a5, 1;   s32i a5, a4, 0
     movi    a4, g_s3_coex_last_us;               s32i a10, a4, 0
+    movi    a4, g_s3_tdm_sample_ms;              s32i a10, a4, 0
     movi    a4, g_s3_coex_bt_boost_ms; movi a5, 0; s32i a5, a4, 0
     movi    a4, g_s3_coex_llcp_hold_ms;            s32i a5, a4, 0
     movi    a4, g_s3_llcp_txq_wait_ms;             s32i a5, a4, 0
@@ -1502,7 +1528,10 @@ s3_ble_ctrl_start:
     movi    a4, g_s3_coex_skip_pend;               s32i a5, a4, 0
     movi    a4, g_s3_tdm_irq_seen;                 s32i a5, a4, 0
     movi    a4, g_s3_tdm_irq_ms;                   s32i a5, a4, 0
+    movi    a4, g_s3_tdm_observed_ms;              s32i a5, a4, 0
+    movi    a4, g_s3_tdm_cadence;                  s32i a5, a4, 0
     movi    a4, g_s3_tdm_p0_len;                   s32i a5, a4, 0
+    movi    a4, g_s3_coex_shared;                  s32i a5, a4, 0
     movi    a4, g_s3_tdm_sleep_ms;                 s32i a5, a4, 0
     /* If Wi-Fi was already up before BLE started (e.g. watchdog BLE restart),
      * schedule a channel/AGC re-arm on the very first Phase 0 Wi-Fi window
@@ -1528,9 +1557,15 @@ s3_ble_ctrl_stop:
     movi    a4, g_s3_ble_running
     l32i    a5, a4, 0
     beqz    a5, 1f
-    call8   s3_intc_disable
+    /* Retire or abort any pinned Wi-Fi transmission before disabling BLE or retuning the Wi-Fi path. */
+    movi    a4, g_s3_coex_phase
+    l32i    a5, a4, 0
+    bnez    a5, 3f
+    call8   s3_coex_force_bt
+3:  call8   s3_intc_disable
     call8   s3_rwble_hw_disable
     movi    a4, g_s3_ble_running;    movi a5, 0; s32i a5, a4, 0
+    call8   _s3_coex_drop_rx
     movi    a4, g_s3_ble_adv_active;             s32i a5, a4, 0
     movi    a4, g_s3_coex_phase;                 s32i a5, a4, 0
     movi    a4, g_s3_coex_llcp_hold_ms;          s32i a5, a4, 0
@@ -1626,6 +1661,783 @@ _s3_et_is_active:
     retw.n
     .size _s3_et_is_active, .-_s3_et_is_active
 
+/* ESP32-S3 only. The three MASK ROM leaf functions below use the hardware
+ * timer bank directly (esp32s3.rom.ld, IDF v5.5). The higher-level ROM
+ * coex_core_* entry points require SDK-owned dispatch and state tables.
+ * Timer 0 is our bounded Wi-Fi request. Slots 1 and 11 belong to BLE. */
+#include "wifi_consts.inc"
+    .equ ROM_S3_COEX_TIMER_DISABLE, 0x40005BEC
+    .equ ROM_S3_COEX_TIMER_ENABLE,  0x40005BF8
+    .equ ROM_S3_COEX_TIMER_SET,     0x40005C04
+    .weak g_xt_irq_rwble_us
+    .weak s3_wifi_short_pending
+    .weak s3_wifi_short_done
+    .weak mc_wifi_rt_short_defer
+    .weak mc_wifi_rt_coex_hint
+    .weak g_s3_wifi_queue_stats
+    .weak g_s3_tx_cw
+
+    .section .bss.s3_coex, "aw", @nobits
+    .align 4
+    .globl g_s3_coex_grants
+g_s3_coex_grants:       .space 16   /* granted, elevated, beacon, sticky HW failure */
+    .globl g_s3_short_us
+g_s3_short_us:          .space 4    /* actual TIMER0 duration for a one-tick grant */
+    .globl g_s3_tdm_p0_grace
+g_s3_tdm_p0_grace:      .space 4    /* 0 = drain within grant, else extra wait in ms */
+
+/* PTI for a candidate Wi-Fi grant. Called with IRQs enabled, only in BLE
+ * phase and outside LLCP/GATT priority. Never call the network stack under
+ * the handover mask. A single queued frame is normal for short BLE links. */
+    .section .text._s3_coex_request, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_coex_request, @function
+_s3_coex_request:
+    entry   sp, 32
+    movi    a4, g_s3_coex_grants
+    l32i    a4, a4, 12
+    bnez    a4, .Lreq_basic
+    movi    a8, mc_wifi_rt_coex_hint
+    beqz    a8, .Lreq_basic
+    mov     a10, a2
+    movi    a11, 20
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a4, a4, 0
+    beqz    a4, 1f
+    movi    a11, 32
+1:  callx8  a8
+    mov     a2, a10
+    bgeui   a2, WIFI_PTI_QUEUE, 2f
+    movi    a4, g_s3_wifi_queue_stats
+    beqz    a4, 2f
+    l32i    a4, a4, 0
+    bltui   a4, 2, 2f
+    movi    a2, WIFI_PTI_QUEUE
+2:  retw.n
+.Lreq_basic:
+    movi    a2, WIFI_PTI_DATA
+    retw.n
+    .size _s3_coex_request, .-_s3_coex_request
+
+/* _s3_coex_grant(duration_ms, pti), called with BLE IRQs masked.
+ * Match the software deadline, without FORCE. set() preserves bits 29:28.
+ * Check the static fields before enable, then check enable separately.
+ * A mismatch disables timer use and accelerated scheduling until reboot. */
+    .section .text._s3_coex_grant, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_coex_grant, @function
+_s3_coex_grant:
+    entry   sp, 32
+    movi    a4, g_s3_coex_grants
+    l32i    a5, a4, 12
+    bnez    a5, .Lgrant_done
+    movi    a8, ROM_S3_COEX_TIMER_DISABLE
+    movi    a10, 0
+    callx8  a8
+    movi    a5, 0x600350A8
+    l32i    a6, a5, 0
+    movi    a7, 0x20000000
+    and     a6, a6, a7
+    s32i    a6, a5, 0
+    memw
+    movi    a6, 1000
+    mull    a6, a2, a6
+    bnei    a2, 1, 3f
+    movi    a6, g_s3_short_us
+    l32i    a6, a6, 0
+3:  movi    a8, ROM_S3_COEX_TIMER_SET
+    movi    a10, 0                         /* timer */
+    movi    a11, 1                         /* Wi-Fi */
+    mov     a12, a3                        /* PTI */
+    movi    a13, 0                         /* latency in us */
+    mov     a14, a6                        /* duration in us */
+    callx8  a8
+    memw
+    l32i    a7, a5, 0
+    movi    a8, 0xDFFFFFFF
+    and     a7, a7, a8
+    slli    a8, a3, 24
+    or      a6, a6, a8
+    bne     a7, a6, .Lgrant_fail
+    /* The IRQ may precede the poll tick by almost 1ms and START0
+     * may lag the grant tick by another 1ms. Trim an accelerated
+     * request before enabling it. Never convert a 2ms grant into
+     * an unchecked 1ms launch. Preserve the ROM's reserved bit. */
+    movi    a7, g_s3_tdm_p0_grace
+    l32i    a7, a7, 0
+    bnez    a7, 1f
+    movi    a7, 0x600350AC
+    l32i    a10, a7, 0
+    bnei    a2, 1, 2f
+    call8   _s3_short_on_time
+    beqz    a10, .Lgrant_done
+    /* The plan used the full idle time. Subtract the actual setup
+     * delay from TIMER0 before enabling. Never round up or extend.
+     * The FIFO checks the rate again with this smaller allowance. */
+    extui   a7, a6, 0, 16
+    beq     a10, a7, 1f
+    sub     a7, a7, a10
+    sub     a6, a6, a7
+    l32i    a8, a5, 0
+    sub     a8, a8, a7
+    s32i    a8, a5, 0
+    memw
+    l32i    a7, a5, 0
+    movi    a8, 0xDFFFFFFF
+    and     a7, a7, a8
+    bne     a7, a6, .Lgrant_fail
+    movi    a7, g_s3_short_us
+    s32i    a10, a7, 0
+    j       1f
+2:  call8   _s3_coex_left_us
+    extui   a7, a6, 0, 16               /* duration <= 36000us */
+    bgeu    a10, a7, 1f
+    bltui   a2, 3, .Lgrant_done
+    addi    a7, a7, -1000
+    bltu    a10, a7, .Lgrant_done
+    l32i    a7, a5, 0
+    addi    a7, a7, -1000
+    s32i    a7, a5, 0
+    memw
+    l32i    a7, a5, 0
+    movi    a8, 0xDFFFFFFF
+    and     a7, a7, a8
+    addi    a6, a6, -1000
+    bne     a7, a6, .Lgrant_fail
+    movi    a7, g_s3_tdm_p0_len
+    addi    a2, a2, -1
+    s32i    a2, a7, 0
+1:  movi    a8, ROM_S3_COEX_TIMER_ENABLE
+    movi    a10, 0
+    callx8  a8
+    memw
+    l32i    a7, a5, 0
+    bgez    a7, .Lgrant_fail
+    movi    a8, 0x5FFFFFFF
+    and     a7, a7, a8
+    bne     a7, a6, .Lgrant_fail
+    l32i    a6, a4, 0
+    addi    a6, a6, 1
+    s32i    a6, a4, 0
+    beqi    a3, WIFI_PTI_DATA, .Lgrant_done
+    l32i    a6, a4, 4
+    addi    a6, a6, 1
+    s32i    a6, a4, 4
+    movi    a7, WIFI_PTI_BEACON
+    bne     a3, a7, .Lgrant_done
+    l32i    a6, a4, 8
+    addi    a6, a6, 1
+    s32i    a6, a4, 8
+.Lgrant_done:
+    retw.n
+.Lgrant_fail:
+    movi    a8, ROM_S3_COEX_TIMER_DISABLE
+    movi    a10, 0
+    callx8  a8
+    l32i    a6, a5, 0
+    movi    a7, 0x20000000
+    and     a6, a6, a7
+    s32i    a6, a5, 0
+    memw
+    movi    a6, 1
+    s32i    a6, a4, 12
+    retw.n
+    .size _s3_coex_grant, .-_s3_coex_grant
+
+/* Absolute COEX time left before the next possible event, less 5ms.
+ * Unsigned subtraction tolerates one clock wrap. */
+    .section .text._s3_coex_left_us, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_coex_left_us, @function
+_s3_coex_left_us:
+    entry   sp, 16
+    movi    a4, g_xt_irq_rwble_us
+    beqz    a4, 2f
+    l32i    a4, a4, 0
+    sub     a4, a2, a4
+    movi    a5, g_s3_conn_intv_ms
+    l32i    a5, a5, 0
+    bltui   a5, 7, 2f
+    /* Recover exact 1.25ms HCI units from floor(5*h/4). Valid
+     * residues modulo five are 0..3, each worth another 250 us.
+     * floor(ms/5) = (ms*52429)>>18 for 7..4000. */
+    movi    a6, 52429
+    mull    a6, a5, a6
+    srli    a6, a6, 18
+    addx4   a6, a6, a6
+    sub     a6, a5, a6
+    movi    a7, 250
+    addx4   a6, a5, a6
+    mull    a6, a6, a7
+    bltu    a4, a6, 1f
+    /* Only a matched END permits prediction. Never treat a missing
+     * interrupt as more airtime inside the current grant. */
+    movi    a7, g_xt_irq_event
+    l32i    a7, a7, 0
+    add     a7, a7, a5
+    bnez    a7, 2f
+    movi    a7, 8
+3:  addi    a7, a7, -1
+    beqz    a7, 2f
+    sub     a4, a4, a6
+    bgeu    a4, a6, 3b
+    /* A skipped candidate does not have an END. Give a pending
+     * FINETGT two milliseconds to arrive before checking ET/PLL. */
+    movi    a7, 2000
+    bltu    a4, a7, 2f
+1:  sub     a6, a6, a4
+    movi    a7, 5000
+    bltu    a6, a7, 2f
+    sub     a2, a6, a7
+    retw.n
+2:  movi    a2, 0
+    retw.n
+    .size _s3_coex_left_us, .-_s3_coex_left_us
+
+/* Select a one-tick grant from the IRQ clock. Keep the existing 250us
+ * cushion for 1ms. Only the exact 7.5ms period can use the late path.
+ * Charge the actual ROM lag. The last PLCP0 check charges setup time. */
+    .section .text._s3_short_plan, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_short_plan, @function
+_s3_short_plan:
+    entry   sp, 32
+    movi    a4, 0x60035000
+    memw
+    l32i    a10, a4, 0
+    movi    a4, g_xt_irq_rwble_us
+    beqz    a4, 2f
+    l32i    a4, a4, 0
+    beq     a10, a4, 2f
+    call8   _s3_coex_left_us
+    movi    a2, 1000
+    movi    a4, 1250
+    bgeu    a10, a4, 1f
+    movi    a4, g_s3_conn_intv_ms
+    l32i    a4, a4, 0
+    bnei    a4, 7, 2f
+    movi    a4, 354
+    bltu    a10, a4, 2f
+    movi    a4, 992
+    min     a2, a10, a4
+1:  retw.n                                  /* tentative until ET and IRQ checks pass */
+2:  movi    a2, 0
+    retw.n
+    .size _s3_short_plan, .-_s3_short_plan
+
+    .section .text._s3_short_on_time, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_short_on_time, @function
+_s3_short_on_time:
+    entry   sp, 32
+    movi    a4, g_xt_irq_rwble_us
+    beqz    a4, 2f
+    l32i    a4, a4, 0
+    beq     a2, a4, 2f
+    mov     a10, a2
+    call8   _s3_coex_left_us
+    movi    a4, g_s3_short_us
+    l32i    a4, a4, 0
+    movi    a5, 1000
+    bne     a4, a5, 1f
+    movi    a4, 1250
+    bltu    a10, a4, 2f
+    mov     a2, a5
+    retw.n
+1:  movi    a5, 354
+    bltu    a10, a5, 2f
+    min     a2, a10, a4
+    retw.n
+2:  movi    a2, 0
+    retw.n
+    .size _s3_short_on_time, .-_s3_short_on_time
+
+/* Return unsigned age or UINT_MAX if the timer is invalid or expired.
+ * Both launch and drain use the same sub-ms boundary, even across wrap. */
+    .section .text._s3_short_age, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_short_age, @function
+_s3_short_age:
+    entry   sp, 16
+    movi    a4, 0x600350A8
+    memw
+    l32i    a5, a4, 0
+    bgez    a5, 1f
+    bbsi    a5, 28, 1f
+    slli    a5, a5, 8
+    srli    a5, a5, 8
+    movi    a6, g_s3_short_us
+    l32i    a6, a6, 0
+    bne     a5, a6, 1f
+    l32i    a4, a4, 4
+    movi    a6, 0x60035000
+    memw
+    l32i    a2, a6, 0
+    sub     a2, a2, a4
+    bltu    a2, a5, 2f
+1:  movi    a2, -1
+2:  retw.n
+    .size _s3_short_age, .-_s3_short_age
+
+/* The WMAC and BLE PTI fields are independent. Keep both beacon
+ * priorities below BLE 15. Passive RX is safe only outside a live ET.
+ * Call with IRQs masked, before TX or while TX is forbidden in phase 1. */
+    .weak mc_wifi_rt_coex_rx
+    .weak g_s3_wifi_rx_quiesced
+    .weak g_s3_rf_asleep
+    .section .bss.s3_coex, "aw", @nobits
+    .align 4
+g_s3_coex_shared: .space 4    /* bit 8 valid, three saved RX PTI nibbles */
+
+/* Return only the RX fields we borrowed. A channel reset or the MAC
+ * may have changed unrelated bits since the first passive request. */
+    .section .text._s3_coex_drop_rx, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_coex_drop_rx, @function
+_s3_coex_drop_rx:
+    entry   sp, 16
+    movi    a4, g_s3_coex_shared
+    l32i    a5, a4, 0
+    beqz    a5, 1f
+    movi    a6, 0x60035094
+    l32i    a7, a6, 0
+    movi    a8, 0xffff0fff
+    and     a7, a7, a8
+    movi    a8, 0xf000
+    and     a8, a8, a5
+    or      a7, a7, a8
+    s32i    a7, a6, 0
+    movi    a8, -16
+    movi    a6, 0x60035090
+    l32i    a7, a6, 0
+    and     a7, a7, a8
+    extui   a9, a5, 0, 4
+    or      a7, a7, a9
+    s32i    a7, a6, 0
+    movi    a6, 0x600332AC
+    l32i    a7, a6, 0
+    and     a7, a7, a8
+    extui   a9, a5, 4, 4
+    or      a7, a7, a9
+    s32i    a7, a6, 0
+    movi    a5, 0
+    s32i    a5, a4, 0
+    memw
+1:  retw.n
+    .size _s3_coex_drop_rx, .-_s3_coex_drop_rx
+
+    .section .text._s3_coex_link_rx, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_coex_link_rx, @function
+_s3_coex_link_rx:
+    entry   sp, 16
+    movi    a2, g_s3_coex_shared
+    l32i    a3, a2, 0
+    bnez    a3, .Lrx_enable
+    movi    a4, 0x60035094
+    l32i    a3, a4, 0
+    movi    a5, 0xf000
+    and     a3, a3, a5
+    movi    a4, 0x60035090
+    l32i    a5, a4, 0
+    extui   a5, a5, 0, 4
+    or      a3, a3, a5
+    movi    a4, 0x600332AC
+    l32i    a5, a4, 0
+    extui   a5, a5, 0, 4
+    slli    a5, a5, 4
+    or      a3, a3, a5
+    movi    a5, 0x100
+    or      a3, a3, a5
+    s32i    a3, a2, 0
+    movi    a4, 0x6003115C
+    movi    a5, -1
+    s32i    a5, a4, 0
+    s32i    a5, a4, 4
+    movi    a4, 0x60031150
+    l32i    a5, a4, 0
+    movi    a6, -3
+    and     a5, a5, a6
+    movi    a6, 0xf1
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    /* hal_set_rx_beacon_pti uses [15:12] and [3:0] respectively.
+     * Keep the existing default RX and ACK fields intact. */
+    movi    a4, 0x60035094
+    l32i    a5, a4, 0
+    movi    a6, 0xffff0fff
+    and     a5, a5, a6
+    movi    a6, (WIFI_PTI_BEACON << 12)
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    movi    a4, 0x60035090
+    l32i    a5, a4, 0
+    movi    a6, -16
+    and     a5, a5, a6
+    movi    a7, WIFI_PTI_BEACON
+    or      a5, a5, a7
+    s32i    a5, a4, 0
+    movi    a4, 0x600332AC
+    l32i    a5, a4, 0
+    and     a5, a5, a6
+    movi    a7, WIFI_PTI_DATA
+    or      a5, a5, a7
+    s32i    a5, a4, 0
+    movi    a4, 0x60035084
+    l32i    a5, a4, 0
+    movi    a6, 3
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+    /* Remove the forced BLE reservations only after both clients
+     * have priorities. No FORCE bit, no TX permission on this path. */
+    movi    a4, 0x600350B0
+    movi    a6, 0x20ffffff
+    l32i    a5, a4, 0
+    and     a5, a5, a6
+    s32i    a5, a4, 0
+    movi    a4, 0x60035100
+    l32i    a5, a4, 0
+    and     a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+.Lrx_enable:
+    /* Resume RX after END, including the TX guard. Do not disturb
+     * an ongoing AP frame at the end of each transmit reservation. */
+    movi    a4, 0x6002600C
+    l32i    a5, a4, 0
+    bbsi    a5, 1, 1f
+    movi    a6, 2
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+1:  retw.n
+    .size _s3_coex_link_rx, .-_s3_coex_link_rx
+
+/* FINETGT parks RX in IRQ13. Resume only after the hardware event. */
+    .section .text._s3_coex_idle_rx, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_coex_idle_rx, @function
+_s3_coex_idle_rx:
+    entry   sp, 32
+    movi    a4, g_s3_coex_shared
+    l32i    a5, a4, 0
+    beqz    a5, .Lrx_check
+    movi    a4, 0x6002600C
+    l32i    a5, a4, 0
+    bbci    a5, 1, .Lrx_check
+    /* Guard against an ET transition before delivery of the IRQ. */
+    call8   _s3_et_stuck
+    beqz    a10, .Lrx_ret
+    call8   s3_osi_int_disable
+    call8   _s3_rx_park
+    j       .Lrx_unlock
+.Lrx_check:
+    movi    a5, g_s3_wifi_up
+    beqz    a5, .Lrx_ret
+    l32i    a5, a5, 0
+    beqz    a5, .Lrx_ret
+    movi    a5, g_s3_hci_conn_valid
+    l32i    a5, a5, 0
+    bnez    a5, 2f
+    movi    a5, g_s3_ble_adv_active
+    l32i    a5, a5, 0
+    beqz    a5, .Lrx_ret
+2:  movi    a8, mc_wifi_rt_coex_rx
+    beqz    a8, .Lrx_ret
+    callx8  a8
+    beqz    a10, .Lrx_ret
+    call8   s3_osi_int_disable
+    .irp state, g_s3_coex_llcp_hold_ms, g_s3_coex_bt_boost_ms, g_s3_wifi_ch_pend, g_s3_wifi_rx_quiesced, g_s3_rf_asleep
+    movi    a5, \state
+    beqz    a5, 1f
+    l32i    a5, a5, 0
+    bnez    a5, .Lrx_unlock
+1:
+    .endr
+    movi    a5, g_xt_irq_rwble
+    l32i    a5, a5, 0
+    movi    a6, g_s3_tdm_irq_seen
+    l32i    a6, a6, 0
+    bne     a5, a6, .Lrx_unlock
+    movi    a5, 0x60033D08
+    memw
+    l32i    a5, a5, 0
+    movi    a6, 0xc0000000
+    bany    a5, a6, .Lrx_unlock
+    movi    a5, g_xt_irq_event
+    l32i    a5, a5, 0
+    bgei    a5, 2, .Lrx_unlock
+    call8   _s3_et_is_active
+    bnez    a10, .Lrx_unlock
+    call8   _s3_coex_link_rx
+.Lrx_unlock:
+    call8   s3_osi_int_restore
+.Lrx_ret:
+    retw.n
+    .size _s3_coex_idle_rx, .-_s3_coex_idle_rx
+
+/* Exclusive shutdown or cache-off flash operation only. Caller holds
+ * the interrupt mask. Normal handback never changes the radio route. */
+    .section .text.s3_coex_route_bt, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl s3_coex_route_bt
+    .type s3_coex_route_bt, @function
+s3_coex_route_bt:
+    entry   sp, 32
+    movi    a4, g_s3_coex_grants
+    l32i    a4, a4, 12
+    bnez    a4, 1f
+    movi    a8, ROM_S3_COEX_TIMER_DISABLE
+    movi    a10, 0
+    callx8  a8
+    memw
+1:
+    call8   _s3_coex_drop_rx
+    movi    a4, 0x60035084
+    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x6002600C
+    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x600350B0
+    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x60035100
+    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x6003115C; movi a9, -1; s32i a9, a4, 0
+    movi    a4, 0x60031160;              s32i a9, a4, 0
+    movi    a4, 0x60031150
+    l32i    a9, a4, 0; movi a10, -4; and a9, a9, a10; s32i a9, a4, 0
+    memw
+    retw.n
+    .size s3_coex_route_bt, .-s3_coex_route_bt
+
+/* A timeout can bypass READY only. The controller may already have
+ * pushed the next slot before its STARTED status reaches exchange RAM. */
+    .macro S3_COEX_CHECK_LIVE fail
+    movi    a8, 0x6003100C
+    memw
+    l32i    a9, a8, 0
+    bbci    a9, 11, \fail
+    call8   _s3_et_stuck
+    bnez    a10, \fail
+    .endm
+
+/* Final validation, after copying a packet or immediately before RFPLL.
+ * Returns zero on refusal, otherwise the unlock function. The caller must
+ * release after arming TXQ0 or finishing the bounded LUT transaction. */
+    .section .text.s3_coex_wifi_lock, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl s3_coex_wifi_lock
+    .type s3_coex_wifi_lock, @function
+s3_coex_wifi_lock:
+    entry   sp, 32
+    call8   s3_osi_int_disable
+    movi    a4, g_s3_ble_running
+    l32i    a4, a4, 0
+    beqz    a4, .Llock_ok
+    call8   _s3_et_is_active
+    beqz    a10, .Llock_budget
+    movi    a4, g_s3_coex_skip_pend
+    l32i    a4, a4, 0
+    bbci    a4, 0, .Llock_no
+    movi    a4, 0x6000E168
+    memw
+    l32i    a4, a4, 0
+    bltz    a4, .Llock_no
+    S3_COEX_CHECK_LIVE .Llock_no
+.Llock_budget:
+    mov     a10, a2
+    call8   s3_coex_wifi_allowed
+    beqz    a10, .Llock_no
+    /* Debit the one short launch under the same mask as the commit.
+     * TXQ0 may finish before the millisecond counter changes. */
+    movi    a4, g_s3_tdm_p0_len
+    l32i    a4, a4, 0
+    bgeui   a4, 3, .Llock_ok
+    movi    a4, g_s3_tdm_p0_grace
+    l32i    a4, a4, 0
+    bnez    a4, .Llock_ok
+    movi    a4, g_s3_coex_skip_pend
+    movi    a5, 2
+    s32i    a5, a4, 0
+.Llock_ok:
+    movi    a2, s3_osi_int_restore
+    retw.n
+.Llock_no:
+    call8   s3_osi_int_restore
+    movi    a2, 0
+    retw.n
+    .size s3_coex_wifi_lock, .-s3_coex_wifi_lock
+
+/* A cache-off flash operation may outlast a complete BLE interval.
+ * Return RF before masking interrupts. Do not start a new TX here.
+ * Wait for TXQ0 at most until its existing deadline, without recursively
+ * invoking the scheduler or entering flash again. */
+    .section .text.s3_coex_prepare_flash, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl s3_coex_prepare_flash
+    .type s3_coex_prepare_flash, @function
+s3_coex_prepare_flash:
+    entry   sp, 32
+    movi    a4, g_s3_ble_running
+    l32i    a4, a4, 0
+    beqz    a4, 9f
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a4, a4, 0
+    beqz    a4, 9f
+    movi    a4, g_s3_coex_phase
+    l32i    a4, a4, 0
+    bnez    a4, 2f
+    movi    a4, g_s3_tdm_p0_len
+    l32i    a4, a4, 0
+    movi    a5, g_s3_tdm_p0_grace
+    l32i    a5, a5, 0
+    add     a4, a4, a5
+    movi    a5, g_s3_coex_last_us
+    l32i    a5, a5, 0
+    movi    a6, 32768
+1:  movi    a8, 0x60033D08
+    memw
+    l32i    a9, a8, 0
+    movi    a8, 0xC0000000
+    bnone   a9, a8, 2f
+    movi    a8, g_s3_coex_llcp_hold_ms
+    l32i    a8, a8, 0
+    bnez    a8, 2f
+    movi    a8, g_xt_irq_rwble
+    l32i    a8, a8, 0
+    movi    a9, g_s3_coex_sw_irq
+    l32i    a9, a9, 0
+    bne     a8, a9, 2f
+    bnei    a4, 1, 3f
+    call8   _s3_short_age
+    bltz    a10, 2f
+3:  call8   hal_millis
+    sub     a10, a10, a5
+    bgeu    a10, a4, 2f
+    addi    a6, a6, -1
+    bnez    a6, 1b
+2:  call8   s3_coex_force_bt
+9:  retw.n
+    .size s3_coex_prepare_flash, .-s3_coex_prepare_flash
+
+/* TXQ0 still busy past the grant. a11 = PLCP0 address, a12 = value. */
+    .macro S3_COEX_ABORT_TX
+    /* A solo TX can still be active when BLE starts. Its aborted
+     * status must never widen CW or be accepted as an ACK. */
+    movi    a14, g_s3_tx_cw
+    beqz    a14, 99f
+    movi    a13, 0
+    s8i     a13, a14, 1
+99:
+    movi    a14, 0x3FFFFFFF
+    and     a12, a12, a14
+    s32i    a12, a11, 0
+    movi    a11, 0x60033CA4
+    movi    a12, 0x00FF07FF
+    s32i    a12, a11, 0
+    memw
+    movi    a11, g_s3_coex_tx_aborts
+    l32i    a12, a11, 0
+    addi    a12, a12, 1
+    s32i    a12, a11, 0
+    .endm
+
+/* u32 s3_coex_wifi_allowed(u32 duration_ms). Wi-Fi supplies the requested
+ * airtime or RFPLL tuning budget. Check the live deadline even if the BLE
+ * poll has not yet run. Short grants admit only operations that
+ * fit. A long 1M frame can use a full drain allowance (at least 3ms)
+ * in the first two ticks of a regular grant, up to the abort
+ * deadline. Check by subtraction so a large duration cannot wrap. */
+    .section .text.s3_coex_wifi_allowed, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl s3_coex_wifi_allowed
+    .type s3_coex_wifi_allowed, @function
+s3_coex_wifi_allowed:
+    entry   sp, 32
+    movi    a4, g_s3_ble_running
+    l32i    a4, a4, 0
+    beqz    a4, .Ltx_allow
+    call8   hal_millis
+    movi    a4, g_s3_coex_phase
+    l32i    a4, a4, 0
+    bnez    a4, .Ltx_wait
+    movi    a4, g_s3_coex_sw_irq
+    l32i    a4, a4, 0
+    movi    a5, g_xt_irq_rwble
+    l32i    a5, a5, 0
+    bne     a4, a5, .Ltx_wait               /* even before the next BLE poll */
+    movi    a4, g_s3_coex_llcp_hold_ms
+    l32i    a4, a4, 0
+    bnez    a4, .Ltx_wait
+    movi    a4, g_s3_coex_last_us
+    l32i    a4, a4, 0
+    sub     a4, a10, a4                     /* elapsed ms, including u32 wrap */
+    movi    a5, g_s3_tdm_p0_len
+    l32i    a5, a5, 0
+    movi    a6, g_s3_tdm_p0_grace
+    l32i    a6, a6, 0
+    bnez    a6, .Ltx_external_drain
+    /* The timer already excludes the entire reserve. A two-tick
+     * window admits at most one launch, even within the same tick. */
+    bnei    a5, 1, 1f
+    mov     a7, a10
+    call8   _s3_short_age
+    bgeui   a10, 64, .Ltx_wait              /* recheck after copying */
+    mov     a10, a7
+1:  movi    a6, g_s3_tdm_cadence
+    l32i    a6, a6, 0
+    beqz    a6, .Ltx_wait
+    movi    a6, g_s3_tdm_sample_ms
+    l32i    a6, a6, 0
+    sub     a6, a10, a6
+    bgeui   a6, 2, .Ltx_wait
+    movi    a6, g_s3_coex_skip_pend
+    l32i    a6, a6, 0
+    bbsi    a6, 1, .Ltx_wait
+    beqi    a5, 1, .Ltx_check
+    /* Recheck the end of the actual operation after the frame copy.
+     * Its start may be later in the tick than the reservation was. */
+    bgeu    a4, a5, .Ltx_wait
+    sub     a5, a5, a4
+    bltu    a5, a2, .Ltx_wait
+    movi    a6, 0x60035000
+    memw
+    l32i    a10, a6, 0
+    call8   _s3_coex_left_us
+    movi    a6, 1000
+    mull    a6, a2, a6
+    bltu    a10, a6, .Ltx_wait
+    j       .Ltx_allow
+.Ltx_external_drain:
+    blti    a5, 10, .Ltx_check
+    bltui   a6, 3, .Ltx_check               /* borrowed time cannot be spent twice */
+    bgeui   a4, 2, .Ltx_check
+    add     a5, a5, a6
+.Ltx_check:
+    bgeu    a4, a5, .Ltx_wait
+    sub     a5, a5, a4
+    bltu    a5, a2, .Ltx_wait
+.Ltx_allow:
+    movi    a2, 1
+    retw.n
+.Ltx_wait:
+    movi    a2, 0
+    retw.n
+    .size s3_coex_wifi_allowed, .-s3_coex_wifi_allowed
+
     .section .text.s3_ble_ctrl_poll, "ax", @progbits
     .align 4
     .literal_position
@@ -1634,7 +2446,7 @@ s3_ble_ctrl_poll:
     entry   sp, 32
     movi    a4, g_s3_ble_running
     l32i    a5, a4, 0
-    beqz    a5, .Ltdm_done
+    beqz    a5, .Ltdm_return
 
     /* 1. Run up to 8 cooperative Mask ROM RWIP schedule iterations FIRST so any
      *    arriving LLCP instant/enc PDUs or GATT/CCCD updates arm/clear coex holds
@@ -1656,12 +2468,13 @@ s3_ble_ctrl_poll:
     l32i    a5, a4, 0
     beqz    a5, .Ltdm_done
 
-    /* 2. Non-Harmonic 2-Phase TDM Coexistence Scheduler (67ms prime = 39ms BT / 28ms Wi-Fi):
+    /* 2. Two-phase coexistence scheduler:
      *   - Wi-Fi OFF (g_s3_wifi_up == 0): hold Phase 1 (100% pristine BLE RF).
      *   - Wi-Fi ON  (g_s3_wifi_up != 0):
-     *     * Steady-state: 39ms BLE / 28ms Wi-Fi (67ms prime; 67..72ms with +5ms ET grace
-     *       strictly avoids 15ms [60,75], 30ms [60,90], 40ms [40,80], 45ms [45,90], and
-     *       50ms [50,100] BLE interval harmonics so TDM never phase-locks onto BLE events).
+     *     * Linked: allow 12ms after drain, or 6ms for a confirmed
+     *       narrow/urgent slot. After four anchors split TX and RX
+     *       deadlines, leaving >=6ms before the projected BLE event.
+     *     * Advertising: priority-dependent dwell. Unsynced short link: 39/28ms.
      *     * GATT discovery boost (up to 3.5s on LE Connection Complete, cleared early on CCCD):
      *       160ms BLE / 25ms Wi-Fi.
      *     * LLCP instant/enc hold: hold Phase 1, with bounded 2ms TXQ0 busy wait if in Phase 0. */
@@ -1689,19 +2502,144 @@ s3_ble_ctrl_poll:
     movi    a8, g_s3_coex_last_us
     l32i    a9, a8, 0
     sub     a9, a5, a9                      /* a9 = elapsed_ms */
-    /* Event-synchronous TDM: stamp now_ms whenever the RWBLE IRQ counter moves
-     * during Phase 1 (the last stamp before an idle ET is the end of a BLE event). */
-    movi    a10, g_xt_irq_rwble
+    /* A new IRQ may have arrived anywhere since the last sample. After a
+     * slow poll (flash, display, etc.) don't invent a fresh BLE event at
+     * now_ms. Charge the gap to the Wi-Fi window, allowing one tick of
+     * quantisation for the normal 0..1ms poll cadence. */
+    movi    a11, g_s3_tdm_sample_ms
+    l32i    a14, a11, 0
+    s32i    a5, a11, 0
+    movi    a2, g_s3_tdm_cadence
+    sub     a3, a5, a14
+    bltui   a3, 2, 1f
+    /* A foreground delay invalidates raw edge inference only.
+     * Tagged END has a hardware timestamp and an absolute deadline.
+     * Invalidate both on a stall longer than eight maximum periods. */
+    movi    a10, g_xt_irq_event
+    l32i    a10, a10, 0
+    bgez    a10, 5f
+    movi    a11, 32000
+    bltu    a3, a11, 1f
+5:  movi    a10, 0
+    s32i    a10, a2, 0
+1:  movi    a10, g_xt_irq_rwble
     l32i    a10, a10, 0
     movi    a11, g_s3_tdm_irq_seen
     l32i    a12, a11, 0
     beq     a10, a12, .Ltdm_irq_same
+    /* Yield first. Keep an END observed during TX for the next poll,
+     * including FINETGT and END coalesced between two polls. */
+    beqz    a7, .Ltdm_revoke
     s32i    a10, a11, 0
-    beqz    a7, .Ltdm_irq_same
-    movi    a11, g_s3_tdm_irq_ms
+    movi    a11, g_s3_tdm_observed_ms
     s32i    a5, a11, 0
+    j       2f
+.Ltdm_revoke:
+    call8   s3_coex_yield_bt
+    j       .Ltdm_return
+2:  sub     a12, a10, a12
+    bgeui   a3, 2, 3f
+    mov     a14, a5
+3:  movi    a11, g_s3_tdm_irq_ms
+    l32i    a10, a11, 0
+    s32i    a14, a11, 0
+    sub     a10, a14, a10                   /* separation of successive samples */
+    l32i    a11, a2, 0
+    movi    a14, 0
+    s32i    a14, a2, 0
+    bnez    a4, .Ltdm_irq_same
+    movi    a14, g_s3_hci_conn_valid
+    l32i    a14, a14, 0
+    beqz    a14, .Ltdm_irq_same
+    movi    a14, g_xt_irq_event
+    l32i    a14, a14, 0
+    beqz    a14, .Ltdm_raw_irq
+    /* A complete hardware event is stronger than adjacent raw IRQs.
+     * The END may include RX and follow several IRQs in one poll.
+     * Timestamp the original FINETGT, never the END. A skipped link
+     * interval is NOT added to the budget. The ROM start and TX gates
+     * also check this same timestamp in us, including the 7.5ms case. */
+    movi    a12, g_s3_conn_intv_ms
+    l32i    a12, a12, 0
+    neg     a14, a14
+    bne     a14, a12, .Ltdm_irq_same
+    bgeu    a3, a12, .Ltdm_irq_same
+    movi    a10, 0x60035000
+    memw
+    l32i    a10, a10, 0
+    movi    a11, g_xt_irq_rwble_us
+    l32i    a11, a11, 0
+    sub     a10, a10, a11
+    movi    a11, 1000
+    mull    a14, a12, a11
+    bgeu    a10, a14, .Ltdm_irq_same
+    mov     a14, a5
+6:  bltu    a10, a11, 7f
+    sub     a10, a10, a11
+    addi    a14, a14, -1
+    j       6b
+7:  movi    a11, g_s3_tdm_irq_ms
+    s32i    a14, a11, 0
+    movi    a11, 8192
+    add     a12, a12, a11
+    neg     a12, a12
+    j       4f
+.Ltdm_raw_irq:
+    bgeui   a3, 2, .Ltdm_irq_same
+    bnei    a12, 1, .Ltdm_irq_same
+    movi    a12, g_s3_conn_intv_ms
+    l32i    a12, a12, 0
+    /* Negative magnitude holds period[11:0] and a saturating
+     * count of extra anchors after the second. One reset clears both. */
+    abs     a14, a11
+    extui   a14, a14, 0, 12
+    bne     a14, a12, 4f
+    sub     a10, a10, a12
+    bgeui   a10, 2, 4f                      /* allow floor/ceil of 1.25ms units */
+    neg     a12, a12
+    bgez    a11, 4f                         /* second matching event */
+    movi    a10, 4096
+    sub     a12, a12, a10                  /* third */
+    neg     a11, a11
+    bltu    a11, a10, 4f
+    sub     a12, a12, a10                  /* fourth or later */
+4:  s32i    a12, a2, 0
 .Ltdm_irq_same:
-    beqz    a4, .Ltdm_llcp_none
+    /* ET may advance before its interrupt. Stop even during the RX
+     * tail. READY alone is not evidence that the slot has started. */
+    bnez    a7, .Ltdm_check_hold
+    movi    a8, g_s3_tdm_p0_grace
+    l32i    a8, a8, 0
+    bnez    a8, 2f
+    l32i    a8, a2, 0
+    beqz    a8, .Ltdm_revoke               /* slow poll or HCI update */
+2:  movi    a8, g_s3_hci_conn_valid
+    l32i    a8, a8, 0
+    bnez    a8, 1f
+    movi    a8, g_s3_ble_adv_active
+    l32i    a8, a8, 0
+    beqz    a8, .Ltdm_check_hold
+1:  S3_COEX_CHECK_LIVE .Ltdm_revoke
+    movi    a8, g_s3_coex_last_us
+    l32i    a9, a8, 0
+    sub     a9, a5, a9
+.Ltdm_check_hold:
+    /* TIMER0 may expire before the next millisecond, also while
+     * draining for LLCP. Do this before loading PLCP0 into a11:a12. */
+    bnez    a7, 1f
+    movi    a10, g_s3_tdm_p0_len
+    l32i    a10, a10, 0
+    bnei    a10, 1, 1f
+    movi    a10, g_s3_tdm_p0_grace
+    l32i    a10, a10, 0
+    bnez    a10, 1f
+    mov     a3, a9
+    call8   _s3_short_age
+    mov     a9, a3
+    bltz    a10, .Ltdm_short_expired
+1:  beqz    a4, .Ltdm_llcp_none
+    movi    a10, 0
+    s32i    a10, a2, 0
     beqz    a7, .Ltdm_llcp_p0
     movi    a10, g_s3_coex_et_wait_ms
     movi    a12, 0
@@ -1713,6 +2651,13 @@ s3_ble_ctrl_poll:
     l32i    a12, a11, 0
     movi    a14, 0xC0000000
     bnone   a12, a14, .Ltdm_enter_bt
+    /* LLCP cannot extend the current grant plus its original drain. */
+    movi    a10, g_s3_tdm_p0_len
+    l32i    a10, a10, 0
+    movi    a13, g_s3_tdm_p0_grace
+    l32i    a13, a13, 0
+    add     a13, a13, a10
+    bgeu    a9, a13, .Ltdm_p0_txq_ab
     /* Bounded 2ms TXQ0 busy wait so an in-flight Wi-Fi frame finishes cleanly */
     movi    a10, g_s3_llcp_txq_wait_ms
     l32i    a13, a10, 0
@@ -1727,20 +2672,11 @@ s3_ble_ctrl_poll:
     j       .Ltdm_done
 .Ltdm_llcp_txq_chk:
     sub     a14, a5, a13
-    bgeui   a14, 2, .Ltdm_llcp_txq_ab
+    bgeui   a14, 2, .Ltdm_p0_txq_ab
     movi    a10, g_s3_coex_et_wait_ms
     movi    a12, 0
     s32i    a12, a10, 0
     j       .Ltdm_done
-.Ltdm_llcp_txq_ab:
-    movi    a14, 0x3FFFFFFF
-    and     a12, a12, a14
-    s32i    a12, a11, 0
-    movi    a11, 0x60033CA4
-    movi    a12, 0x00FF07FF
-    s32i    a12, a11, 0
-    memw
-    j       .Ltdm_enter_bt
 .Ltdm_llcp_none:
     movi    a10, g_s3_llcp_txq_wait_ms
     movi    a12, 0
@@ -1763,16 +2699,10 @@ s3_ble_ctrl_poll:
 .Ltdm_chk_phase:
     bnez    a7, .Ltdm_in_bt
 
-    /* Currently in Phase 0 (Wi-Fi): event-synchronous window if one was armed,
-     * else 28ms steady-state / 25ms during GATT boost
-     * (defer up to +8ms grace if TXQ0 busy, then abort stuck TXQ0 so BLE never freezes!) */
+    /* A boost expiring mid-grant must not extend the ROM timer's budget. */
     movi    a10, g_s3_tdm_p0_len
     l32i    a10, a10, 0
-    bnez    a10, 1f
-    movi    a10, 28
-    beqz    a13, 1f
-    movi    a10, 25
-1:  bgeu    a9, a10, .Ltdm_p0_exp
+    bgeu    a9, a10, .Ltdm_p0_exp
     movi    a10, g_s3_coex_et_wait_ms
     movi    a12, 0
     s32i    a12, a10, 0
@@ -1783,53 +2713,44 @@ s3_ble_ctrl_poll:
     l32i    a12, a11, 0
     movi    a14, 0xC0000000
     bnone   a12, a14, .Ltdm_enter_bt
-    movi    a14, g_s3_tdm_p0_len
+    movi    a14, g_s3_tdm_p0_grace
     l32i    a14, a14, 0
-    beqz    a14, 1f
-    addi    a14, a10, 3                     /* event-sync P0: tight +3ms TXQ0 grace so BLE anchor stays clear */
-    j       2f
-1:  addi    a14, a10, 8                     /* fixed P0: max +8ms grace past Phase 0 end (<= 36ms < 40ms) */
-2:  bgeu    a9, a14, .Ltdm_p0_txq_ab
+    /* The next millisecond tick can be just 1us after START0.
+     * Drain an already armed short frame until the original timer
+     * expires. No service, rearm or new TX here. A stalled microsecond
+     * clock cannot keep the grant past a second millisecond tick. */
+    bnez    a14, 1f
+    bnei    a10, 1, 1f
+    beqi    a9, 1, .Ltdm_done               /* TIMER0 checked above */
+    j       .Ltdm_p0_txq_ab
+1:
+    add     a14, a14, a10
+    bgeu    a9, a14, .Ltdm_p0_txq_ab
     movi    a10, g_s3_coex_et_wait_ms
     movi    a12, 0
     s32i    a12, a10, 0
     j       .Ltdm_done
-.Ltdm_p0_txq_ab:
-    /* Past +8ms grace: abort stuck TXQ0 bits so Phase 1 (BLE) is never starved */
-    movi    a14, 0x3FFFFFFF
-    and     a12, a12, a14
-    s32i    a12, a11, 0
-    movi    a11, 0x60033CA4
-    movi    a12, 0x00FF07FF
-    s32i    a12, a11, 0
+.Ltdm_short_expired:
+    movi    a11, 0x60033D08
     memw
-
+    l32i    a12, a11, 0
+    movi    a14, 0xC0000000
+    bnone   a12, a14, .Ltdm_enter_bt
+.Ltdm_p0_txq_ab:
+    S3_COEX_ABORT_TX
+    movi    a2, 1
+    j       .Ltdm_release
 .Ltdm_enter_bt:
-    /* Guard Phase 0 -> Phase 1 up to +8ms if an RWBLE ET slot is READY/STARTED/UNDER_PROCESS
-     * or HW RFPLL auto-hop is busy so we never flip PHY/coex arbiter mid-slot. */
+    movi    a2, 0
+.Ltdm_release:
+    /* Returning the radio does not retune the PLL. Never extend the
+     * Wi-Fi mute past the TX deadline just because BLE needs the RF. */
     call8   s3_osi_int_disable
-    call8   _s3_et_is_active
-    movi    a14, 0
-    beqz    a10, .Ltdm_enter_bt_go
-    movi    a8, g_s3_coex_et_wait_ms
-    l32i    a9, a8, 0
-    bnez    a9, .Ltdm_p0_et_chk
-    mov     a9, a5
-    bnez    a9, .Ltdm_p0_et_st
-    movi    a9, 1
-.Ltdm_p0_et_st:
-    s32i    a9, a8, 0
-    call8   s3_osi_int_restore
-    j       .Ltdm_done
-.Ltdm_p0_et_chk:
-    sub     a11, a5, a9
-    blti    a11, 8, .Ltdm_et_defer
-    /* Past the grace, give the radio back to the pending BLE event (P0 -> P1). Granting the
-     * RF to RWBLE is safe; revoking it in the middle of a live event (P1 -> P0) is what left
-     * EM_ET slots stuck in STARTED, see .Ltdm_bt_et_chk. Not counted as a forced edge. */
-
-.Ltdm_enter_bt_go:
-    /* Enter Phase 1 atomically: drop Wi-Fi coex/PHY & force BT arbiter BEFORE unmuting RWBLE! */
+    movi    a8, s3_wifi_short_done
+    beqz    a8, 1f
+    mov     a10, a2
+    callx8  a8
+1:  /* Drop TX permission before canceling the timer. */
     movi    a4, g_s3_llcp_txq_wait_ms
     movi    a9, 0
     s32i    a9, a4, 0
@@ -1862,25 +2783,13 @@ s3_ble_ctrl_poll:
     movi    a8, g_s3_coex_sw_info
     s32i    a9, a8, 0
 6:
-    movi    a4, 0x60035084
-    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x6002600C
-    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x600350B0
-    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x60035100
-    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x6003115C; movi a9, -1; s32i a9, a4, 0
-    movi    a4, 0x60031160;              s32i a9, a4, 0
-    movi    a4, 0x60031150
-    l32i    a9, a4, 0; movi a10, -4; and a9, a9, a10; s32i a9, a4, 0
-    memw
+    call8   _s3_coex_cancel
     call8   s3_osi_int_restore
     j       .Ltdm_done
 
 .Ltdm_in_bt:
-    /* Currently in Phase 1 (BLE). Register map from here: a2 = event-sync Phase 0 length,
-     * a3 = conn interval ms, a5 = now_ms, a6 = &g_s3_coex_phase, a7 = phase, a9 = elapsed.
+    /* Currently in Phase 1 (BLE). Register map from here: a2 = candidate grant ms,
+     * a3 = interval then TX grace ms, a4 = PTI, a5 = now_ms, a6 = &phase, a7 = phase, a9 = elapsed.
      * a8..a15 are clobbered by every call8/callx8. */
     bnez    a13, .Ltdm_bt_boost
 
@@ -1913,68 +2822,275 @@ s3_ble_ctrl_poll:
     movi    a11, 0
     s32i    a11, a10, 0
 .Ltdm_bt_decide:
+    mov     a10, a5
+    call8   _s3_coex_request
+    mov     a4, a10
     movi    a8, g_s3_coex_last_us
     l32i    a8, a8, 0
     sub     a9, a5, a8                      /* a9 = elapsed (recomputed after the call) */
 
-    /* (2) Event-synchronous Phase 0 on a live link: start the Wi-Fi window right after a
-     * BLE connection event ended and close it ~15ms before the next anchor, so routine
-     * connection events are never muted (muted events made the central's AFH thrash and
-     * send a CHANNEL_MAP_IND ~1/s, each arming a 650-800ms LLCP hold). */
+    /* (2) Schedule Wi-Fi after a BLE event. Muting the next connection
+     * event can trigger repeated channel map changes and LLCP holds. */
     movi    a10, g_s3_hci_conn_valid
     l32i    a10, a10, 0
-    beqz    a10, .Ltdm_bt_fixed
+    beqz    a10, .Ltdm_bt_advertising
     movi    a10, g_s3_conn_intv_ms
     beqz    a10, .Ltdm_bt_fixed
     l32i    a3, a10, 0
+    /* Shorter margins require a working ROM timer and consecutive
+     * on-time IRQs. Fall back immediately on a missed poll or RF fault. */
+    movi    a12, g_s3_tdm_cadence
+    l32i    a12, a12, 0
+    neg     a12, a12
+    bltz    a12, .Ltdm_unlocked
+    extui   a10, a12, 0, 12
+    bne     a10, a3, .Ltdm_unlocked
+    bltui   a3, 7, .Ltdm_unlocked
+    movi    a10, g_s3_coex_grants
+    l32i    a10, a10, 12
+    bnez    a10, .Ltdm_unlocked
+    srli    a12, a12, 12
+    bgeui   a12, 2, .Ltdm_link
+    bltui   a3, 10, .Ltdm_short_wait
+    movi    a12, 1
+    j       .Ltdm_link
+.Ltdm_unlocked:
+    bltui   a3, 7, .Ltdm_bt_fixed
+    /* Long links must not use a raw FINETGT, RX or SKIP as END. */
+    movi    a10, g_xt_irq_event
+    l32i    a10, a10, 0
+    bnez    a10, .Ltdm_bt_stay
     movi    a10, 25
-    bltu    a3, a10, .Ltdm_bt_fixed         /* < 25ms interval: no room, fixed TDM */
-    bltui   a9, 2, .Ltdm_bt_sync_wait
+    bgeu    a3, a10, .Ltdm_conservative
+.Ltdm_short_wait:
+    /* A live event-tagged controller may skip connection intervals.
+     * Silence between them must not create a blind 28ms reservation. */
+    movi    a10, g_xt_irq_event
+    l32i    a10, a10, 0
+    bnez    a10, .Ltdm_bt_stay
+    /* A long BLE dwell does not make an unsynchronised link safe.
+     * Measure the fallback timeout from its latest observed IRQ. */
     movi    a10, g_s3_tdm_irq_ms
     l32i    a10, a10, 0
-    sub     a11, a10, a8                    /* IRQ strictly after this Phase 1 began? */
-    blti    a11, 1, .Ltdm_bt_sync_wait
-    sub     a2, a5, a10                     /* a2 = ms since the last RWBLE IRQ */
-    bgeui   a2, 7, .Ltdm_bt_sync_wait
-    addi    a11, a3, -15
-    sub     a11, a11, a2                    /* W = interval - 15 - dt */
-    blti    a11, 10, .Ltdm_bt_sync_wait
+    sub     a10, a5, a10
+    add     a11, a3, a3
+    addi    a11, a11, 8
+    bltu    a10, a11, .Ltdm_bt_stay
+    j       .Ltdm_bt_fixed
+.Ltdm_conservative:
+    movi    a12, 0
+.Ltdm_link:
+    bltui   a9, 2, .Ltdm_bt_stay
+    movi    a10, g_s3_tdm_irq_ms
+    l32i    a10, a10, 0
+    sub     a2, a5, a10                     /* conservative IRQ age, modulo 2^32 */
+    bgeu    a2, a3, .Ltdm_bt_sync_wait
+    sub     a11, a3, a2                     /* room until the original anchor */
+    bltu    a2, a9, .Ltdm_first_slot
+    /* A 28/36ms cap need not waste the rest of a long link. Re-sample
+     * BLE for at least 2ms and recheck the original (never shifted)
+     * deadline and live table on each additional window. */
+    bltui   a12, 2, .Ltdm_bt_sync_wait
+    movi    a10, 30
+    bltu    a2, a10, .Ltdm_bt_stay
+    bltui   a11, 10, .Ltdm_bt_stay
+.Ltdm_first_slot:
+    bltui   a12, 2, .Ltdm_normal_slot
+    /* Reserve 5ms for an early event and a tick for quantisation. */
+    addi    a11, a11, -6
+    bgez    a11, 3f
+    /* The 7ms floor loses half a millisecond. At ages 2 or 3 only the
+     * precise timestamp can distinguish a late slot from no room. */
+    bnei    a3, 7, .Ltdm_bt_stay
+    addi    a11, a11, 2
+    bltz    a11, .Ltdm_bt_stay
+    j       4f
+3:  bgeui   a11, 2, 1f
+4:  call8   _s3_short_plan
+    beqz    a10, .Ltdm_bt_stay
+    mov     a2, a10                          /* keep proposed us across call8 */
+    movi    a11, 0                           /* planning only */
+    movi    a8, s3_wifi_short_pending
+    beqz    a8, .Ltdm_bt_stay
+    callx8  a8
+    beqz    a10, .Ltdm_bt_stay
+    movi    a8, mc_wifi_rt_short_defer
+    beqz    a8, 2f
+    mov     a10, a5
+    callx8  a8
+    bnez    a10, .Ltdm_bt_stay
+2:  movi    a3, 0
+    j       .Ltdm_bt_check_slot
+1:
+.Ltdm_tagged_grant:
+    movi    a3, 0
+    mov     a2, a11
+    movi    a12, 36
+    bgeu    a12, a2, .Ltdm_bt_check_slot
+    mov     a2, a12
+    /* If the 2ms handback would obscure a predicted AP beacon,
+     * move it eight ticks earlier. At least 43ms are available, so
+     * the 28+2 split still allows a second grant before the guard. */
+    movi    a8, mc_wifi_rt_coex_hint
+    beqz    a8, .Ltdm_bt_check_slot
+    addi    a10, a5, 36
+    movi    a11, 5
+    callx8  a8
+    movi    a11, WIFI_PTI_BEACON
+    bne     a10, a11, .Ltdm_bt_check_slot
+    movi    a2, 28
+    j       .Ltdm_bt_check_slot
+.Ltdm_normal_slot:
+    beqz    a12, .Ltdm_base_margin
+    /* At a verified cadence, leave 6ms after a 1ms drain. Otherwise
+     * reserve 12ms as before. Ordinary traffic can fit a full 1M frame
+     * in 14ms. Give a predicted beacon, scan or queue a longer RX slot. */
+    bnei    a4, WIFI_PTI_DATA, .Ltdm_sync_urgent
+    movi    a12, 29
+    bgeu    a11, a12, .Ltdm_base_margin
+    movi    a12, 14
+    j       .Ltdm_sync_budget
+.Ltdm_sync_urgent:
+    movi    a12, 36
+.Ltdm_sync_budget:
+    addi    a11, a11, -7
+    blti    a11, 2, .Ltdm_bt_stay
+    min     a2, a11, a12
+    movi    a3, 1
+    j       .Ltdm_bt_check_slot
+.Ltdm_base_margin:
+    addi    a11, a11, -15
+    bltz    a11, .Ltdm_bt_stay
     movi    a12, 28
-    bge     a12, a11, 5f
-    mov     a11, a12                        /* W = min(W, 28) */
+    beqi    a4, WIFI_PTI_DATA, 4f
+    movi    a12, 36                         /* only after a recent IRQ */
+4:  bge     a12, a11, 5f
+    mov     a11, a12
 5:  mov     a2, a11
+    movi    a3, 3
+    /* On a narrow link, reserve 1ms for final drain instead of 3ms.
+     * Spend the difference on RX or a bounded operation. This also covers
+     * an idle queue at TBTT. The total deadline is unchanged at >=12ms
+     * before the next anchor. Never use drain again for early TX. */
+    bgeui   a2, 10, .Ltdm_bt_check_slot
+    addi    a2, a2, 2
+    movi    a3, 1
+.Ltdm_bt_check_slot:
     call8   s3_osi_int_disable
     call8   _s3_et_is_active
     bnez    a10, .Ltdm_et_defer             /* event still running: try again next poll */
-    movi    a10, g_s3_tdm_p0_len
-    s32i    a2, a10, 0
     movi    a14, 0
     j       .Ltdm_enter_p0
 .Ltdm_bt_sync_wait:
-    /* No fresh event end yet: stay in Phase 1 up to max(39, interval + 8) ms (slave
-     * latency, missed events), then fall back to the fixed TDM edge. */
+    /* There need not be an IRQ on each candidate (peripheral latency).
+     * Use the real FINETGT modulo the exact period, never advance it
+     * from a software tick. Do not enter the raw timeout fallback. */
+    bltui   a12, 2, .Ltdm_bt_known_raw
+    movi    a10, g_xt_irq_event
+    l32i    a10, a10, 0
+    bgez    a10, .Ltdm_bt_known_raw
+    addi    a10, a3, 1
+    slli    a10, a10, 3
+    bgeu    a2, a10, .Ltdm_expire_tag
+    movi    a10, 0x60035000
+    memw
+    l32i    a10, a10, 0
+    call8   _s3_coex_left_us
+    /* A whole-ms timer, revalidated against START0 before enable.
+     * Saturate at the existing 36ms cap. No division in the poll. */
+    movi    a11, 0
+    movi    a12, 1000
+    movi    a13, 37
+1:  bltu    a10, a12, 2f
+    sub     a10, a10, a12
+    addi    a11, a11, 1
+    bltu    a11, a13, 1b
+2:  bltui   a11, 2, .Ltdm_bt_stay
+    j       .Ltdm_tagged_grant
+.Ltdm_expire_tag:
+    movi    a10, g_s3_tdm_cadence
+    movi    a11, 0
+    s32i    a11, a10, 0
+    j       .Ltdm_bt_stay
+.Ltdm_bt_known_raw:
+    /* An isolated missing IRQ must not make us mute the following event.
+     * After a known IRQ wait two intervals plus 8ms before giving up sync.
+     * With no IRQ history use the normal BLE dwell timeout. */
+    bnez    a12, .Ltdm_bt_known_anchor      /* includes a wrapped IRQ counter */
+    movi    a10, g_s3_tdm_irq_seen
+    l32i    a10, a10, 0
+    beqz    a10, .Ltdm_bt_no_anchor
+.Ltdm_bt_known_anchor:
+    add     a10, a3, a3
+    addi    a10, a10, 8
+    bltu    a2, a10, .Ltdm_bt_stay
+    movi    a10, g_s3_tdm_cadence
+    movi    a11, 0
+    s32i    a11, a10, 0
+    movi    a10, 25
+    bltu    a3, a10, .Ltdm_short_wait
+.Ltdm_bt_no_anchor:
     addi    a10, a3, 8
     movi    a11, 39
     bgeu    a10, a11, 6f
     mov     a10, a11
 6:  bltu    a9, a10, .Ltdm_bt_stay
-    j       .Ltdm_bt_fixed_exp
+    addi    a11, a3, -15
+    movi    a10, 28
+    bgeu    a10, a11, 7f
+    mov     a11, a10
+7:  mov     a2, a11
+    movi    a3, 3
+    j       .Ltdm_bt_exp
+.Ltdm_bt_advertising:
+    /* No connection anchor. Reduce advertising dwell for a predicted
+     * beacon or active Wi-Fi demand. Every path still checks ET and LLCP. */
+    beqi    a4, WIFI_PTI_DATA, .Ltdm_bt_fixed
+    movi    a10, 25
+    movi    a11, WIFI_PTI_BEACON
+    bne     a4, a11, .Ltdm_bt_dwell
+    movi    a10, 15
+    j       .Ltdm_bt_dwell
 .Ltdm_bt_fixed:
-    /* Advertising / unknown interval: 39ms steady-state Phase 1 (67ms prime period) */
     movi    a10, 39
+.Ltdm_bt_dwell:
     bltu    a9, a10, .Ltdm_bt_stay
-.Ltdm_bt_fixed_exp:
-    movi    a10, g_s3_tdm_p0_len
-    movi    a11, 0
-    s32i    a11, a10, 0                     /* default 28ms Phase 0 */
+    movi    a2, 28
+    movi    a3, 8
     j       .Ltdm_bt_exp
 .Ltdm_bt_boost:
     /* GATT discovery boost: 160ms Phase 1 / 25ms Phase 0 */
     movi    a10, 160
     bltu    a9, a10, .Ltdm_bt_stay
-    movi    a10, g_s3_tdm_p0_len
-    movi    a11, 0
-    s32i    a11, a10, 0
+    movi    a4, WIFI_PTI_DATA
+    movi    a10, g_s3_hci_conn_valid
+    l32i    a10, a10, 0
+    beqz    a10, .Ltdm_boost_fixed
+    movi    a10, g_s3_conn_intv_ms
+    l32i    a10, a10, 0
+    bltui   a10, 7, .Ltdm_boost_fixed
+    movi    a11, g_xt_irq_event
+    l32i    a11, a11, 0
+    bnez    a11, .Ltdm_bt_decide
+    /* GATT can delay a grant, but must not carry a fixed 25ms
+     * request over an observed anchor. Keep the 6+1ms reserve. */
+    movi    a11, g_s3_tdm_irq_ms
+    l32i    a11, a11, 0
+    sub     a11, a5, a11
+    add     a12, a10, a10
+    addi    a12, a12, 8
+    bgeu    a11, a12, .Ltdm_boost_fixed
+    bgeu    a11, a10, .Ltdm_bt_stay
+    sub     a10, a10, a11
+    addi    a10, a10, -7
+    blti    a10, 2, .Ltdm_bt_stay
+    movi    a2, 25
+    min     a2, a2, a10
+    movi    a3, 1
+    j       .Ltdm_bt_check_slot
+.Ltdm_boost_fixed:
+    movi    a2, 25
+    movi    a3, 8
     j       .Ltdm_bt_exp
 .Ltdm_bt_stay:
     movi    a8, g_s3_coex_et_wait_ms
@@ -1982,6 +3098,26 @@ s3_ble_ctrl_poll:
     s32i    a9, a8, 0
     j       .Ltdm_done
 .Ltdm_bt_exp:
+    /* A long poll gap limits the normal grant, but must never count
+     * as evidence that BLE stopped. This applies to every unsynced
+     * fallback, including discovery, and survives clock rollover. */
+    movi    a10, g_s3_tdm_observed_ms
+    l32i    a10, a10, 0
+    movi    a11, g_s3_tdm_irq_ms
+    l32i    a11, a11, 0
+    beq     a10, a11, 4f
+    movi    a11, g_s3_hci_conn_valid
+    l32i    a11, a11, 0
+    beqz    a11, 4f
+    movi    a11, g_s3_conn_intv_ms
+    beqz    a11, 4f
+    l32i    a11, a11, 0
+    bltui   a11, 7, 4f
+    sub     a10, a5, a10
+    add     a11, a11, a11
+    addi    a11, a11, 8
+    bltu    a10, a11, .Ltdm_bt_stay
+4:
     /* Defer Phase 1 -> Phase 0 up to +8ms if an RWBLE ET slot is READY/STARTED/UNDER_PROCESS
      * or HW RFPLL auto-hop is busy using a dedicated wait timer (g_s3_coex_et_wait_ms), so even
      * after a long LLCP hold release/expiry (elapsed >> 39ms) we NEVER bypass _s3_et_is_active()! */
@@ -2003,12 +3139,9 @@ s3_ble_ctrl_poll:
 .Ltdm_bt_et_chk:
     sub     a11, a5, a9
     blti    a11, 8, .Ltdm_et_defer
-    /* The RWBLE event is still busy past the 8ms grace. NEVER pull PTI/WLCOEX/arbiter from
-     * under a live event: that is what left EM_ET slots stuck in STARTED (no end-of-event
-     * IRQ, link frozen until the 8s watchdog). Skip this Wi-Fi phase instead and keep
-     * re-checking every poll: Phase 0 starts as soon as the event completes. Only a slot
-     * that stays busy for 250ms (wedged; hal_ble_poll recovers it) is still forced so
-     * Wi-Fi is never starved for good. */
+    /* Keep checking until idle. A stale READY slot can hold the Wi-Fi
+     * window for at most 250ms, but a STARTED/UNDER_PROCESS slot belongs
+     * to the controller until completion or _s3_wedge_check recovery. */
     movi    a12, 250
     bgeu    a11, a12, .Ltdm_bt_force
     movi    a8, g_s3_coex_skip_pend
@@ -2022,18 +3155,67 @@ s3_ble_ctrl_poll:
     s32i    a9, a8, 0
     j       .Ltdm_et_defer
 .Ltdm_bt_force:
+    movi    a8, g_s3_hci_conn_valid
+    l32i    a9, a8, 0
+    bnez    a9, 1f
+    movi    a8, g_s3_ble_adv_active
+    l32i    a9, a8, 0
+    beqz    a9, 2f
+1:  S3_COEX_CHECK_LIVE .Ltdm_et_defer
+2:
     movi    a14, 1
+.Ltdm_enter_p0:
+    mov     a7, a14                           /* preserve forced READY flag across hal_millis */
+    /* The IRQ mask was released after the initial LLCP snapshot. An ISR
+     * could arm a hold or deliver another event before we took it again.
+     * Revalidate under the same mask as the PTI/PHY writes. */
+    movi    a8, g_s3_coex_llcp_hold_ms
+    l32i    a9, a8, 0
+    bnez    a9, .Ltdm_et_defer
+    call8   hal_millis
+    mov     a14, a7
+    bne     a10, a5, .Ltdm_et_defer         /* poll stalled during network callback */
+    movi    a8, g_xt_irq_rwble
+    l32i    a9, a8, 0
+    movi    a8, g_s3_tdm_irq_seen
+    l32i    a10, a8, 0
+    bne     a9, a10, .Ltdm_et_defer
+    /* A stale READY slot may time out. An active frequency change cannot
+     * be preempted, even after 250ms or with both BLE tasks inactive. */
+    movi    a8, 0x6000E168
+    memw
+    l32i    a9, a8, 0
+    bltz    a9, .Ltdm_et_defer
+    beqz    a14, .Ltdm_commit_p0
     movi    a8, g_s3_coex_et_forced
     l32i    a9, a8, 0
     addi    a9, a9, 1
     s32i    a9, a8, 0
-.Ltdm_enter_p0:
-    /* Enter Phase 0 atomically (Pristine Wi-Fi window — mute BLE TX via PTI=0 + WLCOEX=1!) */
+.Ltdm_commit_p0:
+    /* Ordinary grants use 2..36 ms. Preserve the 354..1000 us request
+     * for TIMER0 only after the hardware and IRQ checks. */
+    bltui   a2, 64, 9f
+    movi    a8, g_s3_short_us
+    s32i    a2, a8, 0
+    movi    a2, 1
+9:  /* A failed tune remains pending. Retry only on a fresh grant. */
+    movi    a8, g_s3_wifi_ch_pend
+    beqz    a8, 1f
+    l32i    a9, a8, 0
+    bnei    a9, 2, 1f
+    movi    a9, 1
+    s32i    a9, a8, 0
+1:  movi    a8, g_s3_tdm_p0_len
+    s32i    a2, a8, 0
+    movi    a8, g_s3_tdm_p0_grace
+    s32i    a3, a8, 0
+    mov     a3, a4                           /* keep PTI across routing writes */
+    /* Publish the new reservation atomically. Keep BLE enabled on accelerated grants. */
     movi    a8, g_s3_coex_et_wait_ms
     movi    a9, 0
     s32i    a9, a8, 0
     movi    a8, g_s3_coex_skip_pend
-    s32i    a9, a8, 0
+    s32i    a14, a8, 0                      /* only a forced grant may ignore stale READY */
     movi    a8, g_s3_coex_last_us
     s32i    a5, a8, 0
     movi    a7, 0
@@ -2059,45 +3241,71 @@ s3_ble_ctrl_poll:
     movi    a8, g_s3_coex_sw_info
     s32i    a9, a8, 0
 7:
-    movi    a4, 0x6003115C; movi a9, 0; s32i a9, a4, 0
-    movi    a4, 0x60031160;             s32i a9, a4, 0
-    movi    a4, 0x60031150
-    l32i    a9, a4, 0; movi a10, 3; or a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x600350B0
-    l32i    a9, a4, 0; movi a10, 0x20FFFFFF; and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x60035100
-    l32i    a9, a4, 0;                       and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x60035084
-    l32i    a9, a4, 0; movi a10, 2; or a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x6002600C
-    l32i    a9, a4, 0; movi a10, 2; or a9, a9, a10; s32i a9, a4, 0
+    /* First grant after start/flash establishes PTI even when the AP
+     * is still being scanned. Later grants change TIMER0 only. */
+    call8   _s3_coex_link_rx
+    mov     a10, a2
+    mov     a11, a3
+    call8   _s3_coex_grant
+    movi    a8, g_s3_tdm_p0_grace
+    l32i    a8, a8, 0
+    bnez    a8, 1f
+    movi    a8, 0x600350A8
     memw
+    l32i    a8, a8, 0
+    bltz    a8, 1f
     call8   s3_osi_int_restore
+    j       .Ltdm_revoke
+1:  call8   s3_osi_int_restore
+    /* Never service an accelerated grant whose timer failed to arm. */
+    movi    a8, g_s3_tdm_p0_grace
+    l32i    a8, a8, 0
+    bnez    a8, .Ltdm_p0_service
+    movi    a8, g_s3_coex_grants
+    l32i    a8, a8, 12
+    bnez    a8, .Ltdm_revoke
 
 .Ltdm_p0_service:
-    /* RF-2 + RF-3: Inside Phase 0 (BLE muted, Wi-Fi owns RF), apply any deferred
+    /* Observe completion before any channel change or W1C. A queued
+     * reply that has a valid ACK can release DMA within a long grant.
+     * Never add work to the time-critical first tick. */
+    movi    a8, g_s3_coex_last_us
+    l32i    a8, a8, 0
+    beq     a5, a8, 5f
+    movi    a8, s3_wifi_short_done
+    beqz    a8, 5f
+    call8   s3_osi_int_disable
+    movi    a10, 2
+    movi    a8, s3_wifi_short_done
+    callx8  a8
+    call8   s3_osi_int_restore
+5:
+    /* RF-2 + RF-3: Inside the Wi-Fi reservation, apply any deferred
      * Wi-Fi channel switch FIRST, then flush any deferred Wi-Fi TX frame! */
     movi    a4, g_s3_wifi_ch_pend
     beqz    a4, 3f
     l32i    a5, a4, 0
     beqz    a5, 3f
-    movi    a5, 0
-    s32i    a5, a4, 0
     movi    a8, hal_wifi_set_channel
     beqz    a8, 3f
     movi    a10, 1
-    movi    a4, g_s3_wifi_ch
-    beqz    a4, 4f
-    l32i    a5, a4, 0
+    movi    a9, g_s3_wifi_ch
+    beqz    a9, 4f
+    l32i    a5, a9, 0
     beqz    a5, 4f
     mov     a10, a5
 4:  callx8  a8
+    l32i    a5, a4, 0
+    bnez    a5, .Ltdm_done                   /* still waiting for RFPLL time or TXQ0 */
 3:  movi    a8, s3_wifi_flush_pending_tx
     beqz    a8, .Ltdm_done
     callx8  a8
     j       .Ltdm_done
 
 .Ltdm_bt_only:
+    movi    a4, g_s3_tdm_cadence
+    movi    a5, 0
+    s32i    a5, a4, 0
     movi    a6, g_s3_coex_phase
     l32i    a7, a6, 0
     bnez    a7, .Ltdm_done
@@ -2107,30 +3315,16 @@ s3_ble_ctrl_poll:
     s32i    a9, a4, 0
     movi    a7, 1
     s32i    a7, a6, 0
-    movi    a4, 0x60035084
-    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x6002600C
-    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x600350B0
-    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x60035100
-    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x6003115C; movi a9, -1; s32i a9, a4, 0
-    movi    a4, 0x60031160;              s32i a9, a4, 0
-    movi    a4, 0x60031150
-    l32i    a9, a4, 0; movi a10, -4; and a9, a9, a10; s32i a9, a4, 0
-    memw
+    call8   s3_coex_route_bt
     call8   s3_osi_int_restore
 
 .Ltdm_done:
+    call8   _s3_coex_idle_rx
+.Ltdm_return:
     retw.n
     .size s3_ble_ctrl_poll, .-s3_ble_ctrl_poll
 
-/* void s3_coex_force_bt(void)
- * Switch to TDM Phase 1 (BLE owns the RF) immediately, outside the poll cadence. Used right
- * before a long computation inside the VHCI callback (LESC ECDH) so a frozen TDM cannot leave
- * BLE muted in Phase 0. An in-flight Wi-Fi TXQ0 frame is aborted (as the LLCP-hold path does).
- * Granting the RF to RWBLE is safe at any time; only revoking it mid-event is not. */
+/* Only a real stop or preparation for a flash operation requires FORCE. */
     .section .text.s3_coex_force_bt, "ax", @progbits
     .align 4
     .literal_position
@@ -2141,9 +3335,27 @@ s3_coex_force_bt:
     movi    a4, g_s3_ble_running
     l32i    a4, a4, 0
     beqz    a4, 9f
+    movi    a3, 1
+    j       .Lyield_mode
+    .size s3_coex_force_bt, .-s3_coex_force_bt
+
+    .align 4
+    .globl s3_coex_yield_bt
+    .type s3_coex_yield_bt, @function
+s3_coex_yield_bt:
+    entry   sp, 32
+    movi    a3, 0
+.Lyield_mode:
     movi    a4, g_s3_coex_phase
     l32i    a5, a4, 0
-    bnez    a5, 9f                          /* already Phase 1 (or Wi-Fi off) */
+    beqz    a5, 3f
+    beqz    a3, 9f
+    movi    a4, g_s3_coex_shared
+    l32i    a5, a4, 0
+    beqz    a5, 9f
+    call8   s3_osi_int_disable
+    j       .Lyield_full
+3:
     call8   s3_osi_int_disable
     call8   hal_millis
     mov     a5, a10
@@ -2151,38 +3363,62 @@ s3_coex_force_bt:
     memw
     l32i    a12, a11, 0
     movi    a14, 0xC0000000
+    movi    a10, 0
     bnone   a12, a14, 1f
-    movi    a14, 0x3FFFFFFF
-    and     a12, a12, a14
-    s32i    a12, a11, 0
-    movi    a11, 0x60033CA4
-    movi    a12, 0x00FF07FF
-    s32i    a12, a11, 0
-    memw
-1:  movi    a4, g_s3_coex_last_us;     s32i a5, a4, 0
+    S3_COEX_ABORT_TX
+    movi    a10, 1
+1:  movi    a8, s3_wifi_short_done
+    beqz    a8, 2f
+    callx8  a8
+2:  movi    a4, g_s3_coex_last_us;     s32i a5, a4, 0
     movi    a6, 0
+    movi    a4, g_s3_tdm_cadence;      s32i a6, a4, 0
     movi    a4, g_s3_coex_et_wait_ms;  s32i a6, a4, 0
     movi    a4, g_s3_llcp_txq_wait_ms; s32i a6, a4, 0
     movi    a4, g_s3_coex_skip_pend;   s32i a6, a4, 0
     movi    a4, g_s3_coex_phase
     movi    a6, 1
     s32i    a6, a4, 0
-    movi    a4, 0x60035084
-    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x6002600C
-    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x600350B0
-    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x60035100
-    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x6003115C; movi a9, -1; s32i a9, a4, 0
-    movi    a4, 0x60031160;              s32i a9, a4, 0
-    movi    a4, 0x60031150
-    l32i    a9, a4, 0; movi a10, -4; and a9, a9, a10; s32i a9, a4, 0
-    memw
-    call8   s3_osi_int_restore
+    beqz    a3, .Lyield_timer
+.Lyield_full:
+    call8   s3_coex_route_bt
+    j       8f
+.Lyield_timer:
+    call8   _s3_coex_cancel
+8:  call8   s3_osi_int_restore
 9:  retw.n
-    .size s3_coex_force_bt, .-s3_coex_force_bt
+    .size s3_coex_yield_bt, .-s3_coex_yield_bt
+
+    .align 4
+    .type _s3_coex_cancel, @function
+_s3_coex_cancel:
+    entry   sp, 32
+    movi    a8, g_s3_coex_grants
+    l32i    a8, a8, 12
+    bnez    a8, 1f
+    movi    a8, ROM_S3_COEX_TIMER_DISABLE
+    movi    a10, 0
+    callx8  a8
+    memw
+1:  call8   _s3_et_stuck
+    beqz    a10, 2f
+    call8   _s3_rx_park
+2:  retw.n
+    .size _s3_coex_cancel, .-_s3_coex_cancel
+
+    .align 4
+    .type _s3_rx_park, @function
+_s3_rx_park:
+    entry   sp, 16
+    movi    a8, 0x6002600C
+    l32i    a9, a8, 0
+    bbci    a9, 1, 1f
+    movi    a10, -3
+    and     a9, a9, a10
+    s32i    a9, a8, 0
+    memw
+1:  retw.n
+    .size _s3_rx_park, .-_s3_rx_park
 
     .section .text.s3_ble_ctrl_send_hci, "ax", @progbits
     .align 4

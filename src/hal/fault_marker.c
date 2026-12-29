@@ -44,6 +44,14 @@ void mc_fault_marker_report(void) {
 
 bool mc_fault_marker_local_command(const u8 *line, u32 len) {
     if (mc_str_eq(line, len, "$OMMESH,FAULT")) {
+#if defined(ARCH_XTENSA) && (defined(TARGET_BOARD_HELTEC_V4) || defined(TARGET_BOARD_HELTEC_V4_R8) || \
+                             defined(TARGET_BOARD_HELTEC_V3) || defined(TARGET_BOARD_HELTEC_PAPER) || \
+                             defined(TARGET_BOARD_T3S3))
+        /* S3 RTC_CNTL_RESET_STATE_REG, RESET_CAUSE_PROCPU[5:0]. */
+        u8 why[] = "[RESET] " HEX8 "\r\n";
+        put_hex8(why + 8, *(volatile const u32 *)0x60008038u & 0x3fu);
+        hal_serial_write(why, sizeof(why) - 1);
+#endif
         if (g_fault_marker[0] == FAULT_MAGIC) report_record();
         else {
             static const u8 none[] = "[BOOT] no retained fault\r\n";

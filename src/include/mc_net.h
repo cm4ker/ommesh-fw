@@ -86,7 +86,10 @@ typedef struct {
     u8  mgmt_rx_pn[6];  /* +488: 802.11w unicast protected mgmt RX PN */
     u8  pmk_ready;      /* +494: 1 if PMK already computed for current pwd/ssid */
     u8  gtk_pn_set;     /* +495: 1 if rx_pn_gtk holds the last group packet number */
-    u8  rx_pn_gtk[6];   /* +496: group RX PN/TSC (6B LE) of the installed GTK */
+    union {             /* +496: group PN belongs to the GTK, not to an association */
+        u8 rx_pn_gtk[6]; /* STA RX PN/TSC */
+        u8 tx_pn_gtk[6]; /* AP TX PN persists across station reconnects */
+    };
     u8  eapol_cnt_set;  /* +502: 1 if eapol_rx_cnt is valid */
     u8  eapol_rx_cnt[8];/* +503: replay counter of the last authentic EAPOL-Key frame */
     u8  _pad_mid[1];    /* +511 */
@@ -377,8 +380,22 @@ u32  mc_wifi_rt_is_active(void);
 void mc_wifi_rt_get_mqtt_info(u32 out5[5]);
 u32  mc_wifi_rt_get_mqtt_broker_state(u32 idx);
 u32  mc_wifi_rt_pick_sntp_ip(u32 attempt);
+#define MC_TCP_COMP_WINDOW 512u
 void mc_wifi_rt_set_node(void *node);
+typedef u32 (*McWifiCompHandler)(const u8 *in, u32 len, u8 *out);
+void mc_wifi_rt_comp_bind(McWifiCompHandler handler);
+void mc_wifi_rt_comp_set_en(u32 en);
+u32  mc_wifi_rt_comp_send(const u8 *frame, u32 len);
+void mc_wifi_rt_comp_push(const u8 *frame, u32 len);
 u32  mc_wifi_rt_is_awake(void);
+#if defined(ARCH_XTENSA)
+u32  mc_wifi_rt_coex_rx(void);
+/* For sub-ms grants only, return the latest age at the final PLCP0 check
+ * in launch_us when supplied. Zero PLCP means no launch. */
+u32  mc_wifi_rt_short_rate(const u8 *frame, u32 len, u32 saved, u32 budget_us, u32 *launch_us);
+u32  mc_wifi_rt_short_defer(u32 now_ms);
+u32  mc_wifi_rt_coex_hint(u32 now_ms, u32 lookahead_ms);
+#endif
 u32  mc_wifi_rt_fwfetch_progress(u32 *out_done, u32 *out_total);
 void mc_wifi_rt_wake_now(void);
 void mc_wifi_rt_set_ps(u32 en, u32 now_ms);

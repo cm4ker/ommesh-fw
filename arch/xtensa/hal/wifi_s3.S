@@ -74,6 +74,12 @@
     .weak hal_cpu_set_pll160
     .weak g_s3_ble_running
     .weak g_s3_coex_phase
+    .weak s3_coex_wifi_allowed
+    .weak s3_coex_wifi_lock
+    .weak g_s3_tdm_p0_len
+    .weak g_xt_irq_event
+    .weak g_s3_short_us
+    .weak s3_coex_route_bt
     .weak g_esp_sim_flash_ptr
 
 /* --- Static DMA Descriptor Ring & Buffers in DRAM (.bss) --- */
@@ -107,6 +113,10 @@ g_s3_phy_up:
     .space 4
 g_s3_trace:
     .space 24
+    /* Last four bytes before the PHY alignment boundary. TXQ0 only. */
+    .globl g_s3_tx_cw
+g_s3_tx_cw:
+    .space 4                        /* byte 0 CW, byte 1 ACK expected (solo) */
     .align 16
 g_s3_phy_param:
     .space 768
@@ -114,26 +124,29 @@ g_s3_phy_param:
 g_s3_tx_pend_buf:
     .space (S3_TX_PEND_CNT * S3_TX_PEND_STRIDE)
 g_s3_tx_pend_len:
-    .space (S3_TX_PEND_CNT * 4)     /* u32[] packed (rate[4:0]<<16)|len[15:0] of deferred Wi-Fi TX slots */
+    .space (S3_TX_PEND_CNT * 4)     /* bit31 late TX in flight, 29:24 retries, 20:16 rate, 15:0 length */
 g_s3_tx_pend_head:
     .space 4
 g_s3_tx_pend_tail:
     .space 4
+    .globl g_s3_wifi_queue_stats
+g_s3_wifi_queue_stats:              /* $OMMESH,COEX: depth, enqueues and full drops */
 g_s3_tx_pend_cnt:
     .space 4
+    .space 8                        /* cumulative since boot, including Wi-Fi restarts */
     .globl g_s3_wifi_ch_pend
 g_s3_wifi_ch_pend:
-    .space 4                        /* 1 = deferred channel switch awaiting TDM Phase 0 */
+    .space 4                        /* 1 = pending, 2 = lock attempts spent in this grant */
+    .globl g_s3_rf_asleep
 g_s3_rf_asleep:
     .space 4                        /* 1 = RF/WMAC clocks gated by hal_wifi_rf_sleep */
+    .globl g_s3_wifi_rx_quiesced
 g_s3_wifi_rx_quiesced:
     .space 4                        /* 1 = WMAC RX paused by s3_wifi_quiesce_rf */
 g_s3_wifi_rec_pend:
     .space 4                        /* 1 = deferred hal_wifi_recover awaiting Phase 0 */
 g_s3_tx_stall:
-    .space 4                        /* consecutive Wi-Fi-only TXQ0 stall counter */
-g_s3_tx_fail_cnt:
-    .space 4                        /* observed TXQ0 timeout/collision count */
+    .space 4                        /* solo launch time on the WDEV clock (us) */
 g_s3_bssid_set:
     .space 4                        /* 1 = g_s3_bssid holds active AP BSSID */
 g_s3_mac:
@@ -423,13 +436,32 @@ _s3_mac_resume:
     retw.n
     .size _s3_mac_resume, .-_s3_mac_resume
 
+    /* Init, recovery and shutdown discard pending DMA state together.
+     * Retain the cumulative queue statistics across reconnects. */
+    .section .text._s3_wifi_reset_fifo, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_wifi_reset_fifo, @function
+_s3_wifi_reset_fifo:
+    entry   sp, 16
+    movi    a5, 0
+    .irp item, g_s3_tx_pend_head, g_s3_tx_pend_tail, g_s3_tx_pend_cnt, g_s3_wifi_rx_quiesced, g_s3_wifi_rec_pend, g_s3_tx_stall, g_s3_tx_cw
+    movi    a4, \item
+    s32i    a5, a4, 0
+    .endr
+    retw.n
+    .size _s3_wifi_reset_fifo, .-_s3_wifi_reset_fifo
+
     .section .text._s3_txq0_abort, "ax", @progbits
     .align 4
     .literal_position
     .type _s3_txq0_abort, @function
 _s3_txq0_abort:
-    /* lmacDisableTransmit(0): force CCA busy, wait 16us, disarm TXQ0, restore CCA, clr state */
     entry   sp, 32
+    movi    a4, g_s3_tx_cw
+    movi    a5, 0
+    s8i     a5, a4, 1
+    /* lmacDisableTransmit(0): force CCA busy, wait 16us, disarm TXQ0, restore CCA, clr state */
     movi    a4, 0x60033C50
     movi    a5, 0xC0000000
     memw
@@ -628,7 +660,7 @@ hal_wifi_set_bssid:
     .size hal_wifi_set_bssid, .-hal_wifi_set_bssid
 
 /* ============================================================================
- * void s3_set_chan_freq_sw_start(u32 lut_idx)
+ * u32 s3_set_chan_freq_sw_start(u32 lut_idx, u32 attempts) -> locked
  *   HW-coex-safe RFPLL channel switch using the 85-channel hardware LUT
  *   (lut_idx = freq_mhz - 2400 = 5*ch + 7 for Wi-Fi ch 1..13).
  *   Updates 0x6000E150[27:20] (Wi-Fi HW auto-hop target) and pulses
@@ -643,6 +675,7 @@ s3_set_chan_freq_sw_start:
     /* a2 = lut_idx (0..84) */
     entry   sp, 32
     extui   a2, a2, 0, 8
+    mov     a4, a3                          /* one or three bounded attempts */
     rsil    a3, 3                           /* save PS.INTLEVEL & mask BLE ISR */
     movi    a5, 0x6000E0C4
     movi    a6, 0x6000E168                  /* bit 31 = HW freq-set busy */
@@ -678,18 +711,20 @@ s3_set_chan_freq_sw_start:
     memw
     s32i    a8, a5, 0
 
-    movi    a4, 3                           /* up to 3 lock attempts */
 .Ls3sw_try:
     /* wait_freq_set_busy (timeout 1000us) */
     memw
     l32i    a11, a7, 0
     movi    a12, 1000
+    movi    a13, 65536                     /* independent bound if COEX clock stalls */
 1:  memw
     l32i    a9, a6, 0
     bgez    a9, 2f
     memw
     l32i    a9, a7, 0
     sub     a9, a9, a11
+    addi    a13, a13, -1
+    beqz    a13, .Ls3sw_fail
     bgeu    a12, a9, 1b
     /* Timeout: pulse phy_freq_module_resetn (0x6000E130 bit 17) */
     movi    a9, 0x6000E130
@@ -718,23 +753,32 @@ s3_set_chan_freq_sw_start:
     memw
     l32i    a11, a7, 0
     movi    a12, 1000
+    movi    a13, 65536                     /* independent bound if COEX clock stalls */
 3:  memw
     l32i    a9, a6, 0
     bgez    a9, 4f
     memw
     l32i    a9, a7, 0
     sub     a9, a9, a11
+    addi    a13, a13, -1
+    beqz    a13, .Ls3sw_fail
     bgeu    a12, a9, 3b
+    j       .Ls3sw_retry                    /* still busy, ignore any stale index */
 4:
     /* Verify locked channel index in 0x6000E170[23:17] */
     movi    a9, 0x6000E170
     memw
     l32i    a8, a9, 0
     extui   a8, a8, 17, 7
-    beq     a2, a8, .Ls3sw_done
+    beq     a2, a8, .Ls3sw_locked
+.Ls3sw_retry:
     addi    a4, a4, -1
     bnez    a4, .Ls3sw_try
-
+.Ls3sw_fail:
+    movi    a2, 0
+    j       .Ls3sw_done
+.Ls3sw_locked:
+    movi    a2, 1
 .Ls3sw_done:
     /* Restore ONLY PS.INTLEVEL (bits 3:0) */
     extui   a3, a3, 0, 4
@@ -786,18 +830,51 @@ hal_wifi_set_channel:
     l32i    a4, a4, 0
     beqz    a4, .Ls3c_sw_i2c
 
+    movi    a7, 0                           /* optional unlock callback */
+    movi    a2, 3                           /* normal lock attempt count */
     movi    a4, g_s3_coex_phase
     beqz    a4, .Ls3c_hw_lut
     l32i    a4, a4, 0
-    beqz    a4, .Ls3c_hw_lut
+    bnez    a4, .Ls3c_defer
+    /* FIFO drain and direct TX may both retry the requested channel in
+     * the same tick. Only a new Wi-Fi grant resets an exhausted budget. */
+    movi    a4, g_s3_wifi_ch_pend
+    l32i    a4, a4, 0
+    bnei    a4, 2, 1f
+    retw.n
+1:  /* A scan or recovery can request a new frequency while the previous
+     * frame is still on air. Keep the requested channel pending until an
+     * idle TXQ0 and enough time for the RFPLL waits plus margin. */
+    movi    a4, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP0)
+    memw
+    l32i    a5, a4, 0
+    movi    a6, 0xC0000000
+    bany    a5, a6, .Ls3c_defer
+    movi    a8, s3_coex_wifi_lock
+    beqz    a8, .Ls3c_hw_lut
+    /* A deliberately short grant can fit one attempt (two 1ms polls
+     * plus 2ms margin). Never start a full retry loop in that grant,
+     * or convert the tail of a normal grant into a short one. */
+    movi    a10, 8
+    movi    a4, g_s3_tdm_p0_len
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bgeui   a4, 8, 1f
+    movi    a2, 1
+    movi    a10, 4
+1:  callx8  a8
+    mov     a7, a10
+    bnez    a10, .Ls3c_hw_lut
+.Ls3c_defer:
     movi    a4, g_s3_wifi_ch_pend
     movi    a5, 1
     s32i    a5, a4, 0
     retw.n
 
 .Ls3c_hw_lut:
+    /* Keep FIFO and direct TX blocked until the LUT lock is confirmed. */
     movi    a4, g_s3_wifi_ch_pend
-    movi    a5, 0
+    movi    a5, 2
     s32i    a5, a4, 0
 
     /* ram_disable_wifi_agc while switching Wi-Fi channel */
@@ -811,7 +888,15 @@ hal_wifi_set_channel:
     slli    a10, a3, 2
     add     a10, a10, a3
     addi    a10, a10, 7
+    mov     a11, a2
     call8   s3_set_chan_freq_sw_start
+    mov     a2, a10
+    beqz    a7, 1f
+    callx8  a7
+1:  beqz    a2, .Ls3c_agc_restore
+    movi    a4, g_s3_wifi_ch_pend
+    movi    a5, 0
+    s32i    a5, a4, 0
     j       .Ls3c_set_bb
 
 .Ls3c_sw_i2c:
@@ -945,6 +1030,7 @@ hal_wifi_set_channel:
     movi    a10, 0
     call8   _s3_force_txrx_off
 
+.Ls3c_agc_restore:
     /* ram_enable_wifi_agc (s3/phy_reg.o): 6001C080&=~1, 6001C01C[23:16]=0x20, 6001C034|=0x80 */
     movi    a4, 0x6001C080; l32i a8, a4, 0; movi a9, -2; and a8, a8, a9; s32i a8, a4, 0
     movi    a4, 0x6001C01C; l32i a8, a4, 0; movi a9, 0xFF00FFFF; and a8, a8, a9
@@ -959,6 +1045,9 @@ hal_wifi_set_channel:
 .Ls3c_res:
     call8   _s3_mac_resume
 .Ls3c_chkq:
+    movi    a4, g_s3_wifi_ch_pend
+    l32i    a8, a4, 0
+    bnez    a8, 1f
     /* If WMAC RX was quiesced for BLE RFPLL calibration, re-enable it on Phase 0 restore */
     movi    a4, g_s3_wifi_rx_quiesced
     l32i    a8, a4, 0
@@ -1455,13 +1544,9 @@ hal_s3_phy_bringup:
     .type _s3_wifi_wmac_init, @function
 _s3_wifi_wmac_init:
     entry   sp, 32
-    /* RF-2: Only touch coex arbiter/PHY route if BLE is NOT holding Phase 1!
-     * When BLE is in Phase 1, TDM will transition cleanly to Phase 0 next tick. */
+    /* The BLE scheduler owns all three slots in both phases. Recovering
+     * the WMAC during a grant must not silently cancel the timer. */
     movi    a4, g_s3_ble_running
-    beqz    a4, .Ls3i_arb
-    l32i    a5, a4, 0
-    beqz    a5, .Ls3i_arb
-    movi    a4, g_s3_coex_phase
     beqz    a4, .Ls3i_arb
     l32i    a5, a4, 0
     bnez    a5, .Ls3i_arb_skip
@@ -1670,14 +1755,8 @@ hal_wifi_init:
     /* Clear deferred coex TX queue, sleep/recovery state & cache MAC0 */
     movi    a5, 0
     movi    a4, g_s3_wifi_ch_pend;      s32i a5, a4, 0
-    movi    a4, g_s3_tx_pend_head;      s32i a5, a4, 0
-    movi    a4, g_s3_tx_pend_tail;      s32i a5, a4, 0
-    movi    a4, g_s3_tx_pend_cnt;       s32i a5, a4, 0
+    call8   _s3_wifi_reset_fifo
     movi    a4, g_s3_rf_asleep;         s32i a5, a4, 0
-    movi    a4, g_s3_wifi_rx_quiesced;  s32i a5, a4, 0
-    movi    a4, g_s3_wifi_rec_pend;     s32i a5, a4, 0
-    movi    a4, g_s3_tx_stall;          s32i a5, a4, 0
-    movi    a4, g_s3_tx_fail_cnt;       s32i a5, a4, 0
     movi    a4, g_s3_bssid_set;         s32i a5, a4, 0
     movi    a4, g_s3_tx_rate;           s32i a5, a4, 0
     movi    a4, g_s3_last_rssi;         s32i a5, a4, 0
@@ -1759,6 +1838,30 @@ hal_wifi_poll_rx:
     s32i    a5, a4, 0
     call8   hal_wifi_recover
 .Ls3r_qok:
+    /* Don't spin behind a slow PHY. Even an otherwise idle station
+     * polls RX. Abort a stuck solo TX only, leaving the FIFO and RX
+     * ring intact. No busy waits for calibration or acknowledgement. */
+    movi    a4, g_s3_ble_running
+    beqz    a4, 2f
+    l32i    a4, a4, 0
+    bnez    a4, 3f
+2:  movi    a4, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP0)
+    memw
+    l32i    a5, a4, 0
+    srli    a5, a5, 30
+    bnez    a5, 4f
+    call8   _s3_solo_finish
+    bnei    a10, 4, 3f
+4:  /* PLCP0 idle with a missing completion is also a stalled TX. */
+    movi    a4, 0x60035000
+    l32i    a5, a4, 0
+    movi    a4, g_s3_tx_stall
+    l32i    a4, a4, 0
+    sub     a5, a5, a4
+    movi    a4, 100000
+    bltu    a5, a4, 3f
+    call8   _s3_txq0_abort
+3:
     /* RF-3: opportunistically drain deferred TX frame if in Wi-Fi window */
     movi    a4, g_s3_tx_pend_cnt; l32i a4, a4, 0
     beqz    a4, 1f
@@ -1891,17 +1994,282 @@ hal_wifi_poll_rx:
     .size hal_wifi_poll_rx, .-hal_wifi_poll_rx
 
 /* ============================================================================
- * Internal TXQ0 hardware transmit, 2-slot TDM deferred TX queue & hal_wifi_tx_raw
+ * Internal TXQ0 hardware transmit, TDM deferred TX queue & hal_wifi_tx_raw
  * ============================================================================ */
+    /* Return a nonzero PLCP code for the head of a one-tick FIFO grant.
+     * The saved rate is never overwritten. Only a connected STA in
+     * automatic mode can choose a faster supported data rate. */
+    .weak mc_wifi_rt_short_rate
+    .section .text.s3_wifi_short_pending, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl s3_wifi_short_pending
+    .type s3_wifi_short_pending, @function
+s3_wifi_short_pending:
+    entry   sp, 32
+    mov     a14, a3                         /* optional latest launch age */
+    mov     a13, a2                         /* exact TIMER0 budget in us */
+    movi    a2, 0
+    .irp flag, g_s3_wifi_ch_pend, g_s3_wifi_rec_pend, g_s3_rf_asleep, g_s3_wifi_rx_quiesced
+    movi    a4, \flag
+    l32i    a4, a4, 0
+    bnez    a4, 1f
+    .endr
+    movi    a4, g_s3_tx_pend_cnt
+    l32i    a4, a4, 0
+    addi    a4, a4, -1
+    bgeui   a4, S3_TX_PEND_CNT, 1f
+    movi    a4, g_s3_tx_pend_tail
+    l32i    a4, a4, 0
+    bgeui   a4, S3_TX_PEND_CNT, 1f
+    movi    a5, g_s3_tx_pend_len
+    addx4   a5, a4, a5
+    l32i    a5, a5, 0
+    extui   a11, a5, 0, 16
+    bltui   a11, 5, 1f
+    bltz    a5, 1f
+    extui   a12, a5, 16, 5
+    movi    a6, 1000
+    bne     a13, a6, 2f
+    movi    a6, 11
+    bne     a12, a6, 2f
+    movi    a6, 128
+    bltu    a6, a11, 2f
+    mov     a2, a12                         /* original short 6M grant */
+    retw.n
+2:  movi    a8, mc_wifi_rt_short_rate
+    beqz    a8, 1f
+    movi    a6, S3_TX_PEND_STRIDE
+    mull    a6, a4, a6
+    movi    a10, g_s3_tx_pend_buf
+    add     a10, a10, a6
+    callx8  a8
+    mov     a2, a10
+1:  retw.n
+    .size s3_wifi_short_pending, .-s3_wifi_short_pending
+
+/* Non-AMPDU TXQ0. CA8[0] collision, CA8[16] TX timeout. Only CB0[0]
+ * validates PMD[15:12] (0 success, 5 ACK timeout). PLCP0 may clear
+ * milliseconds earlier, while PMD still describes the previous MPDU.
+ * Return 0 success, 1 collision, 2 no ACK, 3 other error, 4 pending. */
+    .section .text.s3_wifi_tx_result, "ax", @progbits
+    .align 4
+    .literal_position
+    .type s3_wifi_tx_result, @function
+s3_wifi_tx_result:
+    entry   sp, 16
+    movi    a4, 0x60033CA8
+    memw
+    l32i    a4, a4, 0
+    bbsi    a4, 16, .Ls3tx_error
+    bbsi    a4, 0, .Ls3tx_collision
+    movi    a4, 0x60033CB0
+    l32i    a4, a4, 0
+    movi    a2, 4
+    bbci    a4, 0, .Ls3tx_ret
+    movi    a4, 0x60034320
+    memw
+    l32i    a4, a4, 0
+    extui   a2, a4, 12, 4
+    beqz    a2, .Ls3tx_ret
+    beqi    a2, 5, .Ls3tx_noack
+    beqi    a2, 1, 1f
+    bnei    a2, 4, .Ls3tx_error
+1:  extui   a4, a4, 0, 8
+    beqz    a4, .Ls3tx_error
+    beqi    a4, 1, .Ls3tx_collision
+    addi    a5, a4, -3
+    bltui   a5, 3, .Ls3tx_collision
+    beqi    a2, 1, .Ls3tx_error
+    movi    a5, 192
+    beq     a4, a5, .Ls3tx_error
+.Ls3tx_noack:
+    movi    a2, 2
+    retw.n
+.Ls3tx_error:
+    movi    a2, 3
+    retw.n
+.Ls3tx_collision:
+    movi    a2, 1
+.Ls3tx_ret:
+    retw.n
+    .size s3_wifi_tx_result, .-s3_wifi_tx_result
+
+/* Call only after PLCP0 goes idle. Keep the solo DMA buffer and W1C
+ * status owned until the result is final. Consume each unicast once,
+ * including the last frame before sleep. Return 4 while still owned. */
+    .section .text._s3_solo_finish, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_solo_finish, @function
+_s3_solo_finish:
+    entry   sp, 32
+    movi    a4, g_s3_tx_cw
+    l8ui    a5, a4, 1
+    movi    a2, 3
+    beqz    a5, .Ls3sf_ret
+    /* A BLE start hands recovery to TIMER0. Do not retain a stale
+     * solo ACK owner after the radio has switched modes. */
+    movi    a5, g_s3_ble_running
+    beqz    a5, 1f
+    l32i    a5, a5, 0
+    bnez    a5, .Ls3sf_consume
+1:
+    call8   s3_wifi_tx_result
+    mov     a2, a10
+    beqi    a2, 4, .Ls3sf_ret
+.Ls3sf_consume:
+    movi    a5, 0
+    s8i     a5, a4, 1
+    beqi    a2, 3, .Ls3sf_ret
+    movi    a5, 15
+    beqz    a2, .Ls3sf_cw
+    l8ui    a5, a4, 0
+    add     a5, a5, a5
+    addi    a5, a5, 1                      /* byte store saturates 255 -> 255 */
+.Ls3sf_cw:
+    s8i     a5, a4, 0
+    /* One retry for a confirmed ACK timeout on an uplink data MPDU.
+     * Reuse the exact DMA bytes, sequence, PN and rate. No Null,
+     * management, group, unknown outcome or coex retransmission. */
+    bnei    a2, 2, .Ls3sf_ret
+    movi    a5, 0x60034320
+    l32i    a5, a5, 0
+    extui   a5, a5, 12, 4
+    bnei    a5, 5, .Ls3sf_ret
+    movi    a10, g_s3_tx_buf
+    l8ui    a5, a10, 0
+    bnei    a5, 8, .Ls3sf_ret
+    l8ui    a5, a10, 1
+    bbci    a5, 0, .Ls3sf_ret
+    bbsi    a5, 3, .Ls3sf_ret
+    movi    a6, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP1)
+    l32i    a6, a6, 0
+    extui   a11, a6, 0, 12
+    addi    a11, a11, -4
+    movi    a7, 1556
+    bltu    a7, a11, .Ls3sf_ret
+    movi    a7, 24
+    bltu    a11, a7, .Ls3sf_ret
+    addi    a5, a5, 8
+    s8i     a5, a10, 1
+    extui   a12, a6, 12, 5
+    movi    a13, 0
+    call8   _s3_wifi_tx_hw_now
+    bnez    a10, .Ls3sf_ret
+    movi    a2, 4
+.Ls3sf_ret:
+    retw.n
+    .size _s3_solo_finish, .-_s3_solo_finish
+
     .section .text._s3_wifi_tx_hw_now, "ax", @progbits
     .align 4
     .literal_position
     .type _s3_wifi_tx_hw_now, @function
 _s3_wifi_tx_hw_now:
-    /* a2 = const u8 *frame, a3 = u32 len, a4 = u32 tx_rate (caller checked wifi_up, len<=1556, TXQ0 idle) */
-    entry   sp, 16
+    /* a2=frame, a3=len, a4=saved rate, a5=1 only for aligned FIFO head. */
+    entry   sp, 48
+    movi    a8, 0
+    s32i    a8, sp, 4                        /* late FIFO metadata, if pinned */
+    movi    a8, s3_coex_wifi_allowed
+    beqz    a8, .Ls3t_start
+    beqz    a5, 2f
+    movi    a7, g_s3_tdm_p0_len
+    beqz    a7, 2f
+    l32i    a6, a7, 0
+    movi    a7, g_s3_ble_running
+    beqz    a7, 2f
+    l32i    a7, a7, 0
+    beqz    a7, 2f
+    beqi    a6, 1, .Ls3t_late
+    /* A completed BLE event admits one AP-supported unicast
+     * attempt. Retain the FIFO head for the TX result at handback.
+     * First try fits 1548 B at 24M, retry at 12M when advertised.
+     * Reserve 2ms in either case. The lock still checks IRQ,
+     * active ET and the full 5ms guard immediately before launch. */
+    movi    a7, g_xt_irq_event
+    beqz    a7, 2f
+    l32i    a7, a7, 0
+    bgez    a7, 2f
+    movi    a7, mc_wifi_rt_short_rate
+    beqz    a7, 2f
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    l8ui    a13, a2, 1
+    extui   a13, a13, 3, 1
+    movi    a14, 1800
+    movi    a8, 1100
+    movnez  a8, a14, a13
+    mov     a13, a8
+    movi    a14, 0
+    callx8  a7
+    movi    a8, s3_coex_wifi_allowed
+    beqz    a10, 2f
+    mov     a4, a10
+    movi    a10, -1
+    s32i    a10, sp, 8                       /* no sub-ms launch constraint */
+    j       .Ls3t_pin
+.Ls3t_late:
+    /* Re-evaluate the exact head after the handover, outside the
+     * interrupt mask. No direct send can borrow this reservation. */
+    movi    a7, g_s3_short_us
+    beqz    a7, .Ls3t_refuse
+    l32i    a10, a7, 0
+.Ls3t_pin:
+    movi    a7, g_s3_tx_pend_tail
+    l32i    a7, a7, 0
+    bgeui   a7, S3_TX_PEND_CNT, .Ls3t_refuse
+    movi    a8, g_s3_tx_pend_len
+    addx4   a7, a7, a8
+    s32i    a7, sp, 4
+    bgez    a10, 4f
+    movi    a10, 2
+    j       .Ls3t_locked
+4:  movi    a11, -1                       /* 1ms path has its own 64us launch check */
+    s32i    a11, sp, 8
+    addi    a11, sp, 8
+    call8   s3_wifi_short_pending
+    beqz    a10, .Ls3t_refuse
+    mov     a4, a10
+    movi    a10, 1
+.Ls3t_locked:
+    s32i    a10, sp, 0
+    j       .Ls3t_start
+2:  srli    a10, a3, 7                      /* normal DSSS airtime */
+    movi    a7, 0x0B
+    bne     a4, a7, 1f
+    srli    a10, a3, 9                      /* normal 6M OFDM airtime */
+1:  addi    a10, a10, 2
+3:
+    s32i    a10, sp, 0                      /* preserve airtime across copy */
+    callx8  a8
+    bnez    a10, .Ls3t_start
+.Ls3t_refuse:
+    movi    a2, -1                          /* caller retains the frame */
+    retw.n
+.Ls3t_start:
+    /* Only the pinned head survives until handback. It is aligned,
+     * in DMA-capable internal RAM and has room for the four FCS bytes. */
+    l32i    a8, sp, 4
+    mov     a10, a2
+    bnez    a8, .Ls3t_fcs
     movi    a10, g_s3_tx_buf
+    beq     a10, a2, .Ls3t_fcs              /* solo retry already in DMA RAM */
+    mov     a8, a5
     movi    a5, 0
+    beqz    a8, .Ls3t_cp
+    /* Both FIFO and DMA buffer have 16-byte alignment. No reads
+     * beyond the MPDU. Direct callers may supply unaligned pointers. */
+    addi    a8, a3, -3
+.Ls3t_words:
+    bgeu    a5, a8, .Ls3t_cp
+    add     a6, a2, a5
+    l32i    a7, a6, 0
+    add     a6, a10, a5
+    s32i    a7, a6, 0
+    addi    a5, a5, 4
+    j       .Ls3t_words
 .Ls3t_cp:
     bgeu    a5, a3, .Ls3t_fcs
     add     a6, a2, a5; l8ui a7, a6, 0
@@ -1917,6 +2285,18 @@ _s3_wifi_tx_hw_now:
     s8i     a7, a6, 2
     s8i     a7, a6, 3
 
+    /* Keep the copy interruptible. The deadline or the radio owner can
+     * change while copying, so commit only after an atomic final check. */
+    movi    a8, s3_coex_wifi_lock
+    beqz    a8, 1f
+    l32i    a10, sp, 0
+    callx8  a8
+    beqz    a10, .Ls3t_refuse
+    mov     a8, a10
+1:  s32i    a8, sp, 0
+    l32i    a7, sp, 4
+    movi    a10, g_s3_tx_buf
+    movnez  a10, a2, a7
     /* DMA descriptor MUST carry len+4 in BOTH len[23:12] and size[11:0] matching PLCP1! */
     addi    a6, a3, 4                       /* a6 = total MPDU len including 4-byte FCS */
     movi    a5, g_s3_tx_desc
@@ -1927,25 +2307,102 @@ _s3_wifi_tx_hw_now:
     movi    a8, 0; s32i a8, a5, 8
     memw
 
-    /* Record any hardware TXQ0 timeout/collision before clearing status registers */
-    movi    a8, 0x60033CA8; memw; l32i a7, a8, 0
-    bbsi    a7, 16, .Ls3t_rec_fail
-    movi    a8, 0x60033CB0; memw; l32i a7, a8, 0
-    bbci    a7, 0, .Ls3t_clr_st
-.Ls3t_rec_fail:
-    movi    a8, g_s3_tx_fail_cnt; l32i a7, a8, 0; addi a7, a7, 1; s32i a7, a8, 0
-.Ls3t_clr_st:
-    /* Clear previous TXQ0 state & program EDCA/PTI/CTRL2/HTSIG/PLCP1/PLCP2/DUR */
+    movi    a8, g_s3_tx_cw
+    l8ui    a9, a8, 0
+    movi    a11, 15
+    movnez  a11, a9, a9
+    movi    a9, g_s3_ble_running
+    beqz    a9, .Ls3t_solo
+    l32i    a9, a9, 0
+    beqz    a9, .Ls3t_solo
+    /* TIMER0 owns the grant. Use the same MPDU PTI and legacy PHY
+     * fields as lmacTxFrame, without expanding CW across BLE events. */
+    movi    a11, 15
+    movi    a9, 0
+    s8i     a9, a8, 1
+    mov     a14, a4
+    j       .Ls3t_event
+.Ls3t_solo:
+    mov     a14, a4                         /* solo legacy PHY rate for CTRL2/HTSIG */
+    s8i     a11, a8, 0
+    l8ui    a9, a2, 4
+    extui   a9, a9, 0, 1
+    movi    a10, 1
+    sub     a10, a10, a9
+    s8i     a10, a8, 1
+    movi    a8, 0x60035000
+    l32i    a10, a8, 0
+    movi    a8, g_s3_tx_stall
+    s32i    a10, a8, 0
+.Ls3t_event:
+    /* libnet80211 output event -> coex_pti_tab. Management defaults
+     * to 1, beacons 14, null 10. Only read QoS Control if present. */
+    movi    a12, 1
+    l8ui    a9, a2, 0
+    movi    a8, 0x80
+    bne     a9, a8, 1f
+    movi    a12, 14
+    j       .Ls3t_pti
+1:  extui   a8, a9, 2, 2
+    bnei    a8, 2, .Ls3t_pti
+    movi    a12, 10
+    bbsi    a9, 6, .Ls3t_pti
+    movi    a12, 4
+    bbci    a9, 7, .Ls3t_pti
+    movi    a8, 26
+    l8ui    a9, a2, 1
+    extui   a9, a9, 0, 2
+    bnei    a9, 3, 1f
+    movi    a8, 32
+1:  bltu    a3, a8, .Ls3t_pti
+    add     a9, a2, a8
+    addi    a9, a9, -2
+    l8ui    a9, a9, 0
+    extui   a9, a9, 0, 3
+    slli    a9, a9, 2
+    movi    a12, 0x44332112                /* UP 0/3 BE, 1/2 BK, 4/5 VI, 6/7 VO */
+    ssr     a9
+    srl     a12, a12
+    extui   a12, a12, 0, 4
+.Ls3t_pti:
+    movi    a13, 0x11110
+    mull    a13, a12, a13
+    movi    a8, 0x100000
+    or      a13, a13, a8
+    /* libpp clips the request PTI at 10 but retains beacon PTI 14
+     * in PLCP2. ROM rev0 alone has no EDCA clamp. */
+    movi    a8, 10
+    minu    a12, a12, a8
+.Ls3t_random:
+    movi    a8, 0x6003507C
+    memw
+    l32i    a9, a8, 0
+    and     a11, a11, a9
+.Ls3t_slots:
     movi    a8, 0x60033CA4; movi a7, 0x00FF07FF; s32i a7, a8, 0
     movi    a8, 0x60033CAC; movi a7, 0xF; s32i a7, a8, 0
-    movi    a8, 0x60033D04; movi a7, 0x8200F0FF; s32i a7, a8, 0
+    slli    a7, a12, 28
+    movi    a9, 0x020000FF
+    or      a7, a7, a9
+    slli    a11, a11, 12
+    or      a7, a7, a11
+    movi    a8, 0x60033D04
+    s32i    a7, a8, 0
     movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_CTRL2)
     l32i    a7, a8, 0
     movi    a9, 0xC03FC000; and a7, a7, a9
-    movi    a9, 0x00400020; or a7, a7, a9   /* antenna bit 5 | non-AMPDU bit 22 | rate=0 (1Mbps) */
+    movi    a9, 0x00400020; or a7, a7, a9   /* antenna bit 5 | non-AMPDU bit 22 */
+    mov     a9, a14
+    bltui   a9, 8, 1f
+    movi    a9, 11                          /* legacy OFDM uses 6 Mbps */
+1:  slli    a9, a9, 6
+    or      a7, a7, a9
     s32i    a7, a8, 0
     movi    a8, 0x60034310                  /* TXQ0 HTSIG (non-AMPDU): bit 22 | (len+4) */
     movi    a9, 0x00400000; or a7, a6, a9
+    extui   a9, a14, 0, 3
+    slli    a9, a9, 28
+    or      a7, a7, a9
     s32i    a7, a8, 0
     movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP1)
     extui   a7, a6, 0, 12                   /* len = frame_len + 4 */
@@ -1954,14 +2411,10 @@ _s3_wifi_tx_hw_now:
     or      a7, a7, a9                      /* bits[16:12] = PHY rate (0x00=1M, 0x0B=6M) */
     s32i    a7, a8, 0
     movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP2)
-    movi    a7, 0x00888880                  /* TX PTI fields */
-    s32i    a7, a8, 0
-    /* DUR from frame[2..3] (default 0x013A if 0) */
+    s32i    a13, a8, 0
+    /* Preserve Duration, including zero on non-reserving frames. */
     l8ui    a7, a2, 2
     l8ui    a9, a2, 3; slli a9, a9, 8; or a7, a7, a9
-    bnez    a7, .Ls3t_dur
-    movi    a7, 0x013A
-.Ls3t_dur:
     slli    a9, a7, 16; or a7, a7, a9
     movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_DUR)
     s32i    a7, a8, 0
@@ -1976,22 +2429,139 @@ _s3_wifi_tx_hw_now:
 .Ls3t_mcast:
     or      a6, a6, a7
     movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP0)
-    s32i    a6, a8, 0
-    memw
     movi    a7, 0xC0000000
-    or      a6, a6, a7
-    s32i    a6, a8, 0
+    or      a7, a6, a7
+    /* Charge real elapsed time through all descriptor and register
+     * preparation. Both writes below are still under the lock. */
+    l32i    a9, sp, 4
+    beqz    a9, 3f
+    movi    a9, 0x600350AC
     memw
-    retw.n
+    l32i    a10, a9, 0
+    l32i    a11, sp, 8
+    movi    a9, 0x60035000
+    memw
+    l32i    a9, a9, 0
+    sub     a9, a9, a10
+    bltu    a11, a9, .Ls3t_missed
+3:  s32i    a6, a8, 0
+    memw
+    s32i    a7, a8, 0
+    memw
+    /* Keep a late head pinned through the handback. A nonzero
+     * return prevents flush_pending_tx from retiring this slot. */
+    l32i    a2, sp, 4
+    beqz    a2, 2f
+    l32i    a6, a2, 0
+    movi    a7, 0x80000000
+    or      a6, a6, a7
+    s32i    a6, a2, 0
+2:  l32i    a8, sp, 0
+    beqz    a8, 1f
+    callx8  a8
+1:  retw.n
+.Ls3t_missed:
+    /* The opportunity is spent. No enable, dequeue, or Retry bit. */
+    l32i    a8, sp, 0
+    beqz    a8, .Ls3t_refuse
+    callx8  a8
+    j       .Ls3t_refuse
     .size _s3_wifi_tx_hw_now, .-_s3_wifi_tx_hw_now
+
+/* Called with interrupts masked at handback. Keep the sequence number,
+ * PN and saved rate on retry of the same protected MPDU,
+ * set the 802.11 Retry bit. A 600us grant leaves at least eight long
+ * slots even with a 440us attempt at 54M. Bound head-of-line blocking
+ * there to 12 attempts. Tighter grants can need more chances. The
+ * hardware retry limit is unchanged.
+ * a2=2 polls a pinned MPDU before any later TX can issue W1C. PLCP0
+ * can clear before CB0.0. Wait for a valid completion in this grant.
+ * a2=1 is an explicit cancellation, a2=0 is final handback. An
+ * indeterminate result at the deadline is not a reason to replay. */
+    .section .text.s3_wifi_short_done, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl s3_wifi_short_done
+    .type s3_wifi_short_done, @function
+s3_wifi_short_done:
+    entry   sp, 32
+    movi    a4, g_s3_tx_pend_cnt
+    l32i    a5, a4, 0
+    addi    a5, a5, -1
+    bgeui   a5, S3_TX_PEND_CNT, 3f
+    movi    a6, g_s3_tx_pend_tail
+    l32i    a7, a6, 0
+    bgeui   a7, S3_TX_PEND_CNT, 3f
+    movi    a8, g_s3_tx_pend_len
+    addx4   a8, a7, a8
+    l32i    a9, a8, 0
+    bgez    a9, 3f
+    beqi    a2, 1, .Ls3td_retry
+    bnei    a2, 2, 6f
+    movi    a10, 0x60033D08
+    memw
+    l32i    a10, a10, 0
+    movi    a11, 0xc0000000
+    bany    a10, a11, 3f
+6:  mov     a3, a8
+    call8   s3_wifi_tx_result
+    beqz    a10, 1f
+    beqi    a2, 2, 3f                     /* defer failures to handback */
+    beqi    a10, 4, 1f                    /* no valid completion, no blind Retry */
+    mov     a8, a3
+    l32i    a9, a8, 0
+.Ls3td_retry:
+    movi    a10, g_s3_tdm_p0_len
+    beqz    a10, 5f
+    l32i    a10, a10, 0
+    beqi    a10, 1, 5f
+    extui   a10, a9, 24, 6
+    movi    a11, 3
+    j       4f
+5:
+    extui   a10, a9, 24, 6
+    movi    a11, 39
+    movi    a12, g_s3_short_us
+    beqz    a12, 4f
+    l32i    a12, a12, 0
+    movi    a13, 600
+    bltu    a12, a13, 4f
+    movi    a11, 11
+4:  bgeu    a10, a11, 1f
+    movi    a10, 0x81000000                /* clear bit 31 and increment attempts */
+    add     a9, a9, a10
+    s32i    a9, a8, 0
+    movi    a8, S3_TX_PEND_STRIDE
+    mull    a7, a7, a8
+    movi    a8, g_s3_tx_pend_buf
+    add     a7, a7, a8
+    l8ui    a8, a7, 1
+    movi    a9, 8
+    or      a8, a8, a9
+    s8i     a8, a7, 1
+    retw.n
+1:  addi    a7, a7, 1
+    bltui   a7, S3_TX_PEND_CNT, 2f
+    movi    a7, 0
+2:  s32i    a7, a6, 0
+    s32i    a5, a4, 0
+3:  retw.n
+    .size s3_wifi_short_done, .-s3_wifi_short_done
 
     .section .text._s3_wifi_tx_pend_push, "ax", @progbits
     .align 4
     .literal_position
     .type _s3_wifi_tx_pend_push, @function
 _s3_wifi_tx_pend_push:
-    /* a2 = const u8 *frame, a3 = u32 len -> 0=queued, -1=full (S3_TX_PEND_CNT-slot ring) */
+    /* PM=1 is synchronous. Queuing it would let the caller wait for
+     * a different frame and announce sleep after it decided to stay up. */
     entry   sp, 16
+    l8ui    a4, a2, 0
+    movi    a5, 0x48
+    bne     a4, a5, 5f
+    l8ui    a4, a2, 1
+    bbsi    a4, 4, .Ls3tp_refuse
+5:
     movi    a4, g_s3_tx_pend_cnt
     l32i    a5, a4, 0
     bgeui   a5, S3_TX_PEND_CNT, .Ls3tp_full
@@ -2025,9 +2595,16 @@ _s3_wifi_tx_pend_push:
 4:  s32i    a7, a6, 0
     addi    a5, a5, 1
     s32i    a5, a4, 0
+    l32i    a5, a4, 4
+    addi    a5, a5, 1
+    s32i    a5, a4, 4
     movi    a2, 0
     retw.n
 .Ls3tp_full:
+    l32i    a5, a4, 8
+    addi    a5, a5, 1
+    s32i    a5, a4, 8
+.Ls3tp_refuse:
     movi    a2, -1
     retw.n
     .size _s3_wifi_tx_pend_push, .-_s3_wifi_tx_pend_push
@@ -2066,11 +2643,11 @@ s3_wifi_flush_pending_tx:
     movi    a6, g_s3_wifi_ch_pend
     l32i    a7, a6, 0
     beqz    a7, .Ls3tf_chk_hw
-    movi    a7, 0
-    s32i    a7, a6, 0
-    movi    a6, g_s3_wifi_ch
-    l32i    a10, a6, 0
+    movi    a7, g_s3_wifi_ch
+    l32i    a10, a7, 0
     call8   hal_wifi_set_channel
+    l32i    a7, a6, 0
+    bnez    a7, .Ls3tf_done                 /* don't send on the previous channel */
 
 .Ls3tf_chk_hw:
     movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP0)
@@ -2078,13 +2655,14 @@ s3_wifi_flush_pending_tx:
     l32i    a6, a8, 0
     movi    a9, 0xC0000000
     bany    a6, a9, .Ls3tf_done
+    call8   _s3_solo_finish
+    beqi    a10, 4, .Ls3tf_done
 
-    /* Pop oldest pending slot (0..S3_TX_PEND_CNT-1) and transmit via TXQ0 */
+    /* Peek first. Commit the dequeue only after TXQ0 has actually been armed. */
     movi    a6, g_s3_tx_pend_tail
     l32i    a7, a6, 0
-    bltui   a7, S3_TX_PEND_CNT, 1f
-    movi    a7, 0
-1:  movi    a8, S3_TX_PEND_STRIDE
+    bgeui   a7, S3_TX_PEND_CNT, .Ls3tf_done
+    movi    a8, S3_TX_PEND_STRIDE
     mull    a8, a7, a8
     movi    a10, g_s3_tx_pend_buf
     add     a10, a10, a8
@@ -2092,15 +2670,21 @@ s3_wifi_flush_pending_tx:
     slli    a9, a7, 2
     add     a8, a8, a9
     l32i    a8, a8, 0
+    bltz    a8, .Ls3tf_done                 /* awaiting short handback */
     extui   a11, a8, 0, 16                  /* a11 = len */
+    bltui   a11, 5, .Ls3tf_done
+    movi    a9, 1556
+    bltu    a9, a11, .Ls3tf_done
     extui   a12, a8, 16, 5                  /* a12 = per-frame saved tx_rate */
+    movi    a13, 1
+    call8   _s3_wifi_tx_hw_now
+    bnez    a10, .Ls3tf_done
     addi    a7, a7, 1
     bltui   a7, S3_TX_PEND_CNT, 2f
     movi    a7, 0
 2:  s32i    a7, a6, 0
     addi    a5, a5, -1
     s32i    a5, a4, 0
-    call8   _s3_wifi_tx_hw_now
 .Ls3tf_done:
     retw.n
     .size s3_wifi_flush_pending_tx, .-s3_wifi_flush_pending_tx
@@ -2125,9 +2709,9 @@ hal_wifi_tx_raw:
     /* RF-3: When BLE is running, NEVER arm TXQ0 during Phase 1 or stall!
      * Defer non-blockingly into the S3_TX_PEND_CNT-slot queue flushed at Phase 0 start. */
     movi    a4, g_s3_ble_running
-    beqz    a4, .Ls3t_wifi_only
+    beqz    a4, .Ls3t_p0
     l32i    a4, a4, 0
-    beqz    a4, .Ls3t_wifi_only
+    beqz    a4, .Ls3t_p0
 
     movi    a4, g_s3_coex_phase
     beqz    a4, .Ls3t_p0
@@ -2146,11 +2730,11 @@ hal_wifi_tx_raw:
     movi    a4, g_s3_wifi_ch_pend
     l32i    a5, a4, 0
     beqz    a5, 1f
-    movi    a5, 0
-    s32i    a5, a4, 0
-    movi    a4, g_s3_wifi_ch
-    l32i    a10, a4, 0
+    movi    a5, g_s3_wifi_ch
+    l32i    a10, a5, 0
     call8   hal_wifi_set_channel
+    l32i    a5, a4, 0
+    bnez    a5, .Ls3t_defer
 1:  movi    a4, g_s3_tx_pend_cnt
     l32i    a5, a4, 0
     beqz    a5, 2f
@@ -2163,11 +2747,33 @@ hal_wifi_tx_raw:
     l32i    a6, a8, 0
     movi    a9, 0xC0000000
     bany    a6, a9, .Ls3t_defer             /* TXQ0 busy -> non-blocking defer */
+    call8   _s3_solo_finish
+    beqi    a10, 4, .Ls3t_defer
+    /* A direct data reply in an already-open window needs the same
+     * DMA lifetime and ACK handling as a deferred reply. Put it in
+     * the aligned FIFO and service it immediately if still allowed. */
+    movi    a8, g_s3_ble_running
+    beqz    a8, 6f
+    l32i    a8, a8, 0
+    beqz    a8, 6f
+    movi    a8, g_xt_irq_event
+    beqz    a8, 6f
+    l32i    a8, a8, 0
+    bgez    a8, 6f
     mov     a10, a2
+    mov     a11, a3
+    call8   _s3_wifi_tx_pend_push
+    mov     a2, a10
+    bnez    a2, .Ls3t_err
+    call8   s3_wifi_flush_pending_tx
+    retw.n
+6:  mov     a10, a2
     mov     a11, a3
     movi    a12, g_s3_tx_rate
     l32i    a12, a12, 0
+    movi    a13, 0
     call8   _s3_wifi_tx_hw_now
+    bnez    a10, .Ls3t_defer
     movi    a2, 0
     retw.n
 
@@ -2178,40 +2784,6 @@ hal_wifi_tx_raw:
     mov     a2, a10
     retw.n
 
-.Ls3t_wifi_only:
-    /* Wait briefly for any previous TXQ0 frame to finish before touching g_s3_tx_buf
-     * (1M DSSS with HW retries takes ~15-20ms; 1.2M spins matches ~20ms at 160 MHz) */
-    movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP0)
-    movi    a9, 0xC0000000
-    movi    a5, 1200000
-.Ls3t_wait:
-    l32i    a6, a8, 0
-    bnone   a6, a9, .Ls3t_idle_ok
-    addi    a5, a5, -1
-    bnez    a5, .Ls3t_wait
-    /* Persistent TXQ0 stall -> recover WMAC after 2 consecutive busy timeouts */
-    movi    a4, g_s3_tx_stall
-    l32i    a5, a4, 0
-    addi    a5, a5, 1
-    s32i    a5, a4, 0
-    bltui   a5, 2, .Ls3t_err
-    movi    a5, 0
-    s32i    a5, a4, 0
-    call8   hal_wifi_recover
-    j       .Ls3t_send_now
-.Ls3t_idle_ok:
-    movi    a4, g_s3_tx_stall
-    movi    a5, 0
-    s32i    a5, a4, 0
-
-.Ls3t_send_now:
-    mov     a10, a2
-    mov     a11, a3
-    movi    a12, g_s3_tx_rate
-    l32i    a12, a12, 0
-    call8   _s3_wifi_tx_hw_now
-    movi    a2, 0
-    retw.n
 .Ls3t_err:
     movi    a2, -1
     retw.n
@@ -2219,9 +2791,8 @@ hal_wifi_tx_raw:
 
 /* ============================================================================
  * i32 hal_wifi_tx_wait_ack(u32 timeout_us)
- *   Polls TXQ0 (0x60033D08[31:30]) until idle (in 10 us steps up to timeout_us)
- *   and checks 0x60033CA8 bit 0 (TXQ0 complete / ACKed) && !bit 16 (timeout).
- *   Returns 1 on confirmed ACK (or QEMU sim / wifi down), 0 on NACK/timeout/busy/BLE.
+ *   Share one bounded wait between PLCP0 release and TX completion.
+ *   Returns 1 on confirmed unicast ACK (or QEMU sim), otherwise 0.
  * ============================================================================ */
     .section .text.hal_wifi_tx_wait_ack, "ax", @progbits
     .align 4
@@ -2237,7 +2808,7 @@ hal_wifi_tx_wait_ack:
     l32i    a4, a4, 0
     bnez    a4, .Ls3ta_ok
 1:  movi    a4, g_s3_wifi_up; l32i a4, a4, 0
-    beqz    a4, .Ls3ta_ok
+    beqz    a4, .Ls3ta_fail
     movi    a4, g_s3_rf_asleep; l32i a4, a4, 0
     bnez    a4, .Ls3ta_fail
     /* When BLE is active or TXQ0 has deferred frames, return 0 so PS won't sleep */
@@ -2255,6 +2826,7 @@ hal_wifi_tx_wait_ack:
     l32i    a5, a4, 0
     bnone   a5, a6, .Ls3ta_chk
     beqz    a2, .Ls3ta_timeout
+.Ls3ta_wait:
     movi    a7, 10
     bgeu    a2, a7, 3f
     mov     a7, a2
@@ -2265,20 +2837,26 @@ hal_wifi_tx_wait_ack:
     j       .Ls3ta_lp
 
 .Ls3ta_timeout:
-    /* Disarm still-pending TXQ0 so an aborted Null(PM=1) cannot fire late and put the AP in PS! */
+    /* Only disarm a pending Null that owns the solo ACK. A zero-budget
+     * status poll must not cancel an unrelated data transmission. */
+    movi    a4, g_s3_tx_cw
+    l8ui    a5, a4, 1
+    beqz    a5, .Ls3ta_fail
+    movi    a4, g_s3_tx_buf
+    l8ui    a5, a4, 0
+    movi    a6, 0x48
+    bne     a5, a6, .Ls3ta_fail
     call8   _s3_txq0_abort
     j       .Ls3ta_fail
 
 .Ls3ta_chk:
-    /* TXQ0 hardware finished (PLCP0[31:30]==0): fail iff TXQ0 timeout (0x60033CA8[16])
-     * or TXQ0 collision (0x60033CB0[0]) latched; otherwise 802.11 ACK succeeded! */
-    movi    a4, 0x60033CA8
-    memw
-    l32i    a5, a4, 0
-    bbsi    a5, 16, .Ls3ta_fail             /* bit 16 = TXQ0 timeout (no ACK) */
-    movi    a4, 0x60033CB0
-    l32i    a5, a4, 0
-    bbsi    a5, 0, .Ls3ta_fail              /* bit 0  = TXQ0 collision */
+    call8   _s3_solo_finish
+    beqz    a10, .Ls3ta_ok
+    /* PLCP0 already cleared. Preserve ownership until a late completion
+     * arrives or normal solo recovery expires it. */
+    bnei    a10, 4, .Ls3ta_fail
+    bnez    a2, .Ls3ta_wait
+    j       .Ls3ta_fail
 .Ls3ta_ok:
     movi    a2, 1
     retw.n
@@ -2343,6 +2921,8 @@ s3_wifi_quiesce_rf:
     movi    a5, 0x3FFFFFFF
     and     a7, a7, a5
     s32i    a7, a4, 0
+    movi    a4, g_s3_tx_cw
+    s8i     a6, a4, 1                        /* cancelled, loop exhausted with a6=0 */
 2:  /* Disable WMAC RX and Wi-Fi AGC so RFPLL sweep sees zero Wi-Fi contention */
     movi    a3, S3_WMAC_BASE
     l32i    a4, a3, S3_WMAC_RX_CTRL
@@ -2399,12 +2979,7 @@ hal_wifi_recover:
 .Ls3rec_go:
     /* Drop stale pending TX queue & stall counter before resetting */
     movi    a5, 0
-    movi    a4, g_s3_tx_pend_head;     s32i a5, a4, 0
-    movi    a4, g_s3_tx_pend_tail;     s32i a5, a4, 0
-    movi    a4, g_s3_tx_pend_cnt;      s32i a5, a4, 0
-    movi    a4, g_s3_wifi_rx_quiesced; s32i a5, a4, 0
-    movi    a4, g_s3_wifi_rec_pend;    s32i a5, a4, 0
-    movi    a4, g_s3_tx_stall;         s32i a5, a4, 0
+    call8   _s3_wifi_reset_fifo
 
     call8   _s3_txq0_abort
 
@@ -2475,45 +3050,60 @@ _s3_wifi_i2c_rf_cfg:
     movi    a4, g_s3_phy_funs
     l32i    a7, a4, 0
     l32i    a6, a7, 0x190                   /* rom_chip_i2c_writeReg */
+    /* Preserve the ROM call order, including both host-0 bias writes.
+     * Each row is block, host ID, register, value. */
+    .pushsection .rodata.s3_wifi_rf_cfg, "a", @progbits
+.Ls3_rf_cfg:
     /* Block 107 (I2C_RFRX: LNA + Mixer + PA bias, hostid=1) */
-    movi    a10, 107; movi a11, 1; movi a12, 1;  movi a13, 27;   callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 2;  movi a13, 95;   callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 3;  movi a13, 8;    callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 4;  movi a13, 164;  callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 5;  movi a13, 10;   callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 6;  movi a13, 8;    callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 7;  movi a13, 95;   callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 8;  movi a13, 10;   callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 10; movi a13, 116;  callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 11; movi a13, 5;    callx8 a6
+    .byte 107, 1, 1, 27
+    .byte 107, 1, 2, 95
+    .byte 107, 1, 3, 8
+    .byte 107, 1, 4, 164
+    .byte 107, 1, 5, 10
+    .byte 107, 1, 6, 8
+    .byte 107, 1, 7, 95
+    .byte 107, 1, 8, 10
+    .byte 107, 1, 10, 116
+    .byte 107, 1, 11, 5
     /* RFPLL (98), SDM (99), ULP (100), BBTOP (103) */
-    movi    a10, 98;  movi a11, 1; movi a12, 3;  movi a13, 127;  callx8 a6
-    movi    a10, 98;  movi a11, 1; movi a12, 8;  movi a13, 0;    callx8 a6
-    movi    a10, 98;  movi a11, 1; movi a12, 10; movi a13, 0xF0; callx8 a6
-    movi    a10, 98;  movi a11, 1; movi a12, 9;  movi a13, 2;    callx8 a6
-    movi    a10, 98;  movi a11, 1; movi a12, 4;  movi a13, 63;   callx8 a6
-    movi    a10, 98;  movi a11, 1; movi a12, 0;  movi a13, 0xA8; callx8 a6
-    movi    a10, 99;  movi a11, 1; movi a12, 1;  movi a13, 0xF3; callx8 a6
-    movi    a10, 100; movi a11, 1; movi a12, 8;  movi a13, 0x94; callx8 a6
-    movi    a10, 100; movi a11, 1; movi a12, 4;  movi a13, 68;   callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 2;  movi a13, 38;   callx8 a6
+    .byte 98, 1, 3, 127
+    .byte 98, 1, 8, 0
+    .byte 98, 1, 10, 0xF0
+    .byte 98, 1, 9, 2
+    .byte 98, 1, 4, 63
+    .byte 98, 1, 0, 0xA8
+    .byte 99, 1, 1, 0xF3
+    .byte 100, 1, 8, 0x94
+    .byte 100, 1, 4, 68
+    .byte 103, 1, 2, 38
     /* bias_reg_set(1): power up analog RF bias via block 106 (hostid=0) */
-    movi    a10, 106; movi a11, 0; movi a12, 0;  movi a13, 252;  callx8 a6
-    movi    a10, 106; movi a11, 0; movi a12, 1;  movi a13, 124;  callx8 a6
+    .byte 106, 0, 0, 252
+    .byte 106, 0, 1, 124
     /* phy_i2c_init2: analog RX/TX filter & LNA bias via block 103 + RFPLL VCO */
-    movi    a10, 103; movi a11, 1; movi a12, 36; movi a13, 72;   callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 40; movi a13, 72;   callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 37; movi a13, 8;    callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 41; movi a13, 8;    callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 44; movi a13, 136;  callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 48; movi a13, 136;  callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 45; movi a13, 136;  callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 49; movi a13, 136;  callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 52; movi a13, 17;   callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 53; movi a13, 17;   callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 54; movi a13, 0;    callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 55; movi a13, 0;    callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 56; movi a13, 255;  callx8 a6
+    .byte 103, 1, 36, 72
+    .byte 103, 1, 40, 72
+    .byte 103, 1, 37, 8
+    .byte 103, 1, 41, 8
+    .byte 103, 1, 44, 136
+    .byte 103, 1, 48, 136
+    .byte 103, 1, 45, 136
+    .byte 103, 1, 49, 136
+    .byte 103, 1, 52, 17
+    .byte 103, 1, 53, 17
+    .byte 103, 1, 54, 0
+    .byte 103, 1, 55, 0
+    .byte 103, 1, 56, 255
+.Ls3_rf_end:
+    .popsection
+    movi    a4, .Ls3_rf_cfg
+    movi    a5, .Ls3_rf_end
+1:  l8ui    a10, a4, 0
+    l8ui    a11, a4, 1
+    l8ui    a12, a4, 2
+    l8ui    a13, a4, 3
+    callx8  a6
+    addi    a4, a4, 4
+    bne     a4, a5, 1b
     l32i    a5, a7, 0x198                   /* rom_chip_i2c_writeReg_Mask */
     movi    a10, 103; movi a11, 1; movi a12, 2;  movi a13, 3; movi a14, 2; movi a15, 1; callx8 a5
     movi    a10, 98;  movi a11, 1; movi a12, 0;  movi a13, 168;  callx8 a6
@@ -2777,12 +3367,7 @@ hal_wifi_deinit:
     entry   sp, 32
     movi    a5, 0
     movi    a4, g_s3_wifi_ch_pend;     s32i a5, a4, 0
-    movi    a4, g_s3_tx_pend_head;     s32i a5, a4, 0
-    movi    a4, g_s3_tx_pend_tail;     s32i a5, a4, 0
-    movi    a4, g_s3_tx_pend_cnt;      s32i a5, a4, 0
-    movi    a4, g_s3_wifi_rx_quiesced; s32i a5, a4, 0
-    movi    a4, g_s3_wifi_rec_pend;    s32i a5, a4, 0
-    movi    a4, g_s3_tx_stall;         s32i a5, a4, 0
+    call8   _s3_wifi_reset_fifo
     movi    a4, g_s3_bssid_set;        s32i a5, a4, 0
     movi    a4, g_s3_bssid;            s32i a5, a4, 0; s32i a5, a4, 4
     movi    a4, g_s3_wifi_up; l32i a4, a4, 0
@@ -2839,17 +3424,11 @@ hal_wifi_deinit:
     movi    a4, 0x60033C40; movi a6, -1; s32i a6, a4, 0
     movi    a4, 0x600332AC; l32i a6, a4, 0; movi a7, 0xFFFFFF00; and a6, a6, a7; s32i a6, a4, 0
     /* Atomically switch coex/PHY back to Phase 1 (BLE-only) under BLE IRQ mask */
-    rsil    a8, 3
-    movi    a4, 0x60035084; l32i a6, a4, 0; movi a7, -3; and a6, a6, a7; s32i a6, a4, 0
-    movi    a4, 0x6002600C; l32i a6, a4, 0; movi a7, -3; and a6, a6, a7; s32i a6, a4, 0
-    movi    a4, 0x600350B0; l32i a6, a4, 0; movi a7, 0xF0FFFFFF; and a6, a6, a7
-    movi    a7, 0xDF000000; or a6, a6, a7; s32i a6, a4, 0
-    movi    a4, 0x60035100; l32i a6, a4, 0; movi a7, 0xF0FFFFFF; and a6, a6, a7
-    movi    a7, 0xDF000000; or a6, a6, a7; s32i a6, a4, 0
-    movi    a4, 0x6003115C; movi a6, -1; s32i a6, a4, 0
-    movi    a4, 0x60031160;              s32i a6, a4, 0
-    movi    a4, 0x60031150; l32i a6, a4, 0; movi a7, -4; and a6, a6, a7; s32i a6, a4, 0
-    memw
+    rsil    a2, 3                           /* a2 survives the call */
+    movi    a8, s3_coex_route_bt
+    beqz    a8, .Ls3de_clear
+    callx8  a8
+.Ls3de_clear:
     movi    a4, 0
     movi    a3, g_s3_rf_asleep; s32i a4, a3, 0
     movi    a3, g_s3_wifi_up;   s32i a4, a3, 0
@@ -2857,7 +3436,7 @@ hal_wifi_deinit:
     beqz    a3, 1f
     movi    a4, 1
     s32i    a4, a3, 0
-1:  extui   a8, a8, 0, 4
+1:  extui   a8, a2, 0, 4
     rsr     a6, ps
     movi    a7, ~0xF
     and     a6, a6, a7

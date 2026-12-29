@@ -115,3 +115,41 @@ xt_udiv64_32:
     movi    a3, 0
     retw.n
     .size xt_udiv64_32, .-xt_udiv64_32
+
+/* Low 32 bits of floor(SYSTIMER UNIT0 / 16000) for the S3 52-bit
+ * count. Use only low products. The normal division loop alone takes
+ * longer than a tight Wi-Fi launch can spend checking the clock. */
+    .section .text.xt_systimer_millis, "ax", @progbits
+    .align 4
+    .literal_position
+    .global xt_systimer_millis
+    .type xt_systimer_millis, @function
+xt_systimer_millis:
+    entry   sp, 16
+    /* Drop seven bits, then divide by 125.
+     * 2^25 = 268435 * 125 + 57. The residue fits in 27 bits. */
+    slli    a2, a2, 12
+    srli    a2, a2, 12
+    srli    a3, a3, 7
+    movi    a4, 57
+    mull    a4, a2, a4
+    add     a3, a3, a4
+    movi    a4, 268435
+    mull    a2, a2, a4
+    /* 2^14 = 131 * 125 + 9. Reduce once more to r < 68000. */
+    srli    a5, a3, 14
+    movi    a4, 131
+    mull    a4, a5, a4
+    add     a2, a2, a4
+    extui   a3, a3, 0, 14
+    addx8   a5, a5, a5
+    add     a3, a3, a5
+    /* 16777 * 125 = 2^21 - 27. Since 27 * (r+1) < 2^21,
+     * the scaled value is strictly between r/125 and (r+1)/125. */
+    addi    a3, a3, 1
+    movi    a4, 16777
+    mull    a3, a3, a4
+    extui   a3, a3, 21, 11
+    add     a2, a2, a3
+    retw.n
+    .size xt_systimer_millis, .-xt_systimer_millis

@@ -95,6 +95,13 @@
 .equ WIFI_TX_RATE_1M,              0x00
 .equ WIFI_TX_RATE_6M,              0x0B
 
+/* ESP32-S3 coexistence priorities (4-bit PTI). BLE control keeps PTI 15. */
+.equ WIFI_PTI_DATA,                4
+.equ WIFI_PTI_SCAN,                6
+.equ WIFI_PTI_QUEUE,               8
+.equ WIFI_PTI_BEACON,              9
+.equ WIFI_PTI_JOIN,                10
+
 /* --- WifiMacState Modes & FSM States --- */
 .equ WIFI_MODE_OFF,                0
 .equ WIFI_MODE_STA,                1

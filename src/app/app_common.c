@@ -900,6 +900,11 @@ extern u32  g_s3_link_epoch        __attribute__((weak));
 extern u32  g_s3_supervision_ms    __attribute__((weak));
 extern u32  g_s3_coex_llcp_holds   __attribute__((weak));
 extern u32  g_s3_coex_llcp_hold_ms __attribute__((weak));
+extern u32  g_s3_conn_intv_ms      __attribute__((weak));
+extern u32  g_s3_wifi_queue_stats[3] __attribute__((weak));
+extern u32  g_s3_coex_tx_aborts    __attribute__((weak));
+extern u32  g_s3_coex_grants[4]    __attribute__((weak));
+extern u32  g_s3_ble_wedge_cnt     __attribute__((weak));
 extern u32  hal_s3_ble_link_info(void) __attribute__((weak));
 extern void hal_s3_ble_diag_coex(u32 out[7]) __attribute__((weak));
 extern void hal_s3_ble_diag_err(u32 out[15]) __attribute__((weak));
@@ -1334,6 +1339,19 @@ u32 app_plat_serial_dollar_cmd(const u8 *line, u32 len) {
         const u32 *hm = (const u32 *)mc_weak_ptr((void *)&g_s3_coex_llcp_hold_ms);
         const u32 words[] = { hal_millis(), hc ? *hc : 0u, hm ? *hm : 0u };
         _s3_write_hex_words("[LLCP]", 6u, words, 3u);
+        return 1u;
+    }
+    if (mc_str_eq(line, len, "$OMMESH,COEX")) {
+        const u32 *interval = (const u32 *)mc_weak_ptr(&g_s3_conn_intv_ms);
+        const u32 *q = (const u32 *)mc_weak_ptr(g_s3_wifi_queue_stats);
+        const u32 *aborts = (const u32 *)mc_weak_ptr(&g_s3_coex_tx_aborts);
+        const u32 *wedges = (const u32 *)mc_weak_ptr(&g_s3_ble_wedge_cnt);
+        const u32 *g = (const u32 *)mc_weak_ptr(g_s3_coex_grants);
+        const u32 words[] = { hal_millis(), interval ? *interval : 0u,
+            q ? q[0] : 0u, q ? q[1] : 0u, q ? q[2] : 0u,
+            aborts ? *aborts : 0u, wedges ? *wedges : 0u,
+            g ? g[0] : 0u, g ? g[1] : 0u, g ? g[2] : 0u, g ? g[3] : 0u };
+        _s3_write_hex_words("[COEX]", 6u, words, 11u);
         return 1u;
     }
     if (mc_str_eq(line, len, "$OMMESH,BLEERR")) {

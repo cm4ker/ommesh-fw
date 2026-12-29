@@ -40,10 +40,9 @@
     .weak hal_millis
     .weak s3_osi_int_disable
     .weak s3_osi_int_restore
-    .weak s3_coex_force_bt
+    .weak s3_coex_yield_bt
     .weak mc_ble_smp_precompute
     .weak mc_ble_smp_key_ready
-    .weak mc_ble_bond_touch
 
 /* Canonical BleHost offsets (matching include/ble_consts.inc & src/include/mc_ble.h) */
 .equ S3_BLE_OFF_PRNG,           24
@@ -51,6 +50,9 @@
 .equ S3_BLE_OFF_SMP_ROUND,      33
 .equ S3_BLE_OFF_BOND_COUNT,     34
 .equ S3_BLE_OFF_NAME_LEN,       35
+.equ S3_BLE_OFF_LAST_BOND,      37
+.equ S3_BLE_OFF_NOTIFY_BOND,    91
+.equ S3_BOND_OFF_NOTIFY,        42
 .equ S3_BLE_OFF_NAME,           48
 .equ S3_BLE_OFF_LTK,            300
 .equ S3_BLE_OFF_RX_LEN,         364
@@ -124,6 +126,11 @@ g_s3_bonds_dirty:       .space 4        /* 1 -> new/updated bond ready to persis
 g_s3_hci_rx_cnt:        .space 4        /* Diagnostic counter: C2H packets seen */
     .globl g_s3_supervision_ms
 g_s3_supervision_ms:    .space 4        /* Active link only, 0 = unknown */
+    .globl g_s3_tdm_cadence
+/* Signed cadence. Positive = candidate. Negative magnitude =
+ * period (7..4000ms) + min(consecutive_events - 2, 2) * 4096.
+ * Losing a sample invalidates both period and run length together. */
+g_s3_tdm_cadence:       .space 4
     .globl g_s3_conn_intv_ms
 g_s3_conn_intv_ms:      .space 4        /* Active link interval in ms, 0 = unknown */
     .globl g_s3_link_epoch
@@ -604,7 +611,23 @@ s3_hci_on_rx_from_ctrl:
     l8ui    a8, a2, 5
     movi    a9, 0x20; bne a8, a9, .Lhrx_ret
     l8ui    a8, a2, 6               /* status (0=OK) */
-    movi    a9, 0x80; or a8, a8, a9
+    beqz    a8, 1f
+    /* Do not retain a binding if the controller rejected this LTK. */
+    movi    a9, 9
+    bne     a3, a9, 1f
+    l8ui    a9, a2, 7
+    l8ui    a10, a2, 8
+    slli    a10, a10, 8
+    or      a9, a9, a10
+    movi    a10, g_s3_hci_conn_handle
+    l32i    a10, a10, 0
+    bne     a9, a10, 1f
+    movi    a9, g_s3_ble_host
+    l8ui    a10, a9, BLE_OFF_KEYED
+    beqz    a10, 1f                 /* already encrypted, ignore a delayed status */
+    movi    a10, 0
+    s8i     a10, a9, S3_BLE_OFF_NOTIFY_BOND
+1:  movi    a9, 0x80; or a8, a8, a9
     slli    a8, a8, 8
     movi    a9, g_s3_smp_trace; l32i a10, a9, 0; movi a11, 0xFFFF00FF; and a10, a10, a11; or a10, a10, a8; s32i a10, a9, 0
     retw.n
@@ -653,7 +676,6 @@ s3_hci_on_rx_from_ctrl:
     beqz    a4, .Lhrx_ret
     l8ui    a4, a2, 4
     l8ui    a5, a2, 5
-    extui   a5, a5, 0, 4
     slli    a5, a5, 8
     or      a4, a4, a5
     movi    a5, g_s3_hci_conn_handle
@@ -689,7 +711,13 @@ s3_hci_on_rx_from_ctrl:
     bnez    a4, .Lhrx_le_conn_fail
     movi    a9, 15
     bltu    a3, a9, .Lhrx_ret
-    l8ui    a4, a2, 7               /* peripheral role (1), one live handle only */
+    l8ui    a4, a2, 8               /* types 2/3 require Enhanced Connection Complete */
+    bgeui   a4, 4, .Lhrx_ret
+    bltui   a4, 2, 1f
+    beqi    a6, 1, .Lhrx_ret
+    movi    a9, 34
+    bne     a3, a9, .Lhrx_ret
+1:  l8ui    a4, a2, 7               /* peripheral role (1), one live handle only */
     bnei    a4, 1, .Lhrx_le_conn_fail
     movi    a4, g_s3_hci_conn_valid
     l32i    a4, a4, 0
@@ -698,8 +726,8 @@ s3_hci_on_rx_from_ctrl:
     l8ui    a6, a2, 6               /* handle_hi */
     slli    a6, a6, 8
     or      a5, a5, a6
-    movi    a6, 0x0FFF
-    and     a5, a5, a6
+    movi    a6, 0x0f00              /* maximum HCI connection handle is 0x0eff */
+    bgeu    a5, a6, .Lhrx_ret
     movi    a6, g_s3_hci_conn_handle; s32i a5, a6, 0
     /* H4 + LE Meta: interval, latency, timeout start at 15 (legacy)
        or 27 (enhanced, two extra 6-byte RPAs). Never reuse a prior timer. */
@@ -762,12 +790,9 @@ s3_hci_on_rx_from_ctrl:
     movi    a5, ATT_MTU_DEFAULT
     s16i    a5, a4, BLE_OFF_MTU
     movi    a5, 0
-    s16i    a5, a4, BLE_OFF_CCCD
-    s8i     a5, a4, BLE_OFF_AUTH
-    s8i     a5, a4, BLE_OFF_LTK_FRESH
-    s8i     a5, a4, BLE_OFF_KEYED
-    s8i     a5, a4, S3_BLE_OFF_SMP_STAGE
-    s8i     a5, a4, S3_BLE_OFF_SMP_ROUND
+    s32i    a5, a4, BLE_OFF_CCCD        /* u16 CCCD + AUTH + KEYED */
+    s16i    a5, a4, BLE_OFF_LTK_FRESH   /* fresh LTK + per-link notify_bond */
+    s16i    a5, a4, S3_BLE_OFF_SMP_STAGE /* stage + round */
     s32i    a5, a4, S3_BLE_OFF_RX_LEN
     s32i    a5, a4, S3_BLE_OFF_PREP_LEN
 
@@ -832,14 +857,13 @@ s3_hci_on_rx_from_ctrl:
 
 /* LE Long Term Key Request (subevt 0x05): reply with fresh or bonded LTK */
 .Lhrx_ltk_req:
-    bltui   a3, 16, .Lhrx_ret
+    bnei    a3, 16, .Lhrx_ret
     movi    a6, g_s3_hci_conn_valid
     l32i    a6, a6, 0
     beqz    a6, .Lhrx_ret
     l8ui    a4, a2, 4               /* handle_lo */
     l8ui    a5, a2, 5               /* handle_hi */
-    extui   a7, a5, 0, 4
-    slli    a7, a7, 8
+    slli    a7, a5, 8               /* HCI event handles have no ACL flags */
     or      a7, a4, a7
     movi    a6, g_s3_hci_conn_handle
     l32i    a6, a6, 0
@@ -869,29 +893,47 @@ s3_hci_on_rx_from_ctrl:
     j       .Lltk_have
 
 .Lltk_try_bond:
+    s8i     a7, a6, S3_BLE_OFF_NOTIFY_BOND
     mov     a10, a6
     addi    a11, a6, BLE_OFF_PEER_ADDR
     call8   mc_ble_match_rpa
     bltz    a10, .Lltk_neg
-    /* LRU: the bond that re-encrypts becomes the most recently used one, so a PC or a
-     * second phone pairing later evicts a stale bond instead of this one. */
-    movi    a8, mc_ble_bond_touch
-    beqz    a8, 1f
+    /* Follow the actual LTK through LRU, including any reordering. */
     mov     a7, a10
     mov     a11, a10
     mov     a10, a6
-    callx8  a8
+    call8   mc_ble_bond_touch
     beq     a10, a7, 1f
     movi    a8, 1
     movi    a9, g_s3_bonds_dirty
     s32i    a8, a9, 0
-1:
-    /* slot_ptr = g_s3_ble_host + S3_BLE_OFF_BONDS (552) + slot * 44 */
-    movi    a8, BLE_BOND_STRIDE
+1:  movi    a8, BLE_BOND_STRIDE
     mull    a8, a10, a8
-    movi    a9, S3_BLE_OFF_BONDS
-    add     a8, a8, a9
-    add     a7, a6, a8
+    movi    a9, g_s3_ble_host + S3_BLE_OFF_BONDS
+    add     a7, a9, a8
+    /* Keep a binding only for a typed public/static identity (including
+     * controller-resolved types 2/3) or an RPA resolved by the host. A raw
+     * random address match alone must not restore a previous subscription. */
+    addi    a10, a7, BOND_OFF_ADDR
+    addi    a11, a6, BLE_OFF_PEER_ADDR
+    movi    a12, 6
+    call8   ble_ct_memeq
+    l8ui    a8, a6, BLE_OFF_PEER_ADDR_TYPE
+    beqz    a10, 2f
+    l8ui    a9, a7, BOND_OFF_ADDR_TYPE
+    bne     a8, a9, .Lltk_no_bind
+    beqz    a8, 3f
+    l8ui    a9, a7, BOND_OFF_ADDR + 5
+    srli    a9, a9, 6
+    bnei    a9, 3, .Lltk_no_bind
+    j       3f
+2:  /* A non-identical address could only match via mc_ble_rpa_resolves. */
+    beqz    a8, .Lltk_no_bind
+3:  movi    a8, g_s3_ble_host + S3_BLE_OFF_BONDS
+    sub     a8, a7, a8
+    addi    a8, a8, S3_BOND_OFF_NOTIFY
+    s8i     a8, a6, S3_BLE_OFF_NOTIFY_BOND
+.Lltk_no_bind:
     addi    a7, a7, BOND_OFF_LTK
 
 .Lltk_have:
@@ -911,6 +953,9 @@ s3_hci_on_rx_from_ctrl:
     movi    a10, g_s3_hci_pkt_buf
     movi    a11, 22
     call8   s3_ble_ctrl_send_hci
+    beqz    a10, .Lhrx_ret
+    movi    a8, 0
+    s8i     a8, a6, S3_BLE_OFF_NOTIFY_BOND
     retw.n
 
 .Lltk_neg:
@@ -940,7 +985,6 @@ s3_hci_on_rx_from_ctrl:
     beqz    a5, .Lhrx_ret
     l8ui    a5, a2, 4
     l8ui    a6, a2, 5
-    extui   a6, a6, 0, 4
     slli    a6, a6, 8
     or      a5, a5, a6
     movi    a4, g_s3_hci_conn_handle
@@ -954,6 +998,7 @@ s3_hci_on_rx_from_ctrl:
     movi    a4, 0
     movi    a5, g_s3_llc_enc_state;   s32i a4, a5, 0
     movi    a5, g_s3_supervision_ms;  s32i a4, a5, 0
+    movi    a5, g_s3_tdm_cadence;     s32i a4, a5, 0
     movi    a5, g_s3_conn_intv_ms;    s32i a4, a5, 0
     movi    a5, g_s3_ble_adv_active;  s32i a4, a5, 0
     movi    a5, g_s3_hci_conn_valid;  s32i a4, a5, 0
@@ -979,13 +1024,10 @@ s3_hci_on_rx_from_ctrl:
     movi    a5, g_s3_wedge_ms;        s32i a4, a5, 0
 
     movi    a5, g_s3_ble_host
-    s8i     a4, a5, BLE_OFF_AUTH
-    s8i     a4, a5, BLE_OFF_LTK_FRESH
+    s32i    a4, a5, BLE_OFF_CCCD        /* u16 CCCD + AUTH + KEYED */
+    s16i    a4, a5, BLE_OFF_LTK_FRESH   /* fresh LTK + per-link notify_bond */
     s32i    a4, a5, S3_BLE_OFF_PREP_LEN
-    s8i     a4, a5, BLE_OFF_KEYED
-    s16i    a4, a5, BLE_OFF_CCCD
-    s8i     a4, a5, S3_BLE_OFF_SMP_STAGE
-    s8i     a4, a5, S3_BLE_OFF_SMP_ROUND
+    s16i    a4, a5, S3_BLE_OFF_SMP_STAGE /* stage + round */
     movi    a6, ATT_MTU_DEFAULT
     s16i    a6, a5, BLE_OFF_MTU
 
@@ -1008,7 +1050,7 @@ s3_hci_on_rx_from_ctrl:
 
 /* Encryption Change (0x08) */
 .Lhrx_enc_chg:
-    bltui   a3, 7, .Lhrx_ret
+    bnei    a3, 7, .Lhrx_ret
     movi    a6, g_s3_hci_conn_valid
     l32i    a6, a6, 0
     beqz    a6, .Lhrx_ret
@@ -1019,10 +1061,14 @@ s3_hci_on_rx_from_ctrl:
     movi    a8, g_s3_hci_conn_handle
     l32i    a8, a8, 0
     bne     a7, a8, .Lhrx_ret
-    /* Encryption procedure finished on active handle -> release LLCP hold */
-    call8   _s3_hci_clear_llcp_hold
+    /* Ignore reserved Encryption_Enabled values on a successful LE event. */
     l8ui    a4, a2, 3               /* status */
-    beqz    a4, .Lhrx_enc_ok
+    bnez    a4, 1f
+    l8ui    a5, a2, 6
+    bgeui   a5, 2, .Lhrx_ret
+1:  /* Encryption procedure finished on active handle -> release LLCP hold */
+    call8   _s3_hci_clear_llcp_hold
+    beqz    a4, .Lenc_auth
     /* RC-4: Failed re-encryption on active handle -> queue HCI_Disconnect (0x0406, reason=0x05) */
     movi    a7, g_s3_hci_pkt_buf
     movi    a8, 0x01; s8i a8, a7, 0
@@ -1035,23 +1081,29 @@ s3_hci_on_rx_from_ctrl:
     mov     a10, a7
     movi    a11, 7
     call8   s3_ble_ctrl_send_hci
-    retw.n
-
-.Lhrx_enc_ok:
-    l8ui    a5, a2, 6               /* enc_enabled */
+    movi    a5, 0
+.Lenc_auth:
     movi    a6, g_s3_hci_encrypted
     s32i    a5, a6, 0
     movi    a6, g_s3_ble_host
+    s8i     a5, a6, BLE_OFF_AUTH
     movi    a7, 0
-    beqz    a5, .Lenc_auth
-    movi    a7, 1
-.Lenc_auth:
-    s8i     a7, a6, BLE_OFF_AUTH
-    movi    a7, 0
+    l8ui    a8, a6, BLE_OFF_KEYED
+    s8i     a7, a6, BLE_OFF_KEYED
     bnez    a5, 1f
     s32i    a7, a6, S3_BLE_OFF_PREP_LEN
-1:  s8i     a7, a6, BLE_OFF_KEYED
-    beqz    a5, .Lhrx_ret
+    s16i    a7, a6, BLE_OFF_CCCD
+    s8i     a7, a6, S3_BLE_OFF_NOTIFY_BOND
+    retw.n
+1:  /* One successful encryption change after this link's bonded LTK reply. */
+    beqz    a8, 2f
+    l8ui    a8, a6, S3_BLE_OFF_NOTIFY_BOND
+    beqz    a8, 2f
+    movi    a9, g_s3_ble_host + S3_BLE_OFF_BONDS
+    add     a9, a9, a8
+    l8ui    a8, a9, 0
+    s16i    a8, a6, BLE_OFF_CCCD
+2:
     movi    a6, g_s3_smp_trace; l32i a8, a6, 0; movi a9, 0x00100000; or a8, a8, a9; s32i a8, a6, 0
     /* Encrypted: ask once per link for coex-friendly connection parameters (sent 2s
      * later from hal_ble_poll so MTU/discovery still run at the central's fast interval) */
@@ -1066,7 +1118,7 @@ s3_hci_on_rx_from_ctrl:
     movi    a6, g_ui_ble_pin_active
     beqz    a6, 2f
     s32i    a7, a6, 0
-2:  retw.n
+2:  j       .Ll2_att_rxchk          /* Restored CCCD also negotiates MTU and ends boost */
 
 /* Encryption Key Refresh Complete (0x30) */
 .Lhrx_key_ref:
@@ -1319,7 +1371,19 @@ s3_hci_on_rx_from_ctrl:
     /* Once client enables NUS TX notifications (CCCD != 0), GATT discovery is done -> resume TDM! */
     movi    a7, g_s3_ble_host
     l16ui   a8, a7, BLE_OFF_CCCD
-    beqz    a8, 1f
+    /* RAM-only consent. Never overwrite it before encryption, including
+     * during discovery or on a rejected write. Only exact 0x0001 opts in. */
+    l8ui    a9, a7, S3_BLE_OFF_NOTIFY_BOND
+    beqz    a9, 2f
+    movi    a10, g_s3_hci_encrypted
+    l32i    a10, a10, 0
+    beqz    a10, 2f
+    movi    a11, g_s3_ble_host + S3_BLE_OFF_BONDS
+    add     a11, a11, a9
+    beqi    a8, 1, 3f
+    movi    a10, 0
+3:  s8i     a10, a11, 0
+2:  beqz    a8, 1f
     movi    a8, g_s3_coex_bt_boost_ms
     movi    a9, 0
     s32i    a9, a8, 0
@@ -1358,6 +1422,9 @@ s3_hci_on_rx_from_ctrl:
     /* On PAIRING_REQ (0x01), publish passkey to UI screen (scr_ble_pin) */
     bnei    a8, 0x01, .Ll2_smp_chk_fail
     movi    a7, g_s3_ble_host
+    movi    a8, 0
+    s8i     a8, a7, S3_BLE_OFF_NOTIFY_BOND
+    s16i    a8, a7, BLE_OFF_CCCD
     l32i    a8, a7, BLE_OFF_PASSKEY
     movi    a9, g_ui_ble_pin
     s32i    a8, a9, 0
@@ -1372,14 +1439,14 @@ s3_hci_on_rx_from_ctrl:
     s32i    a8, a9, 0
 .Ll2_smp_run:
     /* PUBLIC_KEY runs an ECDH (plus a key generation if none was pre-computed) inside this
-     * VHCI callback, freezing the ROM kernel and the TDM for a whole scalar multiplication
-     * at 40-80 MHz. Pin BLE on the radio first so a frozen Phase 0 cannot mute the link. */
+     * VHCI callback, freezing the ROM kernel and the TDM for a whole scalar multiplication.
+     * Withdraw Wi-Fi TX first. Keep hardware PTI and the PHY unchanged. */
     movi    a8, g_s3_l2_rx_buf
     l8ui    a8, a8, 0
     bnei    a8, 0x0C, 1f
     movi    a10, 2500
     call8   _s3_hci_arm_llcp_hold
-    movi    a8, s3_coex_force_bt
+    movi    a8, s3_coex_yield_bt
     beqz    a8, 1f
     callx8  a8
 1:  movi    a7, g_s3_ble_host
@@ -1404,6 +1471,13 @@ s3_hci_on_rx_from_ctrl:
 1:  movi    a8, 1
     movi    a9, g_s3_bonds_dirty
     s32i    a8, a9, 0
+    /* Fresh pairing, after the new LTK or identity has actually been stored. */
+    l8ui    a8, a7, S3_BLE_OFF_LAST_BOND
+    bgeui   a8, 4, 2f
+    movi    a9, BLE_BOND_STRIDE
+    mull    a8, a8, a9
+    addi    a8, a8, S3_BOND_OFF_NOTIFY
+    s8i     a8, a7, S3_BLE_OFF_NOTIFY_BOND
 2:
     /* Record last SMP TX opcode in g_s3_smp_trace[15:8]; clear PIN modal on PAIRING_FAILED */
     movi    a8, 0xFE
@@ -1413,7 +1487,8 @@ s3_hci_on_rx_from_ctrl:
     movi    a9, g_ui_ble_pin_active; movi a11, 0; s32i a11, a9, 0
 3:  slli    a8, a8, 8
     movi    a9, g_s3_smp_trace; l32i a11, a9, 0; movi a12, 0xFFFF00FF; and a11, a11, a12; or a11, a11, a8; s32i a11, a9, 0
-    beqz    a10, .Lhrx_ret
+    /* ID_ADDR can complete bonding after an encrypted CCCD write. */
+    beqz    a10, .Ll2_att_rxchk
     mov     a12, a10
     movi    a10, 6                  /* CID = SMP */
     movi    a11, g_s3_l2_tx_buf
@@ -1555,6 +1630,9 @@ _s3_conn_intv:
 .Lci_invalid:
     movi    a4, 0
 .Lci_save:
+    movi    a5, g_s3_tdm_cadence
+    movi    a6, 0
+    s32i    a6, a5, 0
     movi    a5, g_s3_conn_intv_ms
     s32i    a4, a5, 0
     retw.n
@@ -1687,7 +1765,9 @@ _s3_precompute_key:
 
 /* u32 _s3_et_stuck(void) -> 1 if any used EM Exchange Table slot is STARTED (1) or
  * UNDER_PROCESS (2). READY (0) is a normally programmed future event and is ignored. */
+    .pushsection .text._s3_et_stuck, "ax", @progbits
     .align 4
+    .literal_position
     .type _s3_et_stuck, @function
 _s3_et_stuck:
     entry   sp, 16
@@ -1714,6 +1794,7 @@ _s3_et_stuck:
     bnez    a5, 1b
 9:  retw.n
     .size _s3_et_stuck, .-_s3_et_stuck
+    .popsection
 
 /* u32 _s3_wedge_check(u32 now_ms=a2) -> 1 when a link/advertising event has been stuck in
  * STARTED/UNDER_PROCESS with g_xt_irq_rwble frozen for max(500ms, 2 * interval) <= 3000ms.
@@ -2138,9 +2219,8 @@ hal_ble_poll:
      *   - While advertising: every 15s when idle in Phase 1.
      *   - While connected:   every 60s when idle in Phase 1 with no active LLCP hold,
      *     GATT boost, pending scheduler work, or queued NUS TX, AND immediately AFTER an
-     *     RWBLE connection event completed (g_xt_irq_rwble advanced & _s3_et_is_active()==0),
-     *     guaranteeing >=12..39ms before the next scheduled slot so RFPLL tracking never
-     *     collides with RWBLE HW auto-hop or triggers FSMERROR 0x00400800! */
+     *     RWBLE activity followed by an idle ET. The final RFPLL busy
+     *     test must still succeed after pausing automatic tuning. */
     movi    a4, g_s3_rf_track_ms
     l32i    a5, a4, 0
     bnez    a5, 10f
@@ -2624,7 +2704,7 @@ hal_ble_take_bonds_dirty:
 
 /* void hal_ble_diag(u32 *out4=a2)
  *   out[0] = diag_stage (1..8)
- *   out[1] = adv_active | (conn_valid<<8) | (encrypted<<16) | (last_adv_rc<<24)
+ *   out[1] = adv_active | (conn_valid<<8) | (encrypted<<16) | (adv_rc[3:0]<<20) | (disconnect_reason<<24)
  *   out[2] = hci_rx_cnt
  *   out[3] = hci_last_evt */
     .align 4
@@ -2646,7 +2726,11 @@ hal_ble_diag:
     s32i    a5, a2, 4
     movi    a4, g_s3_hci_rx_cnt;     l32i a5, a4, 0
     slli    a5, a5, 16
-    movi    a4, g_xt_irq_cnt;        l32i a6, a4, 0
+    /* Sum the two source counters on demand instead of maintaining
+     * an additional shared total on every IRQ12 and IRQ13 entry. */
+    movi    a4, g_xt_irq_rwble;      l32i a6, a4, 0
+    movi    a4, g_xt_irq_btbb;       l32i a7, a4, 0
+    add     a6, a6, a7
     extui   a6, a6, 0, 16
     or      a5, a5, a6
     s32i    a5, a2, 8

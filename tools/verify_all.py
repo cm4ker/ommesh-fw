@@ -4,7 +4,7 @@
 Verifies:
 1. Firmware purity: arch/, boards/, include/ hold only hand-written asm/ld/inc (0 .c/.cpp/.rs);
    shared logic lives in freestanding C under src/ (compiled -ffreestanding -nostdlib).
-2. All 33 live QEMU execution suites (11 unified freestanding C suites x 3 ISAs: ARM, RV32, Xtensa):
+2. Live QEMU execution suites on ARM, RV32 and Xtensa:
    - Crypto engine (SHA-256, HMAC-SHA256, SHA-512, AES-128, Ed25519 orlp, X25519 ECDH)
    - Integrated protocol + REAL crypto + radio driver (SX1262 / LR2021)
    - OTA engine (DEFLATE/zlib + zopfli, bsdiff40, Ed25519 MCFW, MCIP in-place + resume + rollback,
@@ -16,6 +16,7 @@ Verifies:
    - Wi-Fi / TCP / HTTP / MQTT / ESP-NOW networking stack
    - Mock-I2C sensor driver suite (all 9 sensors, power-down, fault injection, CLI, MCRS calibration, air LPP)
    - Hardware BLE driver / transport suite (ARM S140 SoftDevice, RV32 C6 host bridge, Xtensa S3 HCI bridge)
+   - ESP32-S3 BLE/Wi-Fi coexistence with simulated registers and IRQ timing
 3. Full build & validation of all 18 firmware images across all 10 boards + 2 standalone nRF52840 installers:
    - 8 nRF52840 .uf2 images: UF2 headers, family 0xADA52840, base 0x26000, Cortex-M4 vector table,
      MCRS-NRF SHA-256 trailer, AND zero-CRC Nordic CRC-16 == 0x0000 (dev.23)!
@@ -273,10 +274,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             ("ui-ota", f"{arch}-ui-ota", arch, [*xt_div, *proto_ui, *crt, "tests/test_ui_ota.c"]),
             ("wifi", f"{arch}-wifi", arch, [
                 *crypto,
-                *xt_div,
-                _rel_mod(arch, "core", "packet"),
-                _rel_mod(arch, "core", "mesh"),
-                _rel_mod(arch, "core", "radio_math"),
+                *core, _rel_mod(arch, "proto", "mcep_ext"),
                 _rel_mod(arch, "proto", "bridge_net"),
                 _rel_mod(arch, "proto", "timesync"),
                 _rel_mod(arch, "proto", "timeserve"),
@@ -304,6 +302,11 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 *crt, "tests/test_spooler.c",
             ]),
         ]
+        if arch == "xtensa":
+            arch_suites.append(("coex", "xtensa-coex", arch, [
+                *xt_div, *crt, "src/app/app_common.c", "src/ble/att.c",
+                "tests/coex_xtensa_wrap.S", "tests/test_coex_xtensa.c",
+            ]))
         if arch == "arm":
             arch_suites.append(("promicro-identity", "arm-promicro-identity", arch, [
                 *crypto, *core, *proto_no_ui, *ota, *net, radio,
@@ -609,7 +612,7 @@ def main():
 
     ap = argparse.ArgumentParser(description="ommesh-fw end-to-end verification suite")
     ap.add_argument("--arch", action="append", help="Filter architectures (arm, rv32, xtensa; comma-separated or repeatable)")
-    ap.add_argument("--suite", action="append", help="Filter QEMU suites (crypto, protocol, ota, ble, rs-ext, proto-parity, gps-runtime, ui-ota, wifi, sensors, ble-drv, comp-identity, or <arch>-<suite>)")
+    ap.add_argument("--suite", action="append", help="Filter QEMU suites (crypto, protocol, ota, ble, rs-ext, proto-parity, gps-runtime, ui-ota, wifi, sensors, ble-drv, coex, comp-identity, or <arch>-<suite>)")
     ap.add_argument("--board", action="append", help="Filter board builds (comma-separated or repeatable)")
     ap.add_argument("--only-qemu", action="store_true", help="Run purity + QEMU suites only (skip firmware builds)")
     ap.add_argument("--only-build", action="store_true", help="Run purity + firmware builds only (skip QEMU suites)")

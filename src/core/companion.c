@@ -1665,6 +1665,42 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     }
 }
 
+/* The LAN transport has no pairing step. Never export the pairing PIN or
+ * expose the identity, signing service or privileged console over this link.
+ * A null request ends only the TCP client's contact walk. */
+u32 mc_companion_handle_tcp(NodeState *node, const u8 *frame, u32 len, u8 *out) {
+    static u32 version;
+    if (!frame) {
+        mc_companion_cancel_iter(COMP_LINK_TCP);
+        version = 0u;
+        return 0u;
+    }
+    if (len < 4u || !out || !node) return 0u;
+    switch (frame[3]) {
+    case CMD_EXPORT_PRIVATE_KEY: case CMD_IMPORT_PRIVATE_KEY:
+    case CMD_SET_DEVICE_PIN: case CMD_FACTORY_RESET: case CMD_REBOOT:
+    case CMD_SIGN_START: case CMD_SIGN_DATA: case CMD_SIGN_FINISH:
+    case CMD_RUN_CLI_COMMAND:
+        out[3] = RESP_CODE_ERR;
+        out[4] = ERR_CODE_UNSUPPORTED_CMD;
+        return wrap_frame(out, 2u);
+    default:
+        break;
+    }
+    u8 link = g_comp_active_link, remote = g_comp_cli_non_serial;
+    u32 saved = g_comp_app_ver;
+    g_comp_active_link = COMP_LINK_TCP;
+    g_comp_cli_non_serial = 1u;
+    g_comp_app_ver = version;
+    u32 n = mc_companion_handle_frame(node, frame, len, out, 260u);
+    if (n >= 11u && out[3] == RESP_CODE_DEVICE_INFO) memset(out + 7, 0, 4u);
+    version = g_comp_app_ver;
+    g_comp_app_ver = saved;
+    g_comp_cli_non_serial = remote;
+    g_comp_active_link = link;
+    return n;
+}
+
 void mc_companion_cancel_iter(u8 owner) {
     if (owner == COMP_LINK_NONE || g_comp_iter_owner == owner) {
         g_comp_contact_iter = 0u;

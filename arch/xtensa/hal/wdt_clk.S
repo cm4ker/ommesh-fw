@@ -6,7 +6,7 @@
  *   TIMG0 WDT = 0x6001F048 (WDTWPROTECT 0x6001F064)
  *   TIMG1 WDT = 0x60020048 (WDTWPROTECT 0x60020064)
  *   SYSTIMER  = 0x60023000 (CONF +0x00, UNIT0_OP +0x04, VAL_HI +0x40, VAL_LO +0x44)
- * Windowed ABI, dc232b + ESP32-S3 compatible (uses xt_udiv64_32, no quou/remu).
+ * Windowed ABI, dc232b + ESP32-S3 compatible (no quou/remu).
  * ============================================================================ */
 
 .equ RTC_CNTL_BASE,             0x60008000
@@ -222,8 +222,7 @@ hal_millis:
 .Lms_read:
     l32i    a10, a4, SYSTIMER_UNIT0_HI_OFF   /* hi (20 bits) */
     l32i    a11, a4, SYSTIMER_UNIT0_LO_OFF   /* lo (32 bits) */
-    movi    a12, 16000                       /* 16 MHz / 16000 = 1 kHz (ms) */
-    call8   xt_udiv64_32
+    call8   xt_systimer_millis               /* exact 16 MHz to 1 kHz */
     mov     a2, a10
     retw.n
     .size hal_millis, .-hal_millis
