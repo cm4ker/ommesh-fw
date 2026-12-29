@@ -125,23 +125,24 @@ class TestOmmeshFlashP0(unittest.TestCase):
                 self.assertIn("No new UF2 bootloader drive", str(ctx.exception))
 
     def test_uf2_heltec_bootloader_without_nrf_text(self):
-        # The T114 bootloader reports the module family without the CPU or display.
-        with tempfile.TemporaryDirectory() as td:
-            drive = Path(td)
-            info = "UF2 Bootloader 0.9.2\r\nModel: HT-n5262\r\nBoard-ID: HT-n5262\r\n"
-            (drive / "INFO_UF2.TXT").write_text(info, encoding="utf-8")
-            for board in ("heltec-t114", "heltec-t096", "heltec-mesh-pocket"):
-                self.assertEqual(ommesh_flash._select_uf2_drive(board, str(drive), None), drive)
-                self.assertFalse(ommesh_flash._check_uf2_drive_board(drive, board)[0])
-                with mock.patch.object(ommesh_flash, "_find_uf2_drives", side_effect=[[], [drive]]), \
-                     mock.patch.object(ommesh_flash, "_touch_1200_baud"):
-                    self.assertEqual(ommesh_flash._select_uf2_drive(board, None, "COM9"), drive)
-                with mock.patch.object(ommesh_flash, "_find_uf2_drives", return_value=[drive]):
-                    with self.assertRaisesRegex(RuntimeError, "--drive"):
-                        ommesh_flash._select_uf2_drive(board, None, None)
-            for board in ("t-echo", "promicro"):
-                with self.assertRaises(RuntimeError):
-                    ommesh_flash._select_uf2_drive(board, str(drive), None)
+        # The T114/T096 bootloaders report the module family (HT-n5262 / HT-n5262G) without CPU/display.
+        for mod in ("HT-n5262", "HT-n5262G"):
+            with tempfile.TemporaryDirectory() as td:
+                drive = Path(td)
+                info = f"UF2 Bootloader 0.9.2\r\nModel: {mod}\r\nBoard-ID: {mod}\r\n"
+                (drive / "INFO_UF2.TXT").write_text(info, encoding="utf-8")
+                for board in ("heltec-t114", "heltec-t096", "heltec-mesh-pocket"):
+                    self.assertEqual(ommesh_flash._select_uf2_drive(board, str(drive), None), drive)
+                    self.assertFalse(ommesh_flash._check_uf2_drive_board(drive, board)[0])
+                    with mock.patch.object(ommesh_flash, "_find_uf2_drives", side_effect=[[], [drive]]), \
+                         mock.patch.object(ommesh_flash, "_touch_1200_baud"):
+                        self.assertEqual(ommesh_flash._select_uf2_drive(board, None, "COM9"), drive)
+                    with mock.patch.object(ommesh_flash, "_find_uf2_drives", return_value=[drive]):
+                        with self.assertRaisesRegex(RuntimeError, "--drive"):
+                            ommesh_flash._select_uf2_drive(board, None, None)
+                for board in ("t-echo", "promicro"):
+                    with self.assertRaises(RuntimeError):
+                        ommesh_flash._select_uf2_drive(board, str(drive), None)
 
     def test_uf2_shared_heltec_tokens_do_not_override_model_or_mcu(self):
         with tempfile.TemporaryDirectory() as td:

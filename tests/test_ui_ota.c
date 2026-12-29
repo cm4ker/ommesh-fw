@@ -87,7 +87,7 @@ static void reset_all(void) {
 }
 
 int test_main(void) {
-    /* 1. Button intents + OLED y=10 full divider + Companion/Repeater role split */
+    /* 1. Button intents + OLED dual-color-safe y=13 divider & y=16 clean gap + Companion/Repeater split */
     reset_all();
     mc_ui_btn_event(t_ui, 1, 0);
     mc_ui_btn_event(t_ui, 0, 80);
@@ -101,14 +101,21 @@ int test_main(void) {
     ui_set_role(t_ui, t_node, MC_ADV_TYPE_REPEATER);
     CHECK(ui_call_render(t_ui, t_node, 500, t_fb1) != 0, "rptr_home_render");
 
-    u8 y10_mask = 0x04;
-    for (u32 x = 0; x < 128; x++) y10_mask &= t_fb1[128 + x];
-    CHECK_EQ(y10_mask, 0x04, "oled_y10_divider_rule");
+    /* OLED y=13 divider (page 1 bit 5 = 0x20) + y=16 clean gap (page 2 bit 0 = 0x01 == 0)
+     * guarantees 100% pure Yellow header (y=0..15) / pure Blue body (y=17..63) on 2-color OLED! */
+    u8 y13_mask = 0x20;
+    u8 y16_or = 0x00;
+    for (u32 x = 0; x < 128; x++) {
+        y13_mask &= t_fb1[128 + x];
+        y16_or   |= (u8)(t_fb1[256 + x] & 0x01u);
+    }
+    CHECK_EQ(y13_mask, 0x20, "oled_y13_divider_rule");
+    CHECK_EQ(y16_or, 0x00, "oled_y16_dualcolor_clean_gap");
 
     ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
     CHECK(ui_call_render(t_ui, t_node, 500, t_fb2) != 0, "comp_home_render");
     CHECK(t_fnv1a(t_fb1, 128) != t_fnv1a(t_fb2, 128), "role_header_differs");
-    t_pass("ui_btn_intents_y10_rule_and_role_split");
+    t_pass("ui_btn_intents_y13_dualcolor_and_role_split");
 
     /* 2. Mock-Free Messages Screen (Empty vs 1 Cyrillic Msg vs 2 Cyrillic Msgs on EPD) */
     reset_all();
@@ -238,10 +245,19 @@ int test_main(void) {
     CHECK_EQ(g_ui_ota_state, OTA_UI_IDLE, "ota_err_dismiss");
     t_pass("ui_ota_progress_monotonic_and_error_dismiss");
 
-    /* 6. All 5 Display Surfaces (0..4) + 2-Band Streaming Parity on TFT 160x80 */
+    /* 6. All 6 Display Surfaces (0..5, incl. native 320x240 banded) + 2-Band Parity on TFT 160x80 */
     g_ui_ota_state = OTA_UI_PROMPT;
     for (u32 m = 0; m < 5; m++) {
         CHECK(ui_call_surface(t_ui, t_node, 7000, t_surf, m) != 0, "all_5_surfaces");
+    }
+    /* Mode 5 (native M5Stack 320x240 RGB565): verify top & bottom 32-row bands render non-zero */
+    {
+        u32 mab_top = 5u | (0u << 8) | (32u << 20);
+        u32 mab_bot = 5u | (208u << 8) | (32u << 20);
+        CHECK(ui_call_surface(t_ui, t_node, 7000, t_surf, mab_top) != 0, "m5stack_320x240_top_band");
+        u32 h_m5_top = t_fnv1a(t_surf, 32u * 640u);
+        CHECK(ui_call_surface(t_ui, t_node, 7000, t_surf, mab_bot) != 0, "m5stack_320x240_bot_band");
+        CHECK(t_fnv1a(t_surf, 32u * 640u) != h_m5_top, "m5stack_320x240_bands_distinct");
     }
     ui_call_render(t_ui, t_node, 7000, t_fb1);
     CHECK(ui_call_surface(t_ui, t_node, 7000, t_surf, 1) != 0, "tft_160x80_full");
@@ -250,20 +266,27 @@ int test_main(void) {
     mc_ui_render_last_band(1, 0, 40, t_surf);
     mc_ui_render_last_band(1, 40, 40, t_surf + 12800);
     CHECK_EQ(t_fnv1a(t_surf, 25600), h_full, "tft_160x80_band_parity");
-    t_pass("ui_5_surfaces_and_band_streaming_parity");
+    t_pass("ui_6_surfaces_and_band_streaming_parity");
 
 #if defined(ARCH_XTENSA)
     /* MCRS screen META and native-band requests resolve the board ID / g_board_desc. */
     const u8 meta[] = { MCEP_OPCODE, MCEP_SUB_SCREEN, 0 };
-    const u8 boards[] = { BOARD_HELTEC_V3, BOARD_HELTEC_V4, BOARD_T3S3, BOARD_HELTEC_PAPER };
+    const u8 boards[] = { BOARD_HELTEC_V3, BOARD_HELTEC_V4, BOARD_T3S3, BOARD_HELTEC_PAPER, BOARD_M5STACK_E22 };
     for (u32 b = 0; b < sizeof(boards); b++) {
         u32 paper = boards[b] == BOARD_HELTEC_PAPER;
+        u32 m5    = boards[b] == BOARD_M5STACK_E22;
         t_node[NODE_OFF_BOARD_ID] = boards[b];
         CHECK(mc_ui_handle_screen_bin(t_node, meta, sizeof(meta), t_fb2, sizeof(t_fb2)) >= 25u, "xt_screen_meta");
-        CHECK_EQ(t_fb2[9], paper ? 4u : 0u, "xt_screen_mode");
-        CHECK_EQ(rd_le16(t_fb2 + 10), paper ? 250u : 128u, "xt_screen_width");
-        CHECK_EQ(rd_le16(t_fb2 + 12), paper ? 122u : 64u, "xt_screen_height");
+        CHECK_EQ(t_fb2[9], m5 ? 5u : (paper ? 4u : 0u), "xt_screen_mode");
+        CHECK_EQ(rd_le16(t_fb2 + 10), m5 ? 320u : (paper ? 250u : 128u), "xt_screen_width");
+        CHECK_EQ(rd_le16(t_fb2 + 12), m5 ? 240u : (paper ? 122u : 64u), "xt_screen_height");
     }
+    t_node[NODE_OFF_BOARD_ID] = BOARD_M5STACK_E22;
+    const u8 m5_row[] = { MCEP_OPCODE, MCEP_SUB_SCREEN, 1, 0xff, 239, 1, 0, 0, 200 };
+    CHECK_EQ(mc_ui_handle_screen_bin(t_node, m5_row, sizeof(m5_row), t_fb2, sizeof(t_fb2)),
+             8u + 200u, "m5stack_last_row_chunk");
+    CHECK(t_fb2[3] == 5u && t_fb2[4] == 239u && t_fb2[5] == 1u &&
+          t_fb2[6] == 200u && t_fb2[7] == 1u, "m5stack_last_row_header");
     t_node[NODE_OFF_BOARD_ID] = BOARD_HELTEC_PAPER;
     const u8 last_row[] = { MCEP_OPCODE, MCEP_SUB_SCREEN, 1, 0xff, 121, 1, 0, 0, 40 };
     CHECK_EQ(mc_ui_handle_screen_bin(t_node, last_row, sizeof(last_row), t_fb2, sizeof(t_fb2)),

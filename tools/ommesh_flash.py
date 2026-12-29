@@ -363,14 +363,16 @@ _HELTEC_HT_N5262_TOKENS = {
 
 
 def _heltec_module_info(low: str) -> bool:
-    # Some Heltec UF2 volumes name only the module. Neither field identifies
-    # the board variant, so this is not a T114/T096/Mesh Pocket model match.
+    # Some Heltec UF2 volumes name only the module (HT-n5262 / HT-n5262G). Neither field
+    # identifies the board variant, so this is not a T114/T096/Mesh Pocket model match.
     fields = {}
     for line in low.splitlines():
         key, sep, value = line.partition(":")
         if sep:
             fields[key.strip()] = value.strip()
-    return fields.get("model") == "ht-n5262" and fields.get("board-id") == "ht-n5262"
+    mod = fields.get("model", "")
+    bid = fields.get("board-id", "")
+    return mod in ("ht-n5262", "ht-n5262g") and bid in ("ht-n5262", "ht-n5262g")
 
 
 def _check_uf2_drive_board(drive: Path, board: str, force: bool = False) -> tuple[bool, str]:

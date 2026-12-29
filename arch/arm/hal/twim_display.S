@@ -112,6 +112,13 @@
 disp_dma_buf:
     .space DISP_DMA_BUF_SIZE
 
+#if ARM_DISP_SSD1681
+    .section .bss.epd200_fb, "aw", %nobits
+    .balign 4
+epd200_fb:
+    .space 5000                     /* 25 cols x 200B rotated 270 deg SSD1681 RAM snapshot */
+#endif
+
     .section .bss.twim, "aw", %nobits
     .balign 4
 twim_rx_bounce:
@@ -127,7 +134,7 @@ disp_last_hash:
     .word 0
 #if ARM_DISP_SSD1681
 epd_sync_pending:
-    .word 0
+    .word 0                         /* 0=idle, 1=sync frozen epd200_fb -> base RAM 0x26 */
 #endif
 
 /* Internal helper: _twim_cfg_pin(u32 pin=r0, u32 cnf=r1) */
@@ -711,22 +718,87 @@ _epd_wait_busy:
 #endif /* ARM_DISP_HAS_EPD */
 
 #if ARM_DISP_SSD1681
-/* Internal: _epd200_write_ram(u8 ram_cmd=r0, u32 invert_mask=r1)
- * Streams 200x200 mode-3 UI rotated 270 deg (GxEPD2 rot 3) into SSD1681 RAM (0x24/0x26). */
-    .section .text._epd200_write_ram, "ax", %progbits
+/* Internal: u32 _epd200_render_fb(void)
+ * Renders all 25 bands of 200x200 mode-3 UI rotated 270 deg (GxEPD2 rot 3)
+ * into epd200_fb[5000] and returns FNV-1a hash (| 1) in r0.
+ * Register map: r4=fnv_hash, r5=epd200_fb dst, r6=band k (0..24),
+ *               r7=disp_dma_buf, r8=fnv_prime, r9=phys_y, r10=px, r11=px>>3. */
+    .section .text._epd200_render_fb, "ax", %progbits
     .balign 4
-    .type _epd200_write_ram, %function
+    .type _epd200_render_fb, %function
     .thumb_func
-_epd200_write_ram:
+_epd200_render_fb:
     push    {r4-r11, lr}
-    sub     sp, sp, #8
+    sub     sp, sp, #4              /* 8-byte SP alignment for C call */
+    ldr     r4, =0x811C9DC5
+    ldr     r5, =epd200_fb
+    movs    r6, #0
+    ldr     r7, =disp_dma_buf
+    ldr     r8, =0x01000193
+.Le2r_band:
+    /* Render 8 visual rows (py = 8*k .. 8*k+7) into disp_dma_buf (200B) */
+    movs    r0, #3                  /* mode = 3 (200x200 EPD) */
+    lsls    r1, r6, #3              /* band_y0 = 8 * k */
+    movs    r2, #8                  /* band_h = 8 */
+    mov     r3, r7
+    bl      mc_ui_render_last_band
+
+    /* Transpose 8x200 -> 200 vertical bytes (phys_y = 0..199, px = 199 - phys_y) */
+    movs    r9, #0                  /* phys_y */
+    movs    r10, #199               /* px */
+.Le2r_col:
+    lsrs    r11, r10, #3            /* px >> 3 */
+    and     r12, r10, #7            /* px & 7 */
+    movs    r3, #0x80
+    lsr     r3, r3, r12             /* src_bit */
+    add     r2, r7, r11             /* src_ptr */
+    movs    r0, #0                  /* out_byte */
+    movs    r1, #8
+1:
+    ldrb    r12, [r2]
+    adds    r2, r2, #25
+    lsls    r0, r0, #1
+    tst     r12, r3
+    it      ne
+    orrne   r0, r0, #1
+    subs    r1, r1, #1
+    bne     1b
+    strb    r0, [r5, r9]
+    eor     r4, r4, r0
+    mul     r4, r4, r8
+    adds    r9, r9, #1
+    subs    r10, r10, #1
+    cmp     r9, #200
+    blo     .Le2r_col
+
+    adds    r5, r5, #200
+    adds    r6, r6, #1
+    cmp     r6, #25
+    blo     .Le2r_band
+
+    orr     r0, r4, #1
+    add     sp, sp, #4
+    pop     {r4-r11, pc}
+    .size _epd200_render_fb, . - _epd200_render_fb
+    .ltorg
+
+/* Internal: _epd200_tx_fb(u8 ram_cmd=r0, u32 invert_mask=r1)
+ * Streams the frozen epd200_fb[5000] snapshot into SSD1681 RAM (0x24 or 0x26).
+ * When invert_mask != 0, streams bitwise-inverted bytes (used once on boot/wake). */
+    .section .text._epd200_tx_fb, "ax", %progbits
+    .balign 4
+    .type _epd200_tx_fb, %function
+    .thumb_func
+_epd200_tx_fb:
+    push    {r4-r8, lr}
+    sub     sp, sp, #8              /* 6 regs (24B) + 8B = 32B (8-byte aligned) */
     ldr     r4, =g_board_desc
     mov     r5, r0                  /* ram_cmd (0x24 or 0x26) */
-    mov     r6, r1                  /* 0x00 normal or 0xFF inverted */
-    ldr     r7, =disp_dma_buf
-    movs    r8, #0                  /* band k = 0..24 (phys_x byte col) */
-.Le2w_band:
-    strb    r8, [sp, #0]
+    mov     r8, r1                  /* 0x00 normal or 0xFF inverted */
+    ldr     r6, =epd200_fb          /* src column ptr */
+    movs    r7, #0                  /* band k = 0..24 (phys_x byte col) */
+.Le2t_band:
+    strb    r7, [sp, #0]
     movs    r0, #0x4E
     mov     r1, sp
     movs    r2, #1
@@ -750,55 +822,32 @@ _epd200_write_ram:
     movs    r1, #1
     bl      hal_gpio_write
 
-    /* Render 8 visual rows (py = 8*k .. 8*k+7) into disp_dma_buf + 200 (200B) */
-    movs    r0, #3                  /* mode = 3 (200x200 EPD) */
-    lsls    r1, r8, #3              /* band_y0 = 8 * k */
-    movs    r2, #8                  /* band_h = 8 */
-    add     r3, r7, #200
-    bl      mc_ui_render_last_band
-
-    /* Transpose 8x200 -> 200 vertical bytes (phys_y = 0..199, px = 199 - phys_y) */
-    movs    r9, #0                  /* phys_y */
-    movs    r10, #199               /* px */
-.Le2w_col:
-    lsrs    r11, r10, #3            /* px >> 3 */
-    and     r12, r10, #7            /* px & 7 */
-    movs    r3, #0x80
-    lsr     r3, r3, r12             /* src_bit */
-    add     r2, r7, #200
-    add     r2, r2, r11             /* src_ptr */
-    movs    r0, #0                  /* out_byte */
-    movs    r1, #8
-1:
-    ldrb    r12, [r2]
-    adds    r2, r2, #25
-    lsls    r0, r0, #1
-    tst     r12, r3
-    it      ne
-    orrne   r0, r0, #1
-    subs    r1, r1, #1
-    bne     1b
-    eor     r0, r0, r6
-    strb    r0, [r7, r9]
-    adds    r9, r9, #1
-    subs    r10, r10, #1
-    cmp     r9, #200
-    blo     .Le2w_col
-
-    mov     r0, r7
-    movs    r1, #200
+    cmp     r8, #0
+    beq     2f
+    ldr     r0, =disp_dma_buf
+    movs    r1, #0
+1:  ldr     r2, [r6, r1]
+    mvn     r2, r2
+    str     r2, [r0, r1]
+    adds    r1, r1, #4
+    cmp     r1, #200
+    blo     1b
+    b       3f
+2:  mov     r0, r6
+3:  movs    r1, #200
     bl      _disp_spi_tx
     ldrb    r0, [r4, #BDESC_DISP_CS]
     movs    r1, #1
     bl      hal_gpio_write
 
-    adds    r8, r8, #1
-    cmp     r8, #25
-    blo     .Le2w_band
+    adds    r6, r6, #200
+    adds    r7, r7, #1
+    cmp     r7, #25
+    blo     .Le2t_band
 
     add     sp, sp, #8
-    pop     {r4-r11, pc}
-    .size _epd200_write_ram, . - _epd200_write_ram
+    pop     {r4-r8, pc}
+    .size _epd200_tx_fb, . - _epd200_tx_fb
     .ltorg
 #endif /* ARM_DISP_SSD1681 */
 
@@ -995,6 +1044,9 @@ hal_display_init:
     movs    r0, #0x20; movs r1, #0; movs r2, #0;                bl _disp_spi_cmd
     bl      _epd_wait_busy
     movs    r0, #0x32; ldr r1, =.Lssd1681_lut;   movs r2, #153; bl _disp_spi_cmd /* GxEPD2 partial LUT */
+    ldr     r0, =epd_sync_pending
+    movs    r1, #0
+    str     r1, [r0]
 #endif
 .Ldisp_epd_mark:
     ldr     r0, =disp_on_flag
@@ -1220,58 +1272,45 @@ hal_display_blit_1bit:
 #endif /* ARM_DISP_HAS_TFT */
 
 #if ARM_DISP_SSD1681
-    /* Type 4: SSD1681 200x200 (T-Echo) with async non-blocking partial/full drive */
+    /* Type 4: SSD1681 200x200 (T-Echo) with async flicker-free partial drive.
+     * Frame is rendered once into epd200_fb[5000] so deferred 0x26 sync in hal_display_poll()
+     * always mirrors the exact bytes drawn to glass (immune to UI mutations during BUSY). */
 .Lblit_epd200:
     bl      hal_display_poll
     cmp     r0, #0
     bne     .Lblit_done
 
-    ldr     r4, =0x811C9DC5
-    movs    r6, #0
-    ldr     r7, =disp_dma_buf
-.Lblit_e200_hash:
-    movs    r0, #3
-    mov     r1, r6
-    movs    r2, #8
-    mov     r3, r7
-    bl      mc_ui_render_last_band
-    movs    r1, #200
-    ldr     r2, =0x01000193
-1:  subs    r1, r1, #1
-    ldrb    r3, [r7, r1]
-    eor     r4, r4, r3
-    mul     r4, r4, r2
-    cmp     r1, #0
-    bne     1b
-    adds    r6, r6, #8
-    cmp     r6, #200
-    blo     .Lblit_e200_hash
-
-    orr     r4, r4, #1
+    bl      _epd200_render_fb       /* r0 = FNV-1a hash|1 of epd200_fb[5000] */
+    mov     r4, r0
     ldr     r6, =disp_on_flag
-    ldr     r0, [r6]                /* prev state: 1=first/full, 2=active/partial */
+    ldr     r0, [r6]                /* prev state: 1=first/wake, 2=active/partial */
     ldr     r7, =disp_last_hash
     cmp     r0, #2
     bne     2f
     ldr     r1, [r7]
     cmp     r1, r4
     beq     .Lblit_done
-2:  mov     r11, r0                 /* save prev disp_on_flag (1 -> full inverse base) */
+2:  mov     r11, r0                 /* save prev disp_on_flag */
     str     r4, [r7]
     movs    r0, #2
     str     r0, [r6]
 
     cmp     r11, #2
     beq     3f
+    /* First draw after init/wake: white border + inverse base RAM 0x26 (drives every pixel
+     * cleanly in a single 0xCF partial cycle without multi-flash 0xF7 flicker). */
+    movs    r0, #0x3C; ldr r1, =.Lb_05; movs r2, #1; bl _disp_spi_cmd
     movs    r0, #0x26
-    movs    r1, #0xFF               /* full refresh: inverse frame into base RAM 0x26 */
-    bl      _epd200_write_ram
-3:  movs    r0, #0x24
-    movs    r1, #0x00               /* new frame into RAM 0x24 */
-    bl      _epd200_write_ram
+    movs    r1, #0xFF
+    bl      _epd200_tx_fb
+    b       4f
+3:  /* Normal partial update: Hi-Z border (zero border flicker) */
+    movs    r0, #0x3C; ldr r1, =.Lb_80; movs r2, #1; bl _disp_spi_cmd
+4:  movs    r0, #0x24
+    movs    r1, #0x00
+    bl      _epd200_tx_fb
     movs    r0, #0x22; ldr r1, =.Lb_cf; movs r2, #1; bl _disp_spi_cmd
     movs    r0, #0x20; movs r1, #0; movs r2, #0;     bl _disp_spi_cmd
-    /* Non-blocking: defer 0x26 base-RAM sync until BUSY goes LOW in hal_display_poll() */
     ldr     r6, =epd_sync_pending
     movs    r0, #1
     str     r0, [r6]
@@ -1370,7 +1409,7 @@ hal_display_blit_1bit:
     .thumb_func
 hal_display_poll:
 #if ARM_DISP_HAS_EPD
-    push    {r4-r5, lr}
+    push    {r4-r6, lr}
     ldr     r4, =disp_on_flag
     ldr     r0, [r4]
     cmp     r0, #0
@@ -1395,18 +1434,18 @@ hal_display_poll:
     ldr     r0, [r4]
     cmp     r0, #0
     beq     .Ldp_idle
-    movs    r0, #0
-    str     r0, [r4]
+    movs    r1, #0
+    str     r1, [r4]
     movs    r0, #0x26
-    movs    r1, #0x00               /* sync base RAM 0x26 for next partial refresh */
-    bl      _epd200_write_ram
+    movs    r1, #0x00
+    bl      _epd200_tx_fb           /* sync frozen epd200_fb -> base RAM 0x26 */
 #endif
 .Ldp_idle:
     movs    r0, #0
-    pop     {r4-r5, pc}
+    pop     {r4-r6, pc}
 .Ldp_busy:
     movs    r0, #1
-    pop     {r4-r5, pc}
+    pop     {r4-r6, pc}
     .ltorg
 #else
     movs    r0, #0

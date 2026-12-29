@@ -68,18 +68,19 @@ static u8 resolve_native_surface(const NodeState *node) {
     if (bd && (bid == 0u || bid == bd->board_id)) {
         switch (bd->disp_type) {
             case DISP_TYPE_ST7735:      return 1u; /* 160x80 RGB565 */
-            case DISP_TYPE_ST7789:
-            case DISP_TYPE_ILI9342:     return 2u; /* 240x135 RGB565 */
+            case DISP_TYPE_ST7789:      return 2u; /* 240x135 RGB565 */
             case DISP_TYPE_SSD1681:     return 3u; /* 200x200 1-bit EPD */
             case DISP_TYPE_SSD1680:
             case DISP_TYPE_SSD1682_FC1: return 4u; /* 250x122 1-bit EPD */
+            case DISP_TYPE_ILI9342:     return 5u; /* 320x240 RGB565 */
             default:                    return 0u; /* 128x64 1-bit OLED */
         }
     }
     if (bid == BOARD_T096) return 1u;                              /* 160x80 RGB565 */
-    if (bid == BOARD_T114 || bid == BOARD_M5STACK_E22) return 2u;  /* 240x135 RGB565 */
+    if (bid == BOARD_T114) return 2u;                              /* 240x135 RGB565 */
     if (bid == BOARD_TECHO) return 3u;                             /* 200x200 1-bit EPD */
     if (bid == BOARD_MESHPOCKET || bid == BOARD_HELTEC_PAPER) return 4u; /* 250x122 1-bit EPD */
+    if (bid == BOARD_M5STACK_E22) return 5u;                       /* 320x240 RGB565 */
     return 0u;                                                     /* 128x64 1-bit OLED */
 }
 
@@ -89,6 +90,7 @@ static void surface_geom(u8 mode, u16 *w, u16 *h, u16 *stride) {
         case 2u: *w = 240u; *h = 135u; *stride = 480u; break;
         case 3u: *w = 200u; *h = 200u; *stride = 25u;  break;
         case 4u: *w = 250u; *h = 122u; *stride = 32u;  break;
+        case 5u: *w = 320u; *h = 240u; *stride = 640u; break;
         default: *w = 128u; *h = 64u;  *stride = 128u; break;
     }
 }
@@ -252,7 +254,7 @@ u32 mc_ui_handle_screen_bin(const NodeState *node, const u8 *in, u32 in_len, u8 
     }
 
     /* kind=1: Render surface band & return slice:
-     *   in[3]    = surf_mode (0..4, or 0xFF = native)
+     *   in[3]    = surf_mode (0..5, or 0xFF = native)
      *   in[4]    = y0 (start row)
      *   in[5]    = rows (band height; ignored for mode 0 which always renders full 128x64)
      *   in[6..7] = byte_off (u16 LE offset within rendered band)
@@ -260,7 +262,7 @@ u32 mc_ui_handle_screen_bin(const NodeState *node, const u8 *in, u32 in_len, u8 
     if (kind == 1u && in_len >= 9u) {
         u8 mode = in[3];
         if (mode == 0xFFu) mode = resolve_native_surface(node);
-        if (mode > 4u) return 0u;
+        if (mode > 5u) return 0u;
 
         u16 sw = 128u, sh = 64u, stride = 128u;
         surface_geom(mode, &sw, &sh, &stride);

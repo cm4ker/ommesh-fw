@@ -172,7 +172,7 @@ int test_main(void) {
     CHECK(mlen >= 11u && resp[0] == MCEP_OPCODE && resp[1] == MCEP_SUB_INFO && resp[3] == MCEP_BOARD_M5STACK_E22, "mcep_sub_info_board");
     u8 scr_req[3] = { MCEP_OPCODE, MCEP_SUB_SCREEN, 0x00u };
     u32 slen = mc_ui_handle_screen_bin(&node, scr_req, 3u, resp, sizeof(resp));
-    CHECK(slen >= 25u && resp[9] == 2u && mc_rd_le16(resp + 10u) == 240u && mc_rd_le16(resp + 12u) == 135u, "ui_remote_ili9342_mode2");
+    CHECK(slen >= 25u && resp[9] == 5u && mc_rd_le16(resp + 10u) == 320u && mc_rd_le16(resp + 12u) == 240u, "ui_remote_ili9342_mode5");
     t_pass("m5stack_cli_mcep_fwshare_ui");
 
     /* 4. Execute classic ESP32 rng_flash.S in QEMU against RAM-backed flash */

@@ -1,7 +1,12 @@
 /* ============================================================================
- * MeshCore Shared Freestanding C — Role-Split Russian UI Engine & Screens
- * Replaces arch/{arm,rv32,xtensa}/proto/ui_engine.S, ui/{ui_state,ui_render}.inc
- * and ui/screens/scr_*.inc
+ * MeshCore Shared Freestanding C — Unified Adaptive Russian UI Engine
+ * Single layout engine across all 6 hardware display surfaces:
+ *   Mode 0: 128x64  SSD1306 OLED (Dual-color Yellow y=0..15 / Blue y=17..63 safe)
+ *   Mode 1: 160x80  ST7735  Color IPS TFT RGB565 (Heltec T096, 8x11 base)
+ *   Mode 2: 240x135 ST7789  Color IPS TFT RGB565 (Heltec T114, 14px base + 8x11)
+ *   Mode 3: 200x200 SSD1681 Square E-Paper (LilyGO T-Echo, 14px bold + 8x11)
+ *   Mode 4: 250x122 SSD1680/SSD1682 Wide E-Paper (Wireless Paper / MeshPocket)
+ *   Mode 5: 320x240 ILI9342C Native Color IPS TFT RGB565 (M5Stack E22)
  * ============================================================================ */
 
 #include "mc_ui.h"
@@ -21,44 +26,6 @@ extern void mc_companion_ui_mark_seen(void);
 #elif !defined(ROLE_REPEATER)
 __attribute__((weak)) u32  mc_companion_ui_pending_messages(void);
 __attribute__((weak)) void mc_companion_ui_mark_seen(void);
-#endif
-
-/* Compile only the non-OLED display layouts needed by the target board; OLED (mode 0)
- * stays enabled everywhere for fast remote screen capture (`screen_grab.py`) and
- * T096/T114 TFT dirty-frame hashing. QEMU / unit-test builds (no TARGET_BOARD_*)
- * keep all 3 layouts compiled. */
-#if defined(TARGET_BOARD_PROMICRO) || defined(TARGET_BOARD_HELTEC_V3) || \
-    defined(TARGET_BOARD_HELTEC_V4) || defined(TARGET_BOARD_HELTEC_V4_R8) || \
-    defined(TARGET_BOARD_T3S3) || defined(TARGET_BOARD_XIAO_C6)
-#  define UI_HAS_TFT160    0
-#  define UI_HAS_LARGE     0
-#  define UI_HAS_PAPER250  0
-#  define UI_HAS_COLOR_TFT 0
-#elif defined(TARGET_BOARD_T096)
-#  define UI_HAS_TFT160    1
-#  define UI_HAS_LARGE     0
-#  define UI_HAS_PAPER250  0
-#  define UI_HAS_COLOR_TFT 1
-#elif defined(TARGET_BOARD_T114) || defined(TARGET_BOARD_M5STACK_E22)
-#  define UI_HAS_TFT160    0
-#  define UI_HAS_LARGE     1
-#  define UI_HAS_PAPER250  0
-#  define UI_HAS_COLOR_TFT 1
-#elif defined(TARGET_BOARD_T_ECHO)
-#  define UI_HAS_TFT160    0
-#  define UI_HAS_LARGE     1
-#  define UI_HAS_PAPER250  0
-#  define UI_HAS_COLOR_TFT 0
-#elif defined(TARGET_BOARD_MESH_POCKET) || defined(TARGET_BOARD_HELTEC_PAPER)
-#  define UI_HAS_TFT160    0
-#  define UI_HAS_LARGE     0
-#  define UI_HAS_PAPER250  1
-#  define UI_HAS_COLOR_TFT 0
-#else
-#  define UI_HAS_TFT160    1
-#  define UI_HAS_LARGE     1
-#  define UI_HAS_PAPER250  1
-#  define UI_HAS_COLOR_TFT 1
 #endif
 
 /* ============================================================================
@@ -110,6 +77,7 @@ static inline void ui_set_last_press(void *u, u32 v) { ((McUiState *)u)->last_pr
 static inline u8   ui_get_manoff(const void *u) { return ((const McUiState *)u)->manual_off; }
 static inline void ui_set_manoff(void *u, u8 v) { ((McUiState *)u)->manual_off = v; }
 static inline u8   ui_get_alert(const void *u) { return ((const McUiState *)u)->alert_code; }
+
 static u32 ui_get_spool_info(const NodeState *node, UiSpoolInfo *out) {
     if (!out) return 0u;
     memset(out, 0, sizeof(*out));
@@ -204,8 +172,6 @@ void mc_ui_apply_screen_prefs(McUiState *ui, u16 timeout_s, u8 home_page, u32 no
 }
 
 void mc_ui_apply_screen_mode(McUiState *ui, u8 *applied_mode, u8 sm, u32 is_epd, u32 now_ms) {
-    /* Dirty also covers preferences and BLE changes. Compare the requested
-     * mode, since E-Paper AUTO uses the MANUAL renderer internally. */
     if (!ui || !applied_mode || *applied_mode == sm) return;
     *applied_mode = sm;
     if (sm == UI_MODE_OFF) {
@@ -217,12 +183,10 @@ void mc_ui_apply_screen_mode(McUiState *ui, u8 *applied_mode, u8 sm, u32 is_epd,
         ui->waking     = 0u;
         ui->lit_until  = 0u;
     } else if (is_epd) {
-        /* Auto on E-Paper: always on */
         ui->mode       = UI_MODE_MANUAL;
         ui->manual_off = 0u;
         ui->lit_until  = 0u;
     } else {
-        /* Auto on OLED/TFT: wake for timeout_ms */
         ui->mode       = UI_MODE_AUTO;
         ui->manual_off = 0u;
         ui->waking     = 0u;
@@ -374,28 +338,8 @@ u32 mc_ui_handle_intent(void *ui, u32 intent, u32 role, u32 now_ms)
     __attribute__((alias("mc_ui_on_button")));
 
 /* ============================================================================
- * 2. Screen Renderers (OLED 128x64, TFT 160x80, Large 240x135 / EPD)
+ * 2. Message History, Spooler & Catch-Up Helpers
  * ============================================================================ */
-
-static const char *ui_strip_fw_prefix(const char *s) {
-    static const char k_pfx[] = "ommesh-fw ";
-    if (!s) return "";
-    for (u32 i = 0; i < 10u; i++) {
-        if (s[i] != k_pfx[i]) return s;
-    }
-    return s[10] ? (s + 10) : s;
-}
-
-static void ui_fmt_ota_transition(char *dst, u32 cap, const char *ver) {
-    const char *cur = MCFW_VERSION_STR;
-    const char *sep = " -> ";
-    const char *tgt = ui_strip_fw_prefix(ver);
-    u32 pos = 0;
-    while (*cur && pos + 1u < cap) dst[pos++] = *cur++;
-    while (*sep && pos + 1u < cap) dst[pos++] = *sep++;
-    while (*tgt && pos + 1u < cap) dst[pos++] = *tgt++;
-    dst[pos] = '\0';
-}
 
 static u32 ui_msg_sync_idx(void) {
     const u32 *mcp = (const u32 *)mc_weak_ptr((void *)&g_ui_msg_count);
@@ -466,51 +410,7 @@ static const char *ui_split_channel_sender(const char *from, const char *text,
     }
     return text;
 }
-
-static void ui_draw_msg_meta(CvCtx *ctx, const NodeState *node,
-                             i32 x0, i32 x1, i32 y, i32 pill_h,
-                             u32 compact, u32 show_idx, u32 idx, u32 avail,
-                             const char *m_from, const char *sender, u32 m_ts) {
-    u32 sc = ctx->scale ? ctx->scale : 1u;
-    char rbuf[32];
-    char *p = ui_fmt_msg_ts_ex(rbuf, node, m_ts, compact);
-    if (show_idx && avail >= 2u) {
-        if (p != rbuf) p = ui_fmt_cstr(p, (sc >= 2u) ? " " : " \xC2\xB7 ");
-        p = ui_fmt_u32(p, idx + 1u);
-        p = ui_fmt_chr(p, '/');
-        ui_fmt_u32(p, avail);
-    }
-    i32 meta_max = x1;
-    if (rbuf[0] != '\0') {
-        u32 rw = ui_cv_utf8_width(rbuf, sc);
-        ui_cv_right_col(ctx, x1, y, rbuf, ctx->dim);
-        meta_max = x1 - (i32)rw - ((sc >= 2u) ? 6 : 5);
-        if (meta_max < x0) meta_max = x0;
-    }
-
-    if (m_from && m_from[0] == '#') {
-        i32 pad = (pill_h >= 11) ? 4 : 2;
-        i32 pw = (i32)ui_cv_utf8_width(m_from, sc) + pad * 2;
-        if (x0 + pw > meta_max) pw = meta_max - x0;
-        if (pw >= (i32)(8u * sc)) {
-            i32 py = y - ((pill_h - (i32)(7u * sc)) >> 1);
-            ui_cv_round_fill(ctx, x0, py, pw, pill_h, ctx->acc);
-            u32 pfg = (ctx->mode == 1u || ctx->mode == 2u) ? COL_TFT_DARKTXT : ctx->bg;
-            ctx->xmax = (u16)(x0 + pw - (pad >> 1));
-            ui_cv_text_col(ctx, x0 + pad, y, m_from, pfg);
-            i32 sx = x0 + pw + ((pill_h >= 11) ? 5 : 3);
-            if (sender && sender[0] != '\0' && sx + (i32)(12u * sc) < meta_max) {
-                ctx->xmax = (u16)meta_max;
-                ui_cv_text_fg(ctx, sx, y, sender);
-            }
-        }
-    } else if (m_from) {
-        ctx->xmax = (u16)meta_max;
-        ui_cv_text_col(ctx, x0, y, m_from, ctx->acc);
-    }
-    ctx->xmax = ctx->w;
-}
-#endif /* !ROLE_REPEATER */
+#endif
 
 #if !defined(ROLE_COMPANION)
 static void ui_fmt_spool_home_val(char *dst, const UiSpoolInfo *si) {
@@ -536,13 +436,13 @@ static void ui_catchup_progress(const UiCatchupInfo *ci, u32 *done_out, u32 *tot
     *total_out = total;
 }
 
-static void ui_fmt_catchup_lines(const UiCatchupInfo *ci,
+static void ui_fmt_catchup_lines(const UiCatchupInfo *ci, u32 compact_pg,
                                  const char **st_out, char *pg_buf,
-                                 char *cnt_buf, const char **peer_out) {
+                                 char *cnt_buf, char *cnt_short, const char **peer_out) {
     *st_out = ci->paused_queue
         ? "\xD0\x9F\xD0\xB0\xD1\x83\xD0\xB7\xD0\xB0 \xD0\xBE\xD1\x87\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB4\xD0\xB8"
         : "\xD0\x97\xD0\xB0\xD0\xB3\xD1\x80\xD1\x83\xD0\xB7\xD0\xBA\xD0\xB0...";
-    char *p = ui_fmt_cstr(pg_buf, "\xD1\x81\xD1\x82\xD1\x80. ");
+    char *p = ui_fmt_cstr(pg_buf, compact_pg ? "\xD1\x81\xD1\x82\xD1\x80." : "\xD1\x81\xD1\x82\xD1\x80. ");
     ui_fmt_u32(p, ci->page_seq ? (u32)ci->page_seq : 1u);
 
     p = ui_fmt_chr(cnt_buf, '+');
@@ -550,1511 +450,1290 @@ static void ui_fmt_catchup_lines(const UiCatchupInfo *ci,
     p = ui_fmt_cstr(p, " \xD1\x81\xD0\xBE\xD0\xBE\xD0\xB1\xD1\x89.");
     if (ci->history_gap) ui_fmt_cstr(p, " !");
 
+    p = ui_fmt_chr(cnt_short, '+');
+    ui_fmt_u32(p, (u32)ci->rx_items);
+
     *peer_out = (ci->peer_name[0] != '\0') ? ci->peer_name
                                            : "\xD0\xA1\xD0\xBF\xD1\x83\xD0\xBB\xD0\xB5\xD1\x80";
 }
 
-#if !defined(ROLE_COMPANION)
-static void draw_oled_rptr_archive(CvCtx *ctx, const UiSpoolInfo *si) {
-    char b1[48], b2[48];
-    if (si->needs_format) {
-        ui_cv_text_fg(ctx, 1, 15, "\xD0\x9F\xD0\xB0\xD0\xBC\xD1\x8F\xD1\x82\xD1\x8C \xD0\xBD\xD0\xB5 \xD1\x80\xD0\xB0\xD0\xB7\xD0\xBC\xD0\xB5\xD1\x87\xD0\xB5\xD0\xBD\xD0\xB0");
-        ui_cv_text_fg(ctx, 1, 29, "spooler format");
-        ui_cv_hold_pill(ctx, 0, 48, 13, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
-        return;
-    }
-    char *p = ui_fmt_cstr(b1, "DM: "); ui_fmt_u32(p, si->dm_cnt);
-    p = ui_fmt_cstr(b2, "\xD0\x9A\xD0\xB0\xD0\xBD: "); ui_fmt_u32(p, si->grp_cnt);
-    ui_cv_kv_row(ctx, 1, 127, 16, b1, b2);
-
-    ui_cv_progress(ctx, 1, 29, 126, 10, si->fill_pct, 100u);
-
-    p = ui_fmt_cstr(b1, si->public_mode ? "\xD0\x9E\xD1\x82\xD0\xBA\xD1\x80 \xC2\xB7 " : "ACL \xC2\xB7 ");
-    p = ui_fmt_u32(p, si->ttl_hours);
-    ui_fmt_cstr(p, "\xD1\x87");
-    p = ui_fmt_cstr(b2, "\xD0\x92\xD1\x8B\xD0\xB4: "); ui_fmt_u32(p, si->served_cnt);
-    ui_cv_kv_row(ctx, 1, 127, 48, b1, b2);
-}
-#endif
-
-static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
-                           u32 page, u32 ota_state, u32 unread) {
-    char b1[48], b2[48];
-
-    /* --- Modal screens --- */
-    if (page == UI_PAGE_POWEROFF) {
-        ui_cv_center_col(ctx, 64, 24, "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB2\xD1\x8B\xD0\xBA\xD0\xBB.", 1);
-        ui_cv_center_col(ctx, 64, 40, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC. \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD0\xBA\xD0\xBB.", 1);
-        return;
-    }
-    if (page == UI_PAGE_CATCHUP) {
-        UiCatchupInfo ci;
-        ui_get_catchup_info(node, &ci);
-        const char *st = NULL, *peer = NULL;
-        u32 done = 0u, total = 0u;
-        ui_catchup_progress(&ci, &done, &total);
-        ui_fmt_catchup_lines(&ci, &st, b2, b1, &peer);
-        ui_cv_right_col(ctx, 127, 15, b2, 1);
-        ctx->xmax = 84;
-        ui_cv_text_fg(ctx, 1, 15, st);
-        ctx->xmax = 128;
-        ui_cv_progress(ctx, 1, 27, 126, 10, done, total);
-        ui_cv_kv_row(ctx, 1, 127, 41, b1, peer);
-        ui_cv_center_col(ctx, 64, 53, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\xA1\xD1\x82\xD0\xBE\xD0\xBF", 1);
-        return;
-    }
-    if (page == UI_PAGE_OTA_PROMPT) {
-        u32 done = 0, total = 0;
-        const char *ver = NULL;
-        ui_ota_info(ota_state, &done, &total, &ver);
-        ui_fmt_ota_transition(b1, sizeof(b1), ver);
-        ctx->xmax = 96;
-        ui_cv_text_fg(ctx, 1, 15, b1);
-        ctx->xmax = 128;
-        const u8 *sp = (const u8 *)mc_weak_ptr((void *)g_ui_ota_src);
-        if (sp && sp[0]) ui_cv_right_col(ctx, 127, 15, (const char *)sp, 1);
-
-        ui_cv_text_fg(ctx, 1, 28, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\x9E\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB0");
-        if (total != 0) {
-            char *p = ui_fmt_u32(b2, total >> 10);
-            ui_fmt_cstr(p, " \xD0\x9A\xD0\xB8\xD0\x91");
-            ui_cv_right_col(ctx, 127, 28, b2, 1);
-        }
-        ui_cv_hold_pill(ctx, 12, 44, 14, "\xD0\xA3\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6: \xD0\x9F\xD1\x80\xD0\xB8\xD0\xBD\xD1\x8F\xD1\x82\xD1\x8C");
-        return;
-    }
-    if (page == UI_PAGE_BLE_PIN) {
-        ui_cv_icon_ble(ctx, 6, 18, 1);
-        ui_cv_text_fg(ctx, 26, 17, "\xD0\x9A\xD0\xBE\xD0\xB4 \xD1\x81\xD0\xBE\xD0\xBF\xD1\x80\xD1\x8F\xD0\xB6\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F");
-        ui_fmt_ble_pin6(b1);
-        ctx->scale = 2;
-        ui_cv_text_fg(ctx, 26, 32, b1);
-        ctx->scale = 1;
-        return;
-    }
-    if (page == UI_PAGE_OTA_STATUS) {
-        u32 done = 0, total = 0;
-        const char *ver = NULL;
-        const char *st = ui_ota_info(ota_state, &done, &total, &ver);
-        ui_fmt_ota_right(b2, ota_state, done, total);
-        ui_cv_right_col(ctx, 127, 14, b2, 1);
-        ctx->xmax = 96;
-        ui_cv_text_fg(ctx, 1, 14, st);
-        ctx->xmax = 128;
-        ui_cv_progress(ctx, 0, 25, 128, 10, done, total);
-        char *p = ui_fmt_u32(b1, done >> 10);
-        p = ui_fmt_cstr(p, " / ");
-        p = ui_fmt_u32(p, total >> 10);
-        ui_fmt_cstr(p, " \xD0\x9A\xD0\xB8\xD0\x91");
-        ui_cv_kv_row(ctx, 1, 127, 39, b1, ver);
-        ui_cv_kv_row(ctx, 1, 127, 51, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
-        return;
-    }
-
-    /* --- Shared Nodes/Neighbors page --- */
-#if defined(ROLE_COMPANION)
-    if (page == 2u) {
-#elif defined(ROLE_REPEATER)
-    if (page == 1u) {
-#else
-    if ((is_comp && page == 2u) || (!is_comp && page == 1u)) {
-#endif
-        u8 nidx[3];
-        u32 total = ui_collect_neighbors(node, nidx, 3u);
-        if (total == 0u) {
-            ui_cv_center_col(ctx, 64, 31, "\xD0\x9F\xD1\x83\xD1\x81\xD1\x82\xD0\xBE", 1);
-            return;
-        }
-        u32 shown = (total > 3u) ? 3u : total;
-        for (u32 i = 0; i < shown; i++) {
-            ui_fmt_nbr_entry(node, nidx[i], b1, b2, 0);
-            ui_cv_kv_row(ctx, 2, 126, (i32)(16u + i * 12u), b1, b2);
-        }
-        return;
-    }
-
-#if !defined(ROLE_REPEATER)
-    if (is_comp) {
-        if (page == 0u) { /* Home */
-            const u8 *sc = (const u8 *)mc_weak_ptr((void *)&g_comp_ui_show_clock);
-            if (sc && *sc) {
-                ui_fmt_home_clock(b1, node);
-                if (unread == 0) {
-                    ctx->scale = 4;
-                    ui_cv_center_col(ctx, 64, 24, b1, 1);
-                    ctx->scale = 1;
-                } else {
-                    ctx->scale = 2;
-                    ui_cv_center_col(ctx, 64, 19, b1, 1);
-                    ctx->scale = 1;
-                    ui_fmt_u32(b2, unread);
-                    i32 tw = (i32)ui_cv_utf8_width(b2, 2) + 26;
-                    i32 x0 = (128 - tw) >> 1;
-                    ui_cv_icon_env(ctx, x0, 41, 20, 14, unread);
-                    ctx->scale = 2;
-                    ui_cv_text_fg(ctx, x0 + 26, 41, b2);
-                    ctx->scale = 1;
-                }
-            } else {
-                ui_fmt_u32(b1, unread);
-                i32 tw = (i32)ui_cv_utf8_width(b1, 2) + 32;
-                i32 x0 = (128 - tw) >> 1;
-                ui_cv_icon_env(ctx, x0, 27, 24, 16, unread);
-                ctx->scale = 2;
-                ui_cv_text_fg(ctx, x0 + 32, 28, b1);
-                ctx->scale = 1;
-            }
-            return;
-        }
-        if (page == 1u) { /* Messages */
-            const char *m_from = NULL, *m_text = NULL;
-            u32 m_ts = 0u, m_idx = 0u;
-            u32 avail = ui_cur_msg(&m_from, &m_text, &m_ts, &m_idx);
-            if (avail == 0u) {
-                ui_cv_icon_env(ctx, 55, 18, 18, 12, 0);
-                ui_cv_center_col(ctx, 64, 37, "\xD0\x9D\xD0\xB5\xD1\x82 \xD1\x81\xD0\xBE\xD0\xBE\xD0\xB1\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9", 1);
-                return;
-            }
-            const char *body = ui_split_channel_sender(m_from, m_text, b1, sizeof(b1));
-            const char *slice = ui_msg_slice_body(body);
-            const char *next_p = NULL;
-            ui_draw_msg_meta(ctx, node, 1, 127, 14, 9, 1u, 0u, m_idx, avail, m_from, b1, m_ts);
-            u32 lines = ui_cv_draw_wrapped_page(ctx, 5, 26, 122, 11, 3, slice, 1u, &next_p);
-            if (!s_ui_render_ro) {
-                g_ui_msg_next_off = (next_p && *next_p) ? (u32)(next_p - body) : 0u;
-            }
-            if (lines == 0u) lines = 1u;
-            ui_cv_fill_rect(ctx, 1, 26, 2, (i32)(lines * 11u - 3u), 1);
-            return;
-        }
-        if (page == 3u) { /* Radio */
-            char *p = ui_fmt_freq_mhz(b1, node->radio.freq_hz);
-            ui_fmt_cstr(p, " \xD0\x9C\xD0\x93\xD1\x86");
-            p = ui_fmt_i32(b2, (i32)node->radio.tx_power);
-            ui_fmt_cstr(p, " \xD0\xB4\xD0\x91\xD0\xBC");
-            ui_cv_kv_row(ctx, 1, 127, 15, b1, b2);
-
-            p = ui_fmt_cstr(b1, "SF"); p = ui_fmt_u32(p, node->radio.sf);
-            p = ui_fmt_cstr(p, " \xC2\xB7 BW "); p = ui_fmt_bw_khz(p, node->radio.bw_hz);
-            p = ui_fmt_cstr(p, " \xC2\xB7 CR"); ui_fmt_u32(p, node->radio.cr);
-            ui_cv_text_fg(ctx, 1, 27, b1);
-
-            ui_fmt_rssi_lbl(b1, node, 0);
-            p = ui_fmt_u32(b2, node->rx_count); p = ui_fmt_chr(p, '/'); ui_fmt_u32(p, node->tx_count);
-            ui_cv_kv_row(ctx, 1, 127, 39, b1, b2);
-            return;
-        }
-        if (page == 4u) { /* GPS */
-            ui_cv_sat(ctx, 1, 15, 10);
-            u32 st = ui_gps_info(node, b2);
-            ui_cv_text_fg(ctx, 15, 17, b2);
-            if (st == 1u || st == 3u) {
-                char *p = ui_fmt_udeg(b1, node->lat_udeg);
-                p = ui_fmt_chr(p, ','); p = ui_fmt_chr(p, ' ');
-                ui_fmt_udeg(p, node->lon_udeg);
-                ui_cv_text_fg(ctx, 1, 31, b1);
-                ui_cv_hold_pill(ctx, 0, 49, 13, "\xD0\x92\xD1\x8B\xD0\xBA\xD0\xBB GPS");
-            } else if (st == 2u) {
-                ui_cv_text_fg(ctx, 1, 31, "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xBE\xD1\x82\xD0\xBA\xD0\xBB.");
-                ui_cv_hold_pill(ctx, 0, 49, 13, "\xD0\x92\xD0\xBA\xD0\xBB GPS");
-            } else {
-                ui_cv_text_fg(ctx, 1, 31, "\xD0\x9E\xD0\xB6\xD0\xB8\xD0\xB4\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 NMEA");
-                ui_cv_hold_pill(ctx, 0, 49, 13, "\xD0\x92\xD1\x8B\xD0\xBA\xD0\xBB GPS");
-            }
-            return;
-        }
-        if (page == UI_PAGE_COMP_OTA) {
-            const u32 *tp = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_total);
-            if (ota_state != OTA_UI_IDLE || (tp && *tp != 0)) {
-                draw_oled_body(ctx, node, is_comp, UI_PAGE_OTA_STATUS, ota_state, unread);
-                return;
-            }
-            const char *top = NULL, *left = NULL, *right = NULL;
-            u32 show = ui_ota_chk_info(&top, &left, &right);
-            ui_cv_text_fg(ctx, 1, 15, top);
-            if (left) {
-                ui_cv_kv_row(ctx, 1, 127, 26, left, right);
-                ui_cv_kv_row(ctx, 1, 127, 37, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
-            } else {
-                ui_cv_kv_row(ctx, 1, 127, 30, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
-            }
-            if (show) ui_cv_hold_pill(ctx, 0, 49, 13,
-                                      (show == 2u) ? "\xD0\xA3\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C"
-                                                   : "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
-            return;
-        }
-        /* Advert (page 6) */
-        ui_cv_icon_beacon(ctx, 16, 25, 10, 0);
-        ui_cv_text_fg(ctx, 34, 17, "\xD0\x9B\xD0\xBE\xD0\xBA\xD0\xB0\xD0\xBB\xD1\x8C\xD0\xBD\xD1\x8B\xD0\xB9");
-        ui_cv_text_fg(ctx, 34, 29, ui_adv_comp_sub());
-        ui_cv_hold_pill(ctx, 0, 49, 13, "\xD0\x9E\xD1\x82\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C");
-        return;
-    }
-#endif
-
-#if !defined(ROLE_COMPANION)
-    /* --- Repeater pages --- */
-    if (page == 0u) {
-        UiSpoolInfo si;
-        u32 has_sp = ui_get_spool_info(node, &si);
-        char *p = ui_fmt_cstr(b2, "#"); ui_fmt_hex(p, node->pub_key, 2);
-        if (has_sp) {
-            ui_cv_kv_row(ctx, 1, 127, 15, "ID \xD1\x83\xD0\xB7\xD0\xBB\xD0\xB0", b2);
-            ui_fmt_uptime(b2, node->uptime_ms);
-            ui_cv_kv_row(ctx, 1, 127, 27, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
-            ui_cv_kv_row(ctx, 1, 127, 39, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
-            ui_fmt_spool_home_val(b2, &si);
-            ui_cv_kv_row(ctx, 1, 127, 51, "\xD0\x90\xD1\x80\xD1\x85\xD0\xB8\xD0\xB2", b2);
-        } else {
-            ui_cv_kv_row(ctx, 1, 127, 16, "ID \xD1\x83\xD0\xB7\xD0\xBB\xD0\xB0", b2);
-            ui_fmt_uptime(b2, node->uptime_ms);
-            ui_cv_kv_row(ctx, 1, 127, 29, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
-            ui_cv_kv_row(ctx, 1, 127, 42, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
-        }
-    } else if (page == 2u) {
-        ui_fmt_u32(b2, node->rx_count);  ui_cv_kv_row(ctx, 1, 127, 15, "RX", b2);
-        ui_fmt_u32(b2, node->tx_count);  ui_cv_kv_row(ctx, 1, 127, 26, "TX", b2);
-        ui_fmt_u32(b2, node->fwd_count); ui_cv_kv_row(ctx, 1, 127, 37, "FWD", b2);
-        ui_fmt_rx_err_pct(b2, node);     ui_cv_kv_row(ctx, 1, 127, 48, "ERR", b2);
-    } else if (page == 3u) {
-        ui_fmt_freq_mhz(b1, node->radio.freq_hz);
-        ctx->scale = 2;
-        i32 ex = ui_cv_text_fg(ctx, 1, 15, b1);
-        ctx->scale = 1;
-        ui_cv_text_fg(ctx, ex + 3, 21, "\xD0\x9C\xD0\x93\xD1\x86");
-        char *p = ui_fmt_cstr(b1, "SF"); p = ui_fmt_u32(p, node->radio.sf);
-        p = ui_fmt_cstr(p, " \xC2\xB7 CR"); p = ui_fmt_u32(p, node->radio.cr);
-        p = ui_fmt_cstr(p, " \xC2\xB7 BW "); ui_fmt_bw_khz(p, node->radio.bw_hz);
-        ui_cv_text_fg(ctx, 1, 33, b1);
-        p = ui_fmt_i32(b1, (i32)node->radio.tx_power); ui_fmt_cstr(p, " \xD0\xB4\xD0\x91\xD0\xBC");
-        ui_fmt_noise(b2, 1);
-        ui_cv_kv_row(ctx, 1, 127, 45, b1, b2);
-    } else if (page == UI_PAGE_RPTR_ARCHIVE) {
-        UiSpoolInfo si;
-        ui_get_spool_info(node, &si);
-        draw_oled_rptr_archive(ctx, &si);
-    } else {
-        ui_fmt_powersave_val(b2, node);
-        ui_cv_kv_row(ctx, 1, 127, 16, "\xD0\xAD\xD0\xBD\xD0\xB5\xD1\x80\xD0\xB3\xD0\xBE\xD1\x81\xD0\xB1.", b2);
-        ui_fmt_duty_val(b2);
-        ui_cv_kv_row(ctx, 1, 127, 30, "\xD0\x9B\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x8D\xD1\x84\xD0\xB8\xD1\x80\xD0\xB0", b2);
-        ui_cv_hold_pill(ctx, 0, 49, 13, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
-    }
-#endif
-}
-
-#if UI_HAS_TFT160
-#if !defined(ROLE_COMPANION)
-static void draw_tft160_rptr_archive(CvCtx *ctx, const UiSpoolInfo *si) {
-    char b1[48], b2[48];
-    if (si->needs_format) {
-        ui_cv_text_col(ctx, 10, 21, "\xD0\x9F\xD0\xB0\xD0\xBC\xD1\x8F\xD1\x82\xD1\x8C \xD0\xBD\xD0\xB5 \xD1\x80\xD0\xB0\xD0\xB7\xD0\xBC\xD0\xB5\xD1\x87\xD0\xB5\xD0\xBD\xD0\xB0", ctx->acc);
-        ui_cv_text_col(ctx, 10, 35, "\xD0\x9A\xD0\xBE\xD0\xBC\xD0\xB0\xD0\xBD\xD0\xB4\xD0\xB0: spooler format", ctx->dim);
-        ui_cv_hold_pill(ctx, 10, 53, 14, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
-        return;
-    }
-    char *p = ui_fmt_cstr(b1, "DM: "); ui_fmt_u32(p, si->dm_cnt);
-    p = ui_fmt_cstr(b2, "\xD0\x9A\xD0\xB0\xD0\xBD: "); ui_fmt_u32(p, si->grp_cnt);
-    ui_cv_text_col(ctx, 10, 21, b1, ctx->acc);
-    ui_cv_right_col(ctx, 150, 21, b2, ctx->fg);
-
-    ui_cv_progress(ctx, 10, 34, 140, 11, si->fill_pct, 100u);
-
-    p = ui_fmt_cstr(b1, si->public_mode ? "\xD0\x9E\xD1\x82\xD0\xBA\xD1\x80 \xC2\xB7 " : "ACL \xC2\xB7 ");
-    p = ui_fmt_u32(p, si->ttl_hours);
-    ui_fmt_cstr(p, "\xD1\x87");
-    p = ui_fmt_cstr(b2, "\xD0\x92\xD1\x8B\xD0\xB4: "); ui_fmt_u32(p, si->served_cnt);
-    ui_cv_kv_row(ctx, 10, 150, 51, b1, b2);
-
-    p = ui_fmt_cstr(b1, "\xD0\xAD\xD0\xBF.#"); ui_fmt_u32(p, si->epoch_id);
-    ui_cv_text_col(ctx, 10, 64, b1, ctx->dim);
-    ui_cv_right_col(ctx, 150, 64,
-                    si->timesync_ok ? "TimeSync OK" : "\xD0\x91\xD0\xB5\xD0\xB7 TimeSync",
-                    si->timesync_ok ? ctx->acc : ctx->dim);
-}
-#endif
-
-static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
-                             u32 page, u32 ota_state, u32 unread) {
-    char b1[48], b2[48];
-
-    if (page == UI_PAGE_POWEROFF) {
-        ui_cv_center_col(ctx, 80, 31, "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB2\xD1\x8B\xD0\xBA\xD0\xBB.", ctx->acc);
-        ui_cv_center_col(ctx, 80, 49, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC. \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD0\xBA\xD0\xBB.", ctx->dim);
-        return;
-    }
-    if (page == UI_PAGE_CATCHUP) {
-        UiCatchupInfo ci;
-        ui_get_catchup_info(node, &ci);
-        const char *st = NULL, *peer = NULL;
-        u32 done = 0u, total = 0u;
-        ui_catchup_progress(&ci, &done, &total);
-        ui_fmt_catchup_lines(&ci, &st, b2, b1, &peer);
-        ui_cv_right_col(ctx, 150, 20, b2, ctx->fg);
-        ctx->xmax = 112;
-        ui_cv_text_col(ctx, 10, 20, st, ctx->acc);
-        ctx->xmax = 160;
-        ui_cv_progress(ctx, 10, 33, 140, 11, done, total);
-        ui_cv_kv_row(ctx, 10, 150, 49, b1, peer);
-        ui_cv_center_col(ctx, 80, 63, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\xA1\xD1\x82\xD0\xBE\xD0\xBF", ctx->dim);
-        return;
-    }
-    if (page == UI_PAGE_OTA_PROMPT) {
-        u32 done = 0, total = 0;
-        const char *ver = NULL;
-        ui_ota_info(ota_state, &done, &total, &ver);
-        char *p = b2; *p = '\0';
-        const u8 *sp = (const u8 *)mc_weak_ptr((void *)g_ui_ota_src);
-        if (sp && sp[0]) {
-            p = ui_fmt_cstr(p, (const char *)sp);
-            if (total != 0) p = ui_fmt_cstr(p, " \xC2\xB7 ");
-        }
-        if (total != 0) {
-            p = ui_fmt_u32(p, total >> 10);
-            ui_fmt_cstr(p, " \xD0\x9A\xD0\xB8\xD0\x91");
-        }
-        ui_cv_right_col(ctx, 150, 20, b2, ctx->fg);
-        ctx->xmax = 88;
-        ui_cv_text_col(ctx, 10, 20, ver, ctx->acc);
-        ctx->xmax = 160;
-        ui_cv_kv_row(ctx, 10, 150, 33, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
-        ui_cv_text_col(ctx, 10, 45, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\x9E\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB0", ctx->dim);
-        ui_cv_hold_pill(ctx, 10, 59, 13, "\xD0\xA3\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6: \xD0\x9F\xD1\x80\xD0\xB8\xD0\xBD\xD1\x8F\xD1\x82\xD1\x8C");
-        return;
-    }
-    if (page == UI_PAGE_BLE_PIN) {
-        ui_cv_icon_ble(ctx, 14, 35, 1);
-        ui_cv_text_col(ctx, 36, 25, "\xD0\x9A\xD0\xBE\xD0\xB4 \xD1\x81\xD0\xBE\xD0\xBF\xD1\x80\xD1\x8F\xD0\xB6\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F", ctx->dim);
-        ui_fmt_ble_pin6(b1);
-        ctx->scale = 2;
-        ui_cv_text_col(ctx, 36, 40, b1, ctx->acc);
-        ctx->scale = 1;
-        return;
-    }
-    if (page == UI_PAGE_OTA_STATUS) {
-        u32 done = 0, total = 0;
-        const char *ver = NULL;
-        const char *st = ui_ota_info(ota_state, &done, &total, &ver);
-        ui_fmt_ota_right(b2, ota_state, done, total);
-        ui_cv_right_col(ctx, 150, 20, b2, ctx->fg);
-        ctx->xmax = 114;
-        ui_cv_text_col(ctx, 10, 20, st, ctx->acc);
-        ctx->xmax = 160;
-        ui_cv_progress(ctx, 10, 32, 140, 11, done, total);
-        char *p = ui_fmt_u32(b1, done >> 10);
-        p = ui_fmt_cstr(p, " / ");
-        p = ui_fmt_u32(p, total >> 10);
-        ui_fmt_cstr(p, " \xD0\x9A\xD0\xB8\xD0\x91");
-        ui_cv_kv_row(ctx, 10, 150, 48, b1, ver);
-        ui_cv_kv_row(ctx, 10, 150, 61, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
-        return;
-    }
-
-#if defined(ROLE_COMPANION)
-    if (page == 2u) {
-#elif defined(ROLE_REPEATER)
-    if (page == 1u) {
-#else
-    if ((is_comp && page == 2u) || (!is_comp && page == 1u)) {
-#endif
-        u8 nidx[3];
-        u32 total = ui_collect_neighbors(node, nidx, 3u);
-        if (total == 0u) {
-            ui_cv_center_col(ctx, 80, 40, "\xD0\x9F\xD1\x83\xD1\x81\xD1\x82\xD0\xBE", ctx->dim);
-            return;
-        }
-        u32 shown = (total > 3u) ? 3u : total;
-        for (u32 i = 0; i < shown; i++) {
-            ui_fmt_nbr_entry(node, nidx[i], b1, b2, 1);
-            ui_cv_kv_row(ctx, 10, 150, (i32)(23u + i * 15u), b1, b2);
-        }
-        return;
-    }
-
-#if !defined(ROLE_REPEATER)
-    if (is_comp) {
-        if (page == 0u) {
-            const u8 *sc = (const u8 *)mc_weak_ptr((void *)&g_comp_ui_show_clock);
-            if (sc && *sc) {
-                ui_fmt_home_clock(b1, node);
-                if (unread == 0) {
-                    ctx->scale = 5;
-                    ui_cv_center_col(ctx, 80, 30, b1, ctx->fg);
-                    ctx->scale = 1;
-                } else {
-                    ctx->scale = 3;
-                    ui_cv_center_col(ctx, 80, 24, b1, ctx->fg);
-                    ctx->scale = 1;
-                    ui_fmt_u32(b2, unread);
-                    i32 tw = (i32)ui_cv_utf8_width(b2, 2) + 29;
-                    i32 x0 = (160 - tw) >> 1;
-                    ui_cv_icon_env(ctx, x0, 54, 22, 15, unread);
-                    ctx->scale = 2;
-                    ui_cv_text_col(ctx, x0 + 29, 55, b2, ctx->acc);
-                    ctx->scale = 1;
-                }
-            } else {
-                ui_fmt_u32(b1, unread);
-                i32 tw = (i32)ui_cv_utf8_width(b1, 2) + 34;
-                i32 x0 = (160 - tw) >> 1;
-                ui_cv_icon_env(ctx, x0, 37, 26, 18, unread);
-                ctx->scale = 2;
-                ui_cv_text_col(ctx, x0 + 34, 39, b1, unread ? ctx->acc : ctx->fg);
-                ctx->scale = 1;
-            }
-            return;
-        }
-        if (page == 1u) {
-            const char *m_from = NULL, *m_text = NULL;
-            u32 m_ts = 0u, m_idx = 0u;
-            u32 avail = ui_cur_msg(&m_from, &m_text, &m_ts, &m_idx);
-            if (avail == 0u) {
-                ui_cv_icon_env(ctx, 69, 26, 22, 14, 0);
-                ui_cv_center_col(ctx, 80, 48, "\xD0\x9D\xD0\xB5\xD1\x82 \xD1\x81\xD0\xBE\xD0\xBE\xD0\xB1\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9", ctx->dim);
-                return;
-            }
-            const char *body = ui_split_channel_sender(m_from, m_text, b1, sizeof(b1));
-            const char *slice = ui_msg_slice_body(body);
-            const char *next_p = NULL;
-            ui_draw_msg_meta(ctx, node, 5, 155, 19, 9, 1u, 1u, m_idx, avail, m_from, b1, m_ts);
-            ui_cv_hline(ctx, 5, 155, 29, ctx->cardbd);
-            u32 lines = ui_cv_draw_wrapped_page(ctx, 10, 33, 145, 11, 4, slice, 1u, &next_p);
-            if (!s_ui_render_ro) {
-                g_ui_msg_next_off = (next_p && *next_p) ? (u32)(next_p - body) : 0u;
-            }
-            if (lines == 0u) lines = 1u;
-            ui_cv_fill_rect(ctx, 5, 33, 2, (i32)(lines * 11u - 3u), ctx->acc);
-            return;
-        }
-        if (page == 3u) {
-            char *p = ui_fmt_freq_mhz(b1, node->radio.freq_hz);
-            ui_fmt_cstr(p, " \xD0\x9C\xD0\x93\xD1\x86");
-            p = ui_fmt_i32(b2, (i32)node->radio.tx_power);
-            ui_fmt_cstr(p, " \xD0\xB4\xD0\x91\xD0\xBC");
-            ui_cv_text_col(ctx, 10, 23, b1, ctx->acc);
-            ui_cv_right_col(ctx, 150, 23, b2, ctx->fg);
-            p = ui_fmt_cstr(b1, "SF"); p = ui_fmt_u32(p, node->radio.sf);
-            p = ui_fmt_cstr(p, " \xC2\xB7 BW "); p = ui_fmt_bw_khz(p, node->radio.bw_hz);
-            p = ui_fmt_cstr(p, " \xC2\xB7 CR"); ui_fmt_u32(p, node->radio.cr);
-            ui_cv_text_fg(ctx, 10, 38, b1);
-            ui_fmt_rssi_lbl(b1, node, 1);
-            p = ui_fmt_u32(b2, node->rx_count); p = ui_fmt_chr(p, '/'); ui_fmt_u32(p, node->tx_count);
-            ui_cv_kv_row(ctx, 10, 150, 53, b1, b2);
-            return;
-        }
-        if (page == 4u) {
-            ui_cv_sat(ctx, 10, 23, 11);
-            u32 st = ui_gps_info(node, b2);
-            ui_cv_text_col(ctx, 26, 25, b2, ctx->acc);
-            if (st == 1u || st == 3u) {
-                char *p = ui_fmt_udeg(b1, node->lat_udeg);
-                p = ui_fmt_chr(p, ' '); ui_fmt_udeg(p, node->lon_udeg);
-                ui_cv_text_fg(ctx, 10, 38, b1);
-                ui_cv_hold_pill(ctx, 10, 52, 13, "\xD0\x92\xD1\x8B\xD0\xBA\xD0\xBB GPS");
-            } else if (st == 2u) {
-                ui_cv_text_col(ctx, 10, 38, "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xBE\xD1\x82\xD0\xBA\xD0\xBB.", ctx->dim);
-                ui_cv_hold_pill(ctx, 10, 52, 13, "\xD0\x92\xD0\xBA\xD0\xBB GPS");
-            } else {
-                ui_cv_text_col(ctx, 10, 38, "\xD0\x9E\xD0\xB6\xD0\xB8\xD0\xB4\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 NMEA", ctx->dim);
-                ui_cv_hold_pill(ctx, 10, 52, 13, "\xD0\x92\xD1\x8B\xD0\xBA\xD0\xBB GPS");
-            }
-            return;
-        }
-        if (page == UI_PAGE_COMP_OTA) {
-            const u32 *tp = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_total);
-            if (ota_state != OTA_UI_IDLE || (tp && *tp != 0)) {
-                draw_tft160_body(ctx, node, is_comp, UI_PAGE_OTA_STATUS, ota_state, unread);
-                return;
-            }
-            const char *top = NULL, *left = NULL, *right = NULL;
-            u32 show = ui_ota_chk_info(&top, &left, &right);
-            ui_cv_text_col(ctx, 10, 21, top, ctx->acc);
-            if (left) {
-                ui_cv_kv_row(ctx, 10, 150, 33, left, right);
-                ui_cv_kv_row(ctx, 10, 150, 45, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
-            } else {
-                ui_cv_kv_row(ctx, 10, 150, 38, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
-            }
-            if (show) ui_cv_hold_pill(ctx, 10, 59, 13,
-                                      (show == 2u) ? "\xD0\xA3\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C"
-                                                   : "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
-            return;
-        }
-        ui_cv_icon_beacon(ctx, 26, 33, 11, 0);
-        ui_cv_text_fg(ctx, 48, 24, "\xD0\x9B\xD0\xBE\xD0\xBA\xD0\xB0\xD0\xBB\xD1\x8C\xD0\xBD\xD1\x8B\xD0\xB9");
-        ui_cv_text_col(ctx, 48, 36, ui_adv_comp_sub(), ctx->dim);
-        ui_cv_hold_pill(ctx, 48, 51, 13, "\xD0\x9E\xD1\x82\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C");
-        return;
-    }
-#endif
-
-#if !defined(ROLE_COMPANION)
-    /* Repeater TFT160 */
-    if (page == 0u) {
-        UiSpoolInfo si;
-        u32 has_sp = ui_get_spool_info(node, &si);
-        char *p = ui_fmt_cstr(b2, "#"); ui_fmt_hex(p, node->pub_key, 2);
-        if (has_sp) {
-            ui_cv_text_col(ctx, 10, 20, "ID \xD1\x83\xD0\xB7\xD0\xBB\xD0\xB0", ctx->dim);
-            ui_cv_right_col(ctx, 150, 20, b2, ctx->acc);
-            ui_fmt_uptime(b2, node->uptime_ms);
-            ui_cv_kv_row(ctx, 10, 150, 34, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
-            ui_cv_kv_row(ctx, 10, 150, 48, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
-            ui_fmt_spool_home_val(b2, &si);
-            ui_cv_kv_row(ctx, 10, 150, 62, "\xD0\x90\xD1\x80\xD1\x85\xD0\xB8\xD0\xB2", b2);
-        } else {
-            ui_cv_text_col(ctx, 10, 23, "ID \xD1\x83\xD0\xB7\xD0\xBB\xD0\xB0", ctx->dim);
-            ui_cv_right_col(ctx, 150, 23, b2, ctx->acc);
-            ui_fmt_uptime(b2, node->uptime_ms);
-            ui_cv_kv_row(ctx, 10, 150, 38, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
-            ui_cv_kv_row(ctx, 10, 150, 53, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
-        }
-    } else if (page == 2u) {
-        ui_fmt_u32(b2, node->rx_count);  ui_cv_kv_row(ctx, 10, 76, 23, "RX", b2);
-        ui_fmt_u32(b2, node->tx_count);  ui_cv_kv_row(ctx, 84, 150, 23, "TX", b2);
-        ui_fmt_u32(b2, node->fwd_count); ui_cv_kv_row(ctx, 10, 76, 38, "FWD", b2);
-        ui_fmt_rx_err_pct(b2, node);     ui_cv_kv_row(ctx, 84, 150, 38, "ERR", b2);
-        ui_fmt_airtime_val(b2);
-        ui_cv_kv_row(ctx, 10, 150, 53, "\xD0\xAD\xD1\x84\xD0\xB8\xD1\x80", b2);
-    } else if (page == 3u) {
-        ui_fmt_freq_mhz(b1, node->radio.freq_hz);
-        ctx->scale = 2;
-        i32 ex = ui_cv_text_col(ctx, 10, 22, b1, ctx->acc);
-        ctx->scale = 1;
-        ui_cv_text_fg(ctx, ex + 4, 28, "\xD0\x9C\xD0\x93\xD1\x86");
-        char *p = ui_fmt_cstr(b1, "SF"); p = ui_fmt_u32(p, node->radio.sf);
-        p = ui_fmt_cstr(p, " \xC2\xB7 CR"); p = ui_fmt_u32(p, node->radio.cr);
-        p = ui_fmt_cstr(p, " \xC2\xB7 BW "); ui_fmt_bw_khz(p, node->radio.bw_hz);
-        ui_cv_text_fg(ctx, 10, 40, b1);
-        p = ui_fmt_i32(b1, (i32)node->radio.tx_power); ui_fmt_cstr(p, " \xD0\xB4\xD0\x91\xD0\xBC");
-        ui_fmt_noise(b2, 1);
-        ui_cv_kv_row(ctx, 10, 150, 54, b1, b2);
-    } else if (page == UI_PAGE_RPTR_ARCHIVE) {
-        UiSpoolInfo si;
-        ui_get_spool_info(node, &si);
-        draw_tft160_rptr_archive(ctx, &si);
-    } else {
-        ui_fmt_powersave_val(b2, node);
-        ui_cv_kv_row(ctx, 10, 150, 23, "\xD0\xAD\xD0\xBD\xD0\xB5\xD1\x80\xD0\xB3\xD0\xBE\xD1\x81\xD0\xB1.", b2);
-        ui_fmt_duty_val(b2);
-        ui_cv_kv_row(ctx, 10, 150, 37, "\xD0\x9B\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x8D\xD1\x84\xD0\xB8\xD1\x80\xD0\xB0", b2);
-        ui_cv_hold_pill(ctx, 10, 52, 13, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
-    }
-#endif
-}
-#endif /* UI_HAS_TFT160 */
-
-#if UI_HAS_LARGE
-#if !defined(ROLE_COMPANION)
-static void draw_large_rptr_archive(CvCtx *ctx, const NodeState *node, const UiSpoolInfo *si) {
-    char b1[48], b2[48];
-    i32 W = (i32)ctx->w;
-    i32 H = (i32)ctx->h;
-    u32 sq = (H >= 170);
-
-    if (si->needs_format) {
-        ctx->scale = 2;
-        ui_cv_text_col(ctx, 14, sq ? 42 : 34, "\xD0\x9D\xD1\x83\xD0\xB6\xD0\xBD\xD0\xB0 \xD1\x80\xD0\xB0\xD0\xB7\xD0\xBC\xD0\xB5\xD1\x82\xD0\xBA\xD0\xB0", ctx->acc);
-        ctx->scale = 1;
-        ui_cv_draw_wrapped(ctx, 14, sq ? 74 : 56, W - 28, 12, sq ? 3 : 2,
-                           "\xD0\x92\xD1\x8B\xD0\xBF\xD0\xBE\xD0\xBB\xD0\xBD\xD0\xB8\xD1\x82\xD0\xB5 spooler format \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xBF\xD0\xBE\xD0\xB4\xD0\xB3\xD0\xBE\xD1\x82\xD0\xBE\xD0\xB2\xD1\x8C\xD1\x82\xD0\xB5 \xD0\xB2 Ommesh.");
-        ui_cv_hold_pill(ctx, 14, H - 30, 16, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
-        return;
-    }
-
-    if (ctx->mode == 2u) {
-        /* Colour IPS TFT 240x135: 2 stat cards + flash bar + meta */
-        ui_cv_round_fill(ctx, 12, 34, 103, 40, ctx->cardbg);
-        ui_cv_stroke_round(ctx, 12, 34, 103, 40, ctx->cardbd);
-        ui_cv_text_col(ctx, 20, 40, "\xD0\x9B\xD0\x98\xD0\xA7\xD0\x9D\xD0\xAB\xD0\x95 (DM)", ctx->dim);
-        ui_fmt_u32(b1, si->dm_cnt);
-        ctx->scale = 2;
-        ui_cv_text_col(ctx, 20, 53, b1, ctx->acc);
-        ctx->scale = 1;
-
-        ui_cv_round_fill(ctx, 125, 34, 103, 40, ctx->cardbg);
-        ui_cv_stroke_round(ctx, 125, 34, 103, 40, ctx->cardbd);
-        ui_cv_text_col(ctx, 133, 40, "\xD0\x9A\xD0\x90\xD0\x9D\xD0\x90\xD0\x9B\xD0\xAB", ctx->dim);
-        ui_fmt_u32(b2, si->grp_cnt);
-        ctx->scale = 2;
-        ui_cv_text_col(ctx, 133, 53, b2, ctx->acc);
-        ctx->scale = 1;
-
-        ui_cv_progress(ctx, 12, 83, 216, 12, si->fill_pct, 100u);
-
-        char *p = ui_fmt_cstr(b1, si->public_mode ? "\xD0\x9E\xD1\x82\xD0\xBA\xD1\x80 \xC2\xB7 " : "ACL \xC2\xB7 ");
-        p = ui_fmt_u32(p, si->ttl_hours);
-        p = ui_fmt_cstr(p, "\xD1\x87 \xC2\xB7 \xD1\x8D\xD0\xBF.#");
-        ui_fmt_u32(p, si->epoch_id);
-        p = ui_fmt_cstr(b2, "\xD0\x92\xD1\x8B\xD0\xB4: ");
-        ui_fmt_u32(p, si->served_cnt);
-        ui_cv_kv_row(ctx, 12, 228, 104, b1, b2);
-
-        p = ui_fmt_cstr(b1, "\xD0\x97\xD0\xB0\xD0\xBF\xD0\xBE\xD0\xBB\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xBE: ");
-        p = ui_fmt_u32(p, si->fill_pct);
-        ui_fmt_chr(p, '%');
-        ui_cv_text_col(ctx, 12, 118, b1, ctx->dim);
-        ui_cv_right_col(ctx, 228, 118,
-                        si->timesync_ok ? "TimeSync OK" : "\xD0\x91\xD0\xB5\xD0\xB7 TimeSync",
-                        si->timesync_ok ? ctx->acc : ctx->dim);
-        return;
-    }
-
-    if (sq) {
-        /* Square E-Paper 200x200 (T-Echo) */
-        const char *nm = (node->node_name[0] != '\0') ? (const char *)node->node_name
-                                                      : "\xD0\xA0\xD0\xB5\xD0\xBF\xD0\xB8\xD1\x82\xD0\xB5\xD1\x80";
-        char *p = ui_fmt_cstr(b2, "#"); ui_fmt_hex(p, node->pub_key, 2);
-        ui_cv_kv_row(ctx, 14, W - 14, 38, nm, b2);
-        ui_cv_hline(ctx, 14, W - 14, 52, ctx->fg);
-
-        ui_fmt_u32(b2, si->dm_cnt);
-        ui_cv_kv_row(ctx, 14, W - 14, 62, "\xD0\x9B\xD0\xB8\xD1\x87\xD0\xBD\xD1\x8B\xD0\xB5 (DM)", b2);
-        ui_fmt_u32(b2, si->grp_cnt);
-        ui_cv_kv_row(ctx, 14, W - 14, 82, "\xD0\x9A\xD0\xB0\xD0\xBD\xD0\xB0\xD0\xBB\xD1\x8B", b2);
-
-        ui_cv_progress(ctx, 14, 102, W - 28, 14, si->fill_pct, 100u);
-
-        p = ui_fmt_cstr(b2, si->public_mode ? "\xD0\x9E\xD1\x82\xD0\xBA\xD1\x80 \xC2\xB7 " : "ACL \xC2\xB7 ");
-        p = ui_fmt_u32(p, si->ttl_hours);
-        ui_fmt_cstr(p, "\xD1\x87");
-        ui_cv_kv_row(ctx, 14, W - 14, 128, "\xD0\xA0\xD0\xB5\xD0\xB6\xD0\xB8\xD0\xBC", b2);
-
-        ui_fmt_u32(b2, si->served_cnt);
-        ui_cv_kv_row(ctx, 14, W - 14, 148, "\xD0\x92\xD1\x8B\xD0\xB4\xD0\xB0\xD0\xBD\xD0\xBE", b2);
-
-        ui_cv_kv_row(ctx, 14, W - 14, 168, "\xD0\xA7\xD0\xB0\xD1\x81\xD1\x8B",
-                     si->timesync_ok ? "TimeSync OK" : "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC");
-        return;
-    }
-
-    /* Wide E-Paper 250x122 (Wireless Paper / MeshPocket) */
-    char *p = ui_fmt_cstr(b1, "DM ");
-    p = ui_fmt_u32(p, si->dm_cnt);
-    p = ui_fmt_cstr(p, " \xC2\xB7 \xD0\x9A\xD0\xB0\xD0\xBD ");
-    ui_fmt_u32(p, si->grp_cnt);
-    p = ui_fmt_u32(b2, si->fill_pct);
-    ui_fmt_chr(p, '%');
-    ui_cv_right_col(ctx, W - 14, 42, b2, ctx->fg);
-    ctx->xmax = (u16)(W - 44);
-    ctx->scale = 2;
-    ui_cv_text_fg(ctx, 14, 36, b1);
-    ctx->scale = 1;
-    ctx->xmax = (u16)W;
-
-    ui_cv_progress(ctx, 14, 62, W - 28, 13, si->fill_pct, 100u);
-
-    p = ui_fmt_cstr(b1, si->public_mode ? "\xD0\x9E\xD1\x82\xD0\xBA\xD1\x80\xD1\x8B\xD1\x82\xD1\x8B\xD0\xB9 \xC2\xB7 " : "ACL \xC2\xB7 ");
-    p = ui_fmt_u32(p, si->ttl_hours);
-    p = ui_fmt_cstr(p, "\xD1\x87 \xC2\xB7 \xD1\x8D\xD0\xBF.#");
-    ui_fmt_u32(p, si->epoch_id);
-    p = ui_fmt_cstr(b2, "\xD0\x92\xD1\x8B\xD0\xB4: ");
-    ui_fmt_u32(p, si->served_cnt);
-    ui_cv_kv_row(ctx, 14, W - 14, 84, b1, b2);
-
-    ui_cv_kv_row(ctx, 14, W - 14, 101, "\xD0\xA7\xD0\xB0\xD1\x81\xD1\x8B",
-                 si->timesync_ok ? "TimeSync OK" : "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC");
-}
-#endif
-
-static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
-                            u32 page, u32 ota_state, u32 unread) {
-    char b1[48], b2[48];
-    i32 W = (i32)ctx->w;
-    i32 H = (i32)ctx->h;
-    u32 sq = (H >= 170);
-
-    if (page == UI_PAGE_POWEROFF) {
-        ctx->scale = 2;
-        ui_cv_center_col(ctx, W >> 1, sq ? 84 : 56, "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB2\xD1\x8B\xD0\xBA\xD0\xBB.", ctx->acc);
-        ctx->scale = 1;
-        ui_cv_center_col(ctx, W >> 1, sq ? 116 : 84, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC. \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD0\xBA\xD0\xBB.", ctx->dim);
-        return;
-    }
-    if (page == UI_PAGE_CATCHUP) {
-        UiCatchupInfo ci;
-        ui_get_catchup_info(node, &ci);
-        const char *st = NULL, *peer = NULL;
-        u32 done = 0u, total = 0u;
-        ui_catchup_progress(&ci, &done, &total);
-        ui_fmt_catchup_lines(&ci, &st, b2, b1, &peer);
-        i32 ty = sq ? 42 : 34;
-        ui_cv_right_col(ctx, W - 14, ty + 5, b2, ctx->fg);
-        ctx->xmax = (u16)(W - 64);
-        ctx->scale = 2;
-        ui_cv_text_col(ctx, 14, ty, st, ctx->acc);
-        ctx->scale = 1;
-        ctx->xmax = (u16)W;
-        ui_cv_progress(ctx, 14, sq ? 70 : 56, W - 28, sq ? 16 : 14, done, total);
-        ui_cv_kv_row(ctx, 14, W - 14, sq ? 98 : 80, b1, peer);
-        ui_cv_text_col(ctx, 14, sq ? 122 : 98, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\xA1\xD1\x82\xD0\xBE\xD0\xBF", ctx->dim);
-        if (ci.history_gap) {
-            u32 gcol = (ctx->mode == 2u) ? COL_TFT_AMBER : ctx->fg;
-            ui_cv_right_col(ctx, W - 14, sq ? 122 : 98, "\xD0\xA0\xD0\xB0\xD0\xB7\xD1\x80\xD1\x8B\xD0\xB2 \xD0\xB8\xD1\x81\xD1\x82\xD0\xBE\xD1\x80\xD0\xB8\xD0\xB8", gcol);
-        }
-        return;
-    }
-    if (page == UI_PAGE_OTA_PROMPT) {
-        u32 done = 0, total = 0;
-        const char *ver = NULL;
-        ui_ota_info(ota_state, &done, &total, &ver);
-        char *p = b2; *p = '\0';
-        const u8 *sp = (const u8 *)mc_weak_ptr((void *)g_ui_ota_src);
-        if (sp && sp[0]) {
-            p = ui_fmt_cstr(p, (const char *)sp);
-            if (total != 0) p = ui_fmt_cstr(p, " \xC2\xB7 ");
-        }
-        if (total != 0) {
-            p = ui_fmt_u32(p, total >> 10);
-            ui_fmt_cstr(p, " \xD0\x9A\xD0\xB8\xD0\x91");
-        }
-        ui_cv_right_col(ctx, W - 14, sq ? 44 : 36, b2, ctx->fg);
-        ctx->xmax = (u16)(W - 78);
-        ctx->scale = 2;
-        ui_cv_text_col(ctx, 14, sq ? 40 : 32, ver, ctx->acc);
-        ctx->scale = 1;
-        ctx->xmax = (u16)W;
-        ui_cv_kv_row(ctx, 14, W - 14, sq ? 68 : 52, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
-        if (H >= 130) {
-            ui_cv_text_fg(ctx, 14, sq ? 90 : 66, "\xD0\xA3\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\x9F\xD0\x9E?");
-            ui_cv_text_col(ctx, 14, sq ? 110 : 80, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\x9E\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB0", ctx->dim);
-        } else {
-            ui_cv_text_col(ctx, 14, 67, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\x9E\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB0", ctx->dim);
-        }
-        ui_cv_hold_pill(ctx, 14, H - 36, 16, "\xD0\xA3\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6: \xD0\x9F\xD1\x80\xD0\xB8\xD0\xBD\xD1\x8F\xD1\x82\xD1\x8C");
-        return;
-    }
-    if (page == UI_PAGE_BLE_PIN) {
-        ui_cv_icon_ble(ctx, 16, 42, 1);
-        ui_cv_text_col(ctx, 38, 45, "\xD0\x9A\xD0\xBE\xD0\xB4 \xD1\x81\xD0\xBE\xD0\xBF\xD1\x80\xD1\x8F\xD0\xB6\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F", ctx->dim);
-        ui_fmt_ble_pin6(b1);
-        ctx->scale = 3;
-        ui_cv_text_col(ctx, 24, 68, b1, ctx->acc);
-        ctx->scale = 1;
-        return;
-    }
-    if (page == UI_PAGE_OTA_STATUS) {
-        u32 done = 0, total = 0;
-        const char *ver = NULL;
-        const char *st = ui_ota_info(ota_state, &done, &total, &ver);
-        if (ota_state == OTA_UI_READY && W < 220) {
-            st = "\xD0\x9F\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA";
-        }
-        ui_fmt_ota_right(b2, ota_state, done, total);
-        ctx->scale = 2;
-        ui_cv_right_col(ctx, W - 14, sq ? 42 : 34, b2, ctx->fg);
-        ctx->xmax = (u16)(W - 64);
-        ui_cv_text_col(ctx, 14, sq ? 42 : 34, st, ctx->acc);
-        ctx->scale = 1;
-        ctx->xmax = (u16)W;
-        ui_cv_progress(ctx, 14, sq ? 68 : 56, W - 28, sq ? 16 : 15, done, total);
-        char *p = ui_fmt_u32(b1, done >> 10);
-        p = ui_fmt_cstr(p, " / ");
-        p = ui_fmt_u32(p, total >> 10);
-        ui_fmt_cstr(p, " \xD0\x9A\xD0\xB8\xD0\x91");
-        ui_cv_kv_row(ctx, 14, W - 14, sq ? 96 : 80, b1, ver);
-        ui_cv_kv_row(ctx, 14, W - 14, sq ? 116 : 96, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
-        if (sq) {
-            const u8 *sp = (const u8 *)mc_weak_ptr((void *)g_ui_ota_src);
-            if (sp && sp[0]) ui_cv_kv_row(ctx, 14, W - 14, 136, "\xD0\x9A\xD0\xB0\xD0\xBD\xD0\xB0\xD0\xBB", (const char *)sp);
-        }
-        return;
-    }
-
-#if defined(ROLE_COMPANION)
-    if (page == 2u) {
-#elif defined(ROLE_REPEATER)
-    if (page == 1u) {
-#else
-    if ((is_comp && page == 2u) || (!is_comp && page == 1u)) {
-#endif
-        u8 nidx[4];
-        u32 max_r = sq ? 4u : 3u;
-        u32 total = ui_collect_neighbors(node, nidx, max_r);
-        if (total == 0u) {
-            ctx->scale = 2;
-            ui_cv_center_col(ctx, W >> 1, (H + 12) >> 1, "\xD0\x9F\xD1\x83\xD1\x81\xD1\x82\xD0\xBE", ctx->dim);
-            ctx->scale = 1;
-            return;
-        }
-        u32 shown = (total > max_r) ? max_r : total;
-        for (u32 i = 0; i < shown; i++) {
-            ui_fmt_nbr_entry(node, nidx[i], b1, b2, 1);
-            ui_cv_kv_row(ctx, 14, W - 14, (i32)(40u + i * (sq ? 24u : 20u)), b1, b2);
-        }
-        return;
-    }
-
-#if !defined(ROLE_REPEATER)
-    if (is_comp) {
-        if (page == 0u) {
-            const u8 *sc = (const u8 *)mc_weak_ptr((void *)&g_comp_ui_show_clock);
-            if (sc && *sc) {
-                ui_fmt_home_clock(b1, node);
-                if (unread == 0) {
-                    ctx->scale = 6;
-                    ui_cv_center_col(ctx, W >> 1, (H - 16) >> 1, b1, ctx->fg);
-                    ctx->scale = 1;
-                } else if (!sq) {
-                    i32 y_clk = (H - 40) >> 1;
-                    ctx->scale = 4;
-                    ui_cv_center_col(ctx, W >> 1, y_clk, b1, ctx->fg);
-                    ctx->scale = 1;
-                    ui_fmt_u32(b2, unread);
-                    i32 tw = (i32)ui_cv_utf8_width(b2, 3) + 42;
-                    i32 x0 = (W - tw) >> 1;
-                    ui_cv_icon_env(ctx, x0, y_clk + 44, 32, 22, unread);
-                    ctx->scale = 3;
-                    ui_cv_text_col(ctx, x0 + 42, y_clk + 45, b2, ctx->acc);
-                    ctx->scale = 1;
-                } else {
-                    ctx->scale = 4;
-                    ui_cv_center_col(ctx, 100, 75, b1, ctx->fg);
-                    ctx->scale = 1;
-                    ui_fmt_u32(b2, unread);
-                    i32 tw = (i32)ui_cv_utf8_width(b2, 3) + 46;
-                    i32 x0 = (200 - tw) >> 1;
-                    ui_cv_icon_env(ctx, x0, 127, 36, 24, unread);
-                    ctx->scale = 3;
-                    ui_cv_text_col(ctx, x0 + 46, 129, b2, ctx->acc);
-                    ctx->scale = 1;
-                }
-            } else {
-                ui_fmt_u32(b1, unread);
-                i32 tw = (i32)ui_cv_utf8_width(b1, 3) + 46;
-                i32 x0 = (W - tw) >> 1;
-                i32 y0 = (H - 10) >> 1;
-                ui_cv_icon_env(ctx, x0, y0, 36, 24, unread);
-                ctx->scale = 3;
-                ui_cv_text_col(ctx, x0 + 46, y0 + 2, b1, unread ? ctx->acc : ctx->fg);
-                ctx->scale = 1;
-            }
-            return;
-        }
-        if (page == 1u) {
-            const char *m_from = NULL, *m_text = NULL;
-            u32 m_ts = 0u, m_idx = 0u;
-            u32 avail = ui_cur_msg(&m_from, &m_text, &m_ts, &m_idx);
-            if (avail == 0u) {
-                i32 cy = (H + 26) >> 1;
-                ui_cv_icon_env(ctx, (W - 36) >> 1, cy - 24, 36, 24, 0);
-                ctx->scale = 2;
-                ui_cv_center_col(ctx, W >> 1, cy + 6, "\xD0\x9D\xD0\xB5\xD1\x82 \xD1\x81\xD0\xBE\xD0\xBE\xD0\xB1\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9", ctx->dim);
-                ctx->scale = 1;
-                return;
-            }
-            const char *body = ui_split_channel_sender(m_from, m_text, b1, sizeof(b1));
-            i32 pad_x = 8;
-            i32 meta_y = 30;
-            ui_draw_msg_meta(ctx, node, pad_x, W - pad_x, meta_y, 11, 0u, 1u,
-                             m_idx, avail, m_from, b1, m_ts);
-            i32 sep_y = meta_y + 11;
-            if (ctx->mode >= 3u) {
-                for (i32 dx = pad_x; dx < W - pad_x; dx += 3) ui_cv_pset(ctx, dx, sep_y, ctx->fg);
-            } else {
-                ui_cv_hline(ctx, pad_x, W - pad_x, sep_y, ctx->cardbd);
-            }
-
-            i32 body_y = sep_y + 4;
-            i32 avail_h = H - body_y - 3;
-            i32 bx = pad_x + 6;
-            i32 bw = W - pad_x - bx;
-            u32 max_l2 = mc_udiv32((u32)(avail_h + 4), 18u);
-            u32 max_l1 = mc_udiv32((u32)(avail_h + 3), 10u);
-            if (max_l2 == 0u) max_l2 = 1u;
-            if (max_l1 == 0u) max_l1 = 1u;
-
-            u32 lines;
-            i32 bar_h;
-            const char *slice = ui_msg_slice_body(body);
-            const char *next_p = NULL;
-            if (g_ui_msg_scroll_off == 0u && ui_cv_fits_wrapped(slice, bw, 2u, max_l2)) {
-                ctx->scale = 2;
-                lines = ui_cv_draw_wrapped_page(ctx, bx, body_y, bw, 18u, max_l2, slice, 0u, &next_p);
-                ctx->scale = 1;
-                if (lines == 0u) lines = 1u;
-                bar_h = (i32)(lines * 18u - 4u);
-            } else {
-                lines = ui_cv_draw_wrapped_page(ctx, bx, body_y, bw, 10u, max_l1, slice, 1u, &next_p);
-                if (lines == 0u) lines = 1u;
-                bar_h = (i32)(lines * 10u - 3u);
-            }
-            if (!s_ui_render_ro) {
-                g_ui_msg_next_off = (next_p && *next_p) ? (u32)(next_p - body) : 0u;
-            }
-            if (bar_h > avail_h) bar_h = avail_h;
-            ui_cv_fill_rect(ctx, pad_x, body_y, 2, bar_h, ctx->acc);
-            return;
-        }
-        if (page == 3u) {
-            char *p = ui_fmt_freq_mhz(b1, node->radio.freq_hz);
-            ui_fmt_cstr(p, " \xD0\x9C\xD0\x93\xD1\x86");
-            ctx->scale = 2;
-            ui_cv_text_col(ctx, 14, 38, b1, ctx->acc);
-            ctx->scale = 1;
-            p = ui_fmt_i32(b2, (i32)node->radio.tx_power);
-            ui_fmt_cstr(p, " \xD0\xB4\xD0\x91\xD0\xBC");
-            ui_cv_right_col(ctx, W - 14, 43, b2, ctx->fg);
-            p = ui_fmt_cstr(b1, "SF"); p = ui_fmt_u32(p, node->radio.sf);
-            p = ui_fmt_cstr(p, " \xC2\xB7 BW "); p = ui_fmt_bw_khz(p, node->radio.bw_hz);
-            p = ui_fmt_cstr(p, " \xC2\xB7 CR"); ui_fmt_u32(p, node->radio.cr);
-            ui_fmt_noise(b2, 0);
-            ui_cv_kv_row(ctx, 14, W - 14, 64, b1, b2);
-            ui_fmt_rssi_lbl(b1, node, 1);
-            p = ui_fmt_u32(b2, node->rx_count);
-            p = ui_fmt_cstr(p, " / ");
-            ui_fmt_u32(p, node->tx_count);
-            ui_cv_kv_row(ctx, 14, W - 14, 82, b1, b2);
-            return;
-        }
-        if (page == 4u) {
-            u32 st = ui_gps_info(node, b2);
-            if (st == 1u || st == 3u) {
-                ui_fmt_udeg(b1, node->lat_udeg);
-                ctx->scale = 2;
-                ui_cv_text_fg(ctx, 14, 38, b1);
-                ui_fmt_udeg(b1, node->lon_udeg);
-                ui_cv_text_fg(ctx, 14, 58, b1);
-                ctx->scale = 1;
-                ui_cv_sat(ctx, 14, 80, 14);
-                ui_cv_text_col(ctx, 34, 84, b2, (st == 1u) ? ctx->acc : ctx->dim);
-                ui_cv_hold_pill(ctx, W - 96, H - 38, 17, "\xD0\x92\xD1\x8B\xD0\xBA\xD0\xBB GPS");
-            } else {
-                ctx->scale = 2;
-                ui_cv_text_fg(ctx, 14, 38, b2);
-                ui_cv_text_col(ctx, 14, 58,
-                               (st == 2u) ? "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xBE\xD1\x82\xD0\xBA\xD0\xBB."
-                                          : "\xD0\x9E\xD0\xB6\xD0\xB8\xD0\xB4\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 NMEA",
-                               ctx->dim);
-                ctx->scale = 1;
-                ui_cv_sat(ctx, 14, 82, 14);
-                ui_cv_hold_pill(ctx, W - 96, H - 38, 17,
-                                (st == 2u) ? "\xD0\x92\xD0\xBA\xD0\xBB GPS" : "\xD0\x92\xD1\x8B\xD0\xBA\xD0\xBB GPS");
-            }
-            return;
-        }
-        if (page == UI_PAGE_COMP_OTA) {
-            const u32 *tp = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_total);
-            if (ota_state != OTA_UI_IDLE || (tp && *tp != 0)) {
-                draw_large_body(ctx, node, is_comp, UI_PAGE_OTA_STATUS, ota_state, unread);
-                return;
-            }
-            const char *top = NULL, *left = NULL, *right = NULL;
-            u32 show = ui_ota_chk_info(&top, &left, &right);
-            ctx->scale = 2;
-            ui_cv_text_col(ctx, 14, sq ? 42 : 34, top, ctx->acc);
-            ctx->scale = 1;
-            if (left) {
-                ui_cv_kv_row(ctx, 14, W - 14, sq ? 70 : 54, left, right);
-                ui_cv_kv_row(ctx, 14, W - 14, sq ? 92 : 69, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
-            } else {
-                ui_cv_kv_row(ctx, 14, W - 14, sq ? 74 : 60, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
-            }
-            if (show) ui_cv_hold_pill(ctx, 14, H - 36, 16,
-                                      (show == 2u) ? "\xD0\xA3\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C"
-                                                   : "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
-            return;
-        }
-        /* Advert (page 6) */
-        ui_cv_icon_beacon(ctx, 34, 56, 16, 0);
-        ctx->scale = 2;
-        ui_cv_text_fg(ctx, 66, 40, "\xD0\x9B\xD0\xBE\xD0\xBA\xD0\xB0\xD0\xBB\xD1\x8C\xD0\xBD\xD1\x8B\xD0\xB9");
-        ui_cv_text_col(ctx, 66, 60, ui_adv_comp_sub(), ctx->dim);
-        ctx->scale = 1;
-        ui_cv_hold_pill(ctx, 66, H - 38, 17, "\xD0\x9E\xD1\x82\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C");
-        return;
-    }
-#endif
-
-#if !defined(ROLE_COMPANION)
-    /* Repeater Large */
-    if (page == 0u) {
-        UiSpoolInfo si;
-        u32 has_sp = ui_get_spool_info(node, &si);
-        char *p = ui_fmt_cstr(b1, "ID #"); ui_fmt_hex(p, node->pub_key, 2);
-        ctx->scale = 2;
-        ui_cv_text_col(ctx, 14, sq ? 44 : (has_sp ? 34 : 38), b1, ctx->acc);
-        ctx->scale = 1;
-        ui_cv_hline(ctx, 14, W - 14, sq ? 70 : (has_sp ? 53 : 58), ctx->cardbd);
-        ui_fmt_uptime(b2, node->uptime_ms);
-        ui_cv_kv_row(ctx, 14, W - 14, sq ? 86 : (has_sp ? 61 : 66), "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
-        ui_cv_kv_row(ctx, 14, W - 14, sq ? 112 : (has_sp ? 79 : 84), "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
-        if (has_sp) {
-            ui_fmt_spool_home_val(b2, &si);
-            ui_cv_kv_row(ctx, 14, W - 14, sq ? 138 : 97, "\xD0\x90\xD1\x80\xD1\x85\xD0\xB8\xD0\xB2", b2);
-        }
-    } else if (page == 2u) {
-        ui_fmt_u32(b2, node->rx_count);  ui_cv_kv_row(ctx, 14, (W >> 1) - 8, 40, "RX", b2);
-        ui_fmt_u32(b2, node->tx_count);  ui_cv_kv_row(ctx, (W >> 1) + 6, W - 14, 40, "TX", b2);
-        ui_fmt_u32(b2, node->fwd_count); ui_cv_kv_row(ctx, 14, (W >> 1) - 8, 62, "FWD", b2);
-        ui_fmt_rx_err_pct(b2, node);     ui_cv_kv_row(ctx, (W >> 1) + 6, W - 14, 62, "ERR", b2);
-        ui_fmt_airtime_val(b2);
-        ui_cv_kv_row(ctx, 14, W - 14, 84, "\xD0\xAD\xD1\x84\xD0\xB8\xD1\x80", b2);
-    } else if (page == 3u) {
-        ui_fmt_freq_mhz(b1, node->radio.freq_hz);
-        ctx->scale = 3;
-        i32 ex = ui_cv_text_col(ctx, 14, sq ? 44 : 38, b1, ctx->acc);
-        ctx->scale = 2;
-        ui_cv_text_fg(ctx, ex + 6, sq ? 51 : 45, "\xD0\x9C\xD0\x93\xD1\x86");
-        ctx->scale = 1;
-        char *p = ui_fmt_cstr(b1, "SF"); p = ui_fmt_u32(p, node->radio.sf);
-        p = ui_fmt_cstr(p, " \xC2\xB7 CR"); p = ui_fmt_u32(p, node->radio.cr);
-        p = ui_fmt_cstr(p, " \xC2\xB7 BW "); ui_fmt_bw_khz(p, node->radio.bw_hz);
-        ui_cv_text_fg(ctx, 14, sq ? 80 : 68, b1);
-        p = ui_fmt_i32(b1, (i32)node->radio.tx_power); ui_fmt_cstr(p, " \xD0\xB4\xD0\x91\xD0\xBC");
-        ui_fmt_noise(b2, 1);
-        ui_cv_kv_row(ctx, 14, W - 14, sq ? 104 : 86, b1, b2);
-    } else if (page == UI_PAGE_RPTR_ARCHIVE) {
-        UiSpoolInfo si;
-        ui_get_spool_info(node, &si);
-        draw_large_rptr_archive(ctx, node, &si);
-    } else {
-        ui_fmt_powersave_val(b2, node);
-        ui_cv_kv_row(ctx, 14, W - 14, sq ? 46 : 40, "\xD0\xAD\xD0\xBD\xD0\xB5\xD1\x80\xD0\xB3\xD0\xBE\xD1\x81\xD0\xB1.", b2);
-        ui_fmt_duty_val(b2);
-        ui_cv_kv_row(ctx, 14, W - 14, sq ? 70 : 60, "\xD0\x9B\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x8D\xD1\x84\xD0\xB8\xD1\x80\xD0\xB0", b2);
-        ui_cv_hold_pill(ctx, 14, H - 36, 16, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
-    }
-#endif
-}
-#endif /* UI_HAS_LARGE */
-
-#if UI_HAS_PAPER250
 /* ============================================================================
- * Dedicated Wide E-Paper 250x122 Layout (Heltec Wireless Paper / MeshPocket)
- * Every text row, border, pill and icon uses >=2px strokes (scale>=2) so the
- * 2.13" e-paper panel renders jet-black, crisp, full-width typography matching
- * meshcore-rs EpaperWide density instead of 1px grey hairlines.
+ * 3. Unified Adaptive Layout Primitives (UiMetrics + UiFlow)
  * ============================================================================ */
 
-#define P250_M      4
-#define P250_R      (250 - P250_M)
-#define P250_FULL   (250 - P250_M * 2)
-#define P250_PILL_Y 96
-#define P250_PILL_H 22
+#define ST_5X7  ((UiStyle){ UI_FONT_5X7,  1u })
+#define ST_MED  ((UiStyle){ UI_FONT_8X11, 1u })
+#define ST_14   ((UiStyle){ UI_FONT_5X7,  2u })
+#define ST_21   ((UiStyle){ UI_FONT_5X7,  3u })
+#define ST_28   ((UiStyle){ UI_FONT_5X7,  4u })
+#define ST_35   ((UiStyle){ UI_FONT_5X7,  5u })
+#define ST_42   ((UiStyle){ UI_FONT_5X7,  6u })
 
-#if !defined(ROLE_COMPANION)
-static void draw_paper250_rptr_archive(CvCtx *ctx, const UiSpoolInfo *si) {
-    char b1[48], b2[48];
-    ctx->scale = 2;
-    if (si->needs_format) {
-        ui_cv_text_fg(ctx, P250_M, 28, "\xD0\x9D\xD0\xB5\xD1\x82 \xD1\x80\xD0\xB0\xD0\xB7\xD0\xBC\xD0\xB5\xD1\x82\xD0\xBA\xD0\xB8");
-        ui_cv_text_fg(ctx, P250_M, 50, "spooler format");
-        ui_cv_text_fg(ctx, P250_M, 72, "\xD1\x87\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7 USB / BLE");
-        ui_cv_hold_pill(ctx, P250_M, P250_PILL_Y, P250_PILL_H, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
-        ctx->scale = 1;
-        return;
-    }
-    char *p = ui_fmt_cstr(b1, "DM ");
-    p = ui_fmt_u32(p, si->dm_cnt);
-    p = ui_fmt_cstr(p, " \xC2\xB7 \xD0\x9A\xD0\xB0\xD0\xBD ");
-    ui_fmt_u32(p, si->grp_cnt);
-    p = ui_fmt_u32(b2, si->fill_pct);
-    ui_fmt_chr(p, '%');
-    ui_cv_kv_row(ctx, P250_M, P250_R, 27, b1, b2);
+typedef struct {
+    u16     w;
+    u16     h;
+    u16     stride;
+    u8      flags;    /* CV_F_RGB565 | CV_F_EPD */
+    u8      hdr_h;
+    u8      pad_x;
+    u8      pad_y;
+    u8      row_gap;
+    u8      pill_h;
+    u8      ble_big;
+    u8      _pad;
+    UiStyle st_hdr;
+    UiStyle st_title;
+    UiStyle st_body;
+    UiStyle st_sub;
+    UiStyle st_hero;
+} UiMetrics;
 
-    ctx->scale = 1;
-    ui_cv_progress(ctx, P250_M, 48, P250_FULL, 16, si->fill_pct, 100u);
-    ctx->scale = 2;
+static const UiMetrics k_ui_metrics[6] = {
+    /* 0: OLED 128x64 (Dual-color Yellow y=0..15 / Blue y=17..63 safe!) */
+    { 128u,  64u,   0u, 0u,          13u,  1u, 1u, 2u, 11u, 0u, 0u, ST_5X7, ST_5X7, ST_5X7, ST_5X7, ST_14 },
+    /* 1: T096 160x80 Color IPS TFT (new 8x11 base) */
+    { 160u,  80u, 320u, CV_F_RGB565, 14u,  4u, 2u, 2u, 16u, 0u, 0u, ST_MED, ST_MED, ST_MED, ST_5X7, ST_14 },
+    /* 2: T114 240x135 Color IPS TFT (14px base + 8x11 secondary) */
+    { 240u, 135u, 480u, CV_F_RGB565, 22u,  6u, 4u, 3u, 22u, 1u, 0u, ST_14,  ST_14,  ST_14,  ST_MED, ST_21 },
+    /* 3: T-Echo 200x200 Square E-Paper (14px bold + 8x11 secondary) */
+    { 200u, 200u,  25u, CV_F_EPD,    22u,  7u, 5u, 5u, 24u, 1u, 0u, ST_14,  ST_14,  ST_14,  ST_MED, ST_21 },
+    /* 4: Wireless Paper / MeshPocket 250x122 Wide E-Paper */
+    { 250u, 122u,  32u, CV_F_EPD,    20u,  4u, 3u, 3u, 22u, 1u, 0u, ST_14,  ST_14,  ST_14,  ST_MED, ST_21 },
+    /* 5: M5Stack E22 320x240 Native Color IPS TFT */
+    { 320u, 240u, 640u, CV_F_RGB565, 26u, 10u, 6u, 5u, 26u, 1u, 0u, ST_14,  ST_21,  ST_14,  ST_MED, ST_21 }
+};
 
-    p = ui_fmt_cstr(b1, si->public_mode ? "\xD0\x9E\xD1\x82\xD0\xBA\xD1\x80 \xC2\xB7 " : "ACL \xC2\xB7 ");
-    p = ui_fmt_u32(p, si->ttl_hours);
-    ui_fmt_cstr(p, "\xD1\x87");
-    p = ui_fmt_cstr(b2, "\xD0\x92\xD1\x8B\xD0\xB4: ");
-    ui_fmt_u32(p, si->served_cnt);
-    ui_cv_kv_row(ctx, P250_M, P250_R, 72, b1, b2);
+typedef struct {
+    CvCtx           *cv;
+    const UiMetrics *m;
+    i32              x0;
+    i32              x1;
+    i32              y;
+    i32              y_bot;
+} UiFlow;
 
-    ui_cv_kv_row(ctx, P250_M, P250_R, 96, "\xD0\xA7\xD0\xB0\xD1\x81\xD1\x8B",
-                 si->timesync_ok ? "TimeSync OK" : "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC");
-    ctx->scale = 1;
+typedef struct {
+    u8          stacked;
+    UiStyle     lst;
+    UiStyle     vst;
+    i32         h;
+    const char *lbl;
+} UiKvPlan;
+
+static inline i32 fl_avail_w(const UiFlow *fl) { return fl->x1 - fl->x0; }
+static inline i32 fl_avail_h(const UiFlow *fl) { return (fl->y_bot > fl->y) ? (fl->y_bot - fl->y) : 0; }
+static inline u32 fl_is_color(const UiFlow *fl) { return (fl->m->flags & CV_F_RGB565) ? 1u : 0u; }
+static inline u32 fl_is_epd(const UiFlow *fl)   { return (fl->m->flags & CV_F_EPD) ? 1u : 0u; }
+
+static UiStyle fl_fit_style(const char *s, i32 max_w, UiStyle pref, UiStyle fallback) {
+    if (max_w > 0 && (i32)ui_cv_utf8_width_st(s, pref) <= max_w) return pref;
+    return fallback;
 }
-#endif
 
-static void draw_paper250_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
-                               u32 page, u32 ota_state, u32 unread) {
-    char b1[48], b2[48];
-    i32 W = 250;
+static void fl_divider(const UiFlow *fl, i32 y) {
+    CvCtx *cv = fl->cv;
+    if (fl_is_epd(fl)) {
+        ui_cv_hline(cv, fl->x0, fl->x1, y, cv->fg);
+        ui_cv_hline(cv, fl->x0, fl->x1, y + 1, cv->fg);
+    } else {
+        ui_cv_hline(cv, fl->x0, fl->x1, y, fl_is_color(fl) ? cv->cardbd : cv->fg);
+    }
+}
 
-    if (page == UI_PAGE_POWEROFF) {
-        ctx->scale = 2;
-        ui_cv_center_col(ctx, W >> 1, 46, "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB2\xD1\x8B\xD0\xBA\xD0\xBB.", ctx->acc);
-        ui_cv_center_col(ctx, W >> 1, 76, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC. \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD0\xBA\xD0\xBB.", ctx->dim);
-        ctx->scale = 1;
+static void fl_reserve_pill(UiFlow *fl, const char *label, UiStyle pref_st) {
+    const UiMetrics *m = fl->m;
+    i32 py = fl->y_bot - (i32)m->pill_h;
+    i32 max_tw = fl_avail_w(fl) - ((ui_style_cap_h(pref_st) >= 12u) ? 30 : 18);
+    UiStyle st = fl_fit_style(label, max_tw, pref_st, m->st_sub);
+    ui_cv_set_style(fl->cv, st);
+    ui_cv_hold_pill(fl->cv, fl->x0, py, (i32)m->pill_h, label);
+    fl->y_bot = py - (i32)m->pad_y;
+}
+
+static void fl_kv_measure(const UiFlow *fl, i32 max_w,
+                          const char *lbl_full, const char *lbl_short,
+                          const char *val, u32 allow_stack, UiKvPlan *out) {
+    const UiMetrics *m = fl->m;
+    i32 gap = (ui_style_cap_h(m->st_body) >= 12u) ? 8 : 5;
+    i32 vw_b = (i32)ui_cv_utf8_width_st(val, m->st_body);
+
+    if ((i32)ui_cv_utf8_width_st(lbl_full, m->st_body) + gap + vw_b <= max_w) {
+        out->stacked = 0u; out->lst = m->st_body; out->vst = m->st_body;
+        out->h = (i32)ui_style_cell_h(m->st_body); out->lbl = lbl_full;
         return;
     }
-    if (page == UI_PAGE_CATCHUP) {
-        UiCatchupInfo ci;
-        ui_get_catchup_info(node, &ci);
-        const char *st = NULL, *peer = NULL;
-        u32 done = 0u, total = 0u;
-        ui_catchup_progress(&ci, &done, &total);
-        ui_fmt_catchup_lines(&ci, &st, b2, b1, &peer);
-        ctx->scale = 2;
-        ui_cv_kv_row(ctx, P250_M, P250_R, 27, st, b2);
-        ctx->scale = 1;
-        ui_cv_progress(ctx, P250_M, 48, P250_FULL, 16, done, total);
-        ctx->scale = 2;
-        ui_cv_kv_row(ctx, P250_M, P250_R, 72, b1, peer);
-        ui_cv_kv_row(ctx, P250_M, P250_R, 96, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\xA1\xD1\x82\xD0\xBE\xD0\xBF",
-                     ci.history_gap ? "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA!" : "");
-        ctx->scale = 1;
+    if (lbl_short && (i32)ui_cv_utf8_width_st(lbl_short, m->st_body) + gap + vw_b <= max_w) {
+        out->stacked = 0u; out->lst = m->st_body; out->vst = m->st_body;
+        out->h = (i32)ui_style_cell_h(m->st_body); out->lbl = lbl_short;
         return;
     }
-    if (page == UI_PAGE_OTA_PROMPT) {
-        u32 done = 0, total = 0;
-        const char *ver = NULL;
-        ui_ota_info(ota_state, &done, &total, &ver);
-        char *p = b2; *p = '\0';
-        const u8 *sp = (const u8 *)mc_weak_ptr((void *)g_ui_ota_src);
-        if (sp && sp[0]) {
-            p = ui_fmt_cstr(p, (const char *)sp);
-            if (total != 0) p = ui_fmt_cstr(p, " \xC2\xB7 ");
+    if (allow_stack && vw_b <= max_w) {
+        out->stacked = 1u; out->lst = m->st_sub; out->vst = m->st_body;
+        out->h = (i32)ui_style_cap_h(m->st_sub) + 4 + (i32)ui_style_cap_h(m->st_body);
+        out->lbl = lbl_full;
+        return;
+    }
+    i32 vw_s = (i32)ui_cv_utf8_width_st(val, m->st_sub);
+    const char *lbl_s = lbl_full;
+    if (lbl_short && (i32)ui_cv_utf8_width_st(lbl_full, m->st_sub) + 5 + vw_s > max_w) {
+        lbl_s = lbl_short;
+    }
+    out->stacked = 0u; out->lst = m->st_sub; out->vst = m->st_sub;
+    out->h = (i32)ui_style_cell_h(m->st_sub); out->lbl = lbl_s;
+}
+
+static i32 fl_draw_kv(const UiFlow *fl, i32 x0, i32 x1, i32 y,
+                      const char *lbl_full, const char *lbl_short,
+                      const char *val, u32 allow_stack, u32 val_col) {
+    CvCtx *cv = fl->cv;
+    UiKvPlan pl;
+    fl_kv_measure(fl, x1 - x0, lbl_full, lbl_short, val, allow_stack, &pl);
+    if (pl.stacked) {
+        ui_cv_set_style(cv, pl.lst);
+        cv->xmax = (u16)x1;
+        ui_cv_text_col_trunc(cv, x0, y, pl.lbl, cv->dim);
+        ui_cv_set_style(cv, pl.vst);
+        ui_cv_text_col_trunc(cv, x0, y + (i32)ui_style_cap_h(pl.lst) + 4, val, val_col);
+        cv->xmax = cv->w;
+    } else {
+        ui_cv_set_style(cv, pl.vst);
+        ui_cv_right_col(cv, x1, y, val, val_col);
+        i32 vw = (i32)ui_cv_utf8_width_st(val, pl.vst);
+        i32 lim = x1 - vw - 5;
+        if (lim < x0) lim = x0;
+        ui_cv_set_style(cv, pl.lst);
+        cv->xmax = (u16)lim;
+        ui_cv_text_col_trunc(cv, x0, y, pl.lbl, cv->dim);
+        cv->xmax = cv->w;
+    }
+    return pl.h;
+}
+
+static void fl_draw_header(UiFlow *fl, const NodeState *node, u32 is_comp, u32 page, u32 pcnt) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    char vbuf[24];
+    u16 batt = node->batt_mv;
+    const char *title = ui_resolve_title(node, is_comp, page);
+    u32 show_ble = (is_comp && page < UI_PAGE_OTA_STATUS && ui_ble_icon_visible()) ? 1u : 0u;
+
+    fl->x0 = (i32)m->pad_x;
+    fl->x1 = (i32)m->w - (i32)m->pad_x;
+    fl->y_bot = (i32)m->h - (i32)m->pad_y;
+
+    if (cv->mode == 0u) {
+        /* OLED 128x64: Header + divider + tab bar strictly in y=0..15 (100% YELLOW on dual-color OLED).
+         * Body begins cleanly at y=17 (100% BLUE on dual-color OLED, zero color-split artifacts!). */
+        i32 rx = (i32)m->w - 1;
+        ui_cv_set_style(cv, ST_5X7);
+        if (batt) {
+            ui_fmt_volts(vbuf, batt, 0u);
+            ui_cv_right_col(cv, rx, 3, vbuf, cv->fg);
+            rx -= (i32)ui_cv_utf8_width_st(vbuf, ST_5X7) + 3;
         }
-        if (total != 0) {
-            p = ui_fmt_u32(p, total >> 10);
-            ui_fmt_cstr(p, " \xD0\x9A\xD0\x91");
+        if (show_ble) {
+            ui_cv_icon_ble(cv, rx - 7, 2, 0u);
+            rx -= 9;
         }
-        ctx->scale = 2;
-        ui_cv_kv_row(ctx, P250_M, P250_R, 27, ver, b2);
-        ui_cv_kv_row(ctx, P250_M, P250_R, 50, "\xD0\x92\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD1\x8F", OMMESH_FW_VER);
-        ui_cv_text_fg(ctx, P250_M, 73, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\x9E\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB0");
-        ui_cv_hold_pill(ctx, P250_M, P250_PILL_Y, P250_PILL_H, "\xD0\xA3\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6: \xD0\x9F\xD1\x80\xD0\xB8\xD0\xBD\xD1\x8F\xD1\x82\xD1\x8C");
-        ctx->scale = 1;
+        cv->xmax = (u16)((rx > 1) ? rx : 1);
+        ui_cv_text_col_trunc(cv, 1, 3, title, cv->fg);
+        cv->xmax = cv->w;
+
+        ui_cv_hline(cv, 0, 128, 13, 1u);
+        if (page < UI_PAGE_OTA_STATUS) {
+            i32 x0 = (i32)mc_udiv32(page << 7, pcnt);
+            i32 x1 = (i32)mc_udiv32((page + 1u) << 7, pcnt);
+            ui_cv_hline(cv, x0, x1, 14, 1u);
+            ui_cv_hline(cv, x0, x1, 15, 1u);
+        } else {
+            ui_cv_hline(cv, 0, 128, 14, 1u);
+        }
+        fl->y = 17;
         return;
     }
-    if (page == UI_PAGE_BLE_PIN) {
-        ui_cv_icon_ble(ctx, P250_M, 28, 1);
-        ctx->scale = 2;
-        ui_cv_text_fg(ctx, P250_M + 20, 29, "\xD0\x9A\xD0\xBE\xD0\xB4 \xD1\x81\xD0\xBE\xD0\xBF\xD1\x80\xD1\x8F\xD0\xB6\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F");
-        ui_fmt_ble_pin6(b1);
-        ctx->scale = 4;
-        ui_cv_center_col(ctx, W >> 1, 62, b1, ctx->acc);
-        ctx->scale = 1;
-        return;
+
+    i32 W = (i32)m->w;
+    if (fl_is_color(fl)) ui_cv_fill_rect(cv, 0, 0, W, (i32)m->hdr_h, COL_TFT_HDR);
+    u32 dcol = fl_is_color(fl) ? COL_TFT_CARDBD : cv->fg;
+    ui_cv_hline(cv, 0, W, (i32)m->hdr_h, dcol);
+    if (m->hdr_h >= 20u) ui_cv_hline(cv, 0, W, (i32)m->hdr_h + 1, dcol);
+
+    i32 bar_y = (i32)m->hdr_h + ((m->hdr_h >= 20u) ? 2 : 1);
+    i32 bx0 = (page < UI_PAGE_OTA_STATUS) ? (i32)mc_udiv32(page * (u32)W, pcnt) : 0;
+    i32 bx1 = (page < UI_PAGE_OTA_STATUS) ? (i32)mc_udiv32((page + 1u) * (u32)W, pcnt) : W;
+    ui_cv_hline(cv, bx0, bx1, bar_y, cv->acc);
+    ui_cv_hline(cv, bx0, bx1, bar_y + 1, cv->acc);
+
+    i32 rx = W - (i32)m->pad_x;
+    i32 ty = ((i32)m->hdr_h - (i32)ui_style_cap_h(m->st_hdr)) >> 1;
+    ui_cv_set_style(cv, m->st_hdr);
+    if (batt) {
+        ui_fmt_volts(vbuf, batt, 0u);
+        ui_cv_right_col(cv, rx, ty, vbuf, cv->fg);
+        rx -= (i32)ui_cv_utf8_width_st(vbuf, m->st_hdr) + (m->ble_big ? 6 : 4);
     }
-    if (page == UI_PAGE_OTA_STATUS) {
-        u32 done = 0, total = 0;
-        const char *ver = NULL;
-        const char *st = ui_ota_info(ota_state, &done, &total, &ver);
-        ui_fmt_ota_right(b2, ota_state, done, total);
-        ctx->scale = 2;
-        ui_cv_kv_row(ctx, P250_M, P250_R, 27, st, b2);
-        ctx->scale = 1;
-        ui_cv_progress(ctx, P250_M, 48, P250_FULL, 16, done, total);
-        ctx->scale = 2;
-        char *p = ui_fmt_u32(b1, done >> 10);
-        p = ui_fmt_cstr(p, " / ");
+    if (show_ble) {
+        i32 bw = m->ble_big ? 14 : 7;
+        i32 bh = m->ble_big ? 16 : 9;
+        ui_cv_icon_ble(cv, rx - bw, ((i32)m->hdr_h - bh) >> 1, m->ble_big);
+        rx -= bw + (m->ble_big ? 6 : 4);
+    }
+    cv->xmax = (u16)((rx > fl->x0) ? rx : fl->x0);
+    ui_cv_text_col_trunc(cv, fl->x0, ty, title, cv->fg);
+    cv->xmax = cv->w;
+
+    fl->y = bar_y + 2 + (i32)m->pad_y;
+}
+
+/* ============================================================================
+ * 4. Unified Adaptive Screen Renderers (One Implementation for All 6 Surfaces)
+ * ============================================================================ */
+
+static void draw_scr_poweroff(UiFlow *fl) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    const char *s1 = "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB2\xD1\x8B\xD0\xBA\xD0\xBB.";
+    const char *s2 = "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC. \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD0\xBA\xD0\xBB.";
+    i32 cx = (i32)(m->w >> 1);
+    i32 cy = (fl->y + fl->y_bot) >> 1;
+    UiStyle st1 = fl_fit_style(s1, fl_avail_w(fl), m->st_title, m->st_body);
+    UiStyle st2 = fl_fit_style(s2, fl_avail_w(fl), (m->h >= 180u) ? m->st_body : m->st_sub, m->st_sub);
+    i32 gap = (m->h >= 120u) ? 10 : 6;
+    i32 y0 = cy - (((i32)ui_style_cap_h(st1) + gap + (i32)ui_style_cap_h(st2)) >> 1);
+    ui_cv_set_style(cv, st1);
+    ui_cv_center_col(cv, cx, y0, s1, cv->acc);
+    ui_cv_set_style(cv, st2);
+    ui_cv_center_col(cv, cx, y0 + (i32)ui_style_cap_h(st1) + gap, s2, cv->dim);
+}
+
+static void draw_scr_catchup(UiFlow *fl, const NodeState *node) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    char b_cnt[40], b_cnt_s[16], b_pg[24];
+    UiCatchupInfo ci;
+    ui_get_catchup_info(node, &ci);
+    const char *st = NULL, *peer = NULL;
+    u32 done = 0u, total = 0u;
+    ui_catchup_progress(&ci, &done, &total);
+    u32 compact_pg = (m->w < 220u && fl_is_epd(fl)) ? 1u : 0u;
+    ui_fmt_catchup_lines(&ci, compact_pg, &st, b_pg, b_cnt, b_cnt_s, &peer);
+
+    i32 y = fl->y + ((m->h >= 125u) ? 1 : 0);
+    i32 aw = fl_avail_w(fl);
+    UiStyle st_t = ((i32)ui_cv_utf8_width_st(st, m->st_body) + 6 +
+                    (i32)ui_cv_utf8_width_st(b_pg, m->st_body) <= aw) ? m->st_body : m->st_sub;
+    ui_cv_set_style(cv, st_t);
+    ui_cv_right_col(cv, fl->x1, y, b_pg, cv->fg);
+    i32 rlim = fl->x1 - (i32)ui_cv_utf8_width_st(b_pg, st_t) - 6;
+    cv->xmax = (u16)((rlim > fl->x0) ? rlim : fl->x0);
+    ui_cv_text_col_trunc(cv, fl->x0, y, st, cv->acc);
+    cv->xmax = cv->w;
+    y += (i32)ui_style_cap_h(st_t) + ((m->h >= 120u) ? 6 : 3);
+
+    i32 bar_h = (m->h >= 170u) ? 16 : ((m->h >= 115u) ? 14 : 9);
+    ui_cv_progress(cv, fl->x0, y, aw, bar_h, done, total);
+    y += bar_h + ((m->h >= 120u) ? 7 : 3);
+
+    i32 rh = fl_draw_kv(fl, fl->x0, fl->x1, y, b_cnt, b_cnt_s, peer, 0u, cv->fg);
+    y += rh + ((m->h >= 120u) ? 5 : 2);
+
+    const char *s_stop_l = "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\xA1\xD1\x82\xD0\xBE\xD0\xBF";
+    const char *s_stop_s = "\xD0\xA1\xD1\x82\xD0\xBE\xD0\xBF";
+    const char *s_gap = ci.history_gap
+        ? "\xD0\xA0\xD0\xB0\xD0\xB7\xD1\x80\xD1\x8B\xD0\xB2 \xD0\xB8\xD1\x81\xD1\x82\xD0\xBE\xD1\x80\xD0\xB8\xD0\xB8"
+        : "";
+    UiKvPlan bp;
+    fl_kv_measure(fl, aw, s_stop_l, s_stop_s, s_gap, 0u, &bp);
+    if (fl->y_bot - y >= bp.h) {
+        u32 gcol = fl_is_color(fl) ? COL_TFT_AMBER : cv->fg;
+        if (ci.history_gap) {
+            fl_draw_kv(fl, fl->x0, fl->x1, fl->y_bot - bp.h, s_stop_l, s_stop_s, s_gap, 0u, gcol);
+        } else {
+            ui_cv_set_style(cv, bp.lst);
+            ui_cv_text_col_trunc(cv, fl->x0, fl->y_bot - bp.h, s_stop_l, cv->dim);
+        }
+    }
+}
+
+static void draw_scr_ota_prompt(UiFlow *fl, u32 ota_state) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    char b_rhs[48];
+    u32 done = 0u, total = 0u;
+    const char *ver = NULL;
+    ui_ota_info(ota_state, &done, &total, &ver);
+
+    fl_reserve_pill(fl, "\xD0\xA3\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6: \xD0\x9F\xD1\x80\xD0\xB8\xD0\xBD\xD1\x8F\xD1\x82\xD1\x8C", m->st_body);
+
+    char *p = b_rhs;
+    *p = '\0';
+    const u8 *sp = (const u8 *)mc_weak_ptr((void *)g_ui_ota_src);
+    if (sp && sp[0] && m->w >= 160u) {
+        p = ui_fmt_cstr(p, (const char *)sp);
+        if (total != 0u) p = ui_fmt_cstr(p, " \xC2\xB7 ");
+    }
+    if (total != 0u) {
         p = ui_fmt_u32(p, total >> 10);
         ui_fmt_cstr(p, " \xD0\x9A\xD0\x91");
-        ui_cv_kv_row(ctx, P250_M, P250_R, 72, b1, ver);
-        ui_cv_kv_row(ctx, P250_M, P250_R, 96, "\xD0\x92\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD1\x8F", OMMESH_FW_VER);
-        ctx->scale = 1;
+    } else if (sp && sp[0]) {
+        ui_fmt_cstr(p, (const char *)sp);
+    }
+
+    i32 y = fl->y + ((m->h >= 125u) ? 1 : 0);
+    i32 aw = fl_avail_w(fl);
+    UiStyle st_v = fl_fit_style(ver, aw >> 1, m->st_title, m->st_body);
+    UiStyle st_s = ((i32)ui_cv_utf8_width_st(ver, st_v) + 8 +
+                    (i32)ui_cv_utf8_width_st(b_rhs, m->st_body) <= aw) ? m->st_body : m->st_sub;
+    ui_cv_set_style(cv, st_s);
+    i32 rh_y = y + (((i32)ui_style_cap_h(st_v) > (i32)ui_style_cap_h(st_s))
+                    ? ((i32)ui_style_cap_h(st_v) - (i32)ui_style_cap_h(st_s)) : 0);
+    ui_cv_right_col(cv, fl->x1, rh_y, b_rhs, cv->fg);
+    i32 vlim = fl->x1 - (i32)ui_cv_utf8_width_st(b_rhs, st_s) - 6;
+    ui_cv_set_style(cv, st_v);
+    cv->xmax = (u16)((vlim > fl->x0) ? vlim : fl->x0);
+    ui_cv_text_col_trunc(cv, fl->x0, y, ver, cv->acc);
+    cv->xmax = cv->w;
+    y += (i32)ui_style_cap_h(st_v) + ((m->h >= 120u) ? 5 : 2);
+
+    if (m->h >= 120u) {
+        fl_divider(fl, y);
+        y += 5;
+    }
+
+    i32 rem_h = fl->y_bot - y;
+    u32 can_stack = (rem_h >= (i32)ui_style_cap_h(m->st_sub) + 4 +
+                     (i32)ui_style_cap_h(m->st_body) + (i32)ui_style_cap_h(m->st_sub) + 18) ? 1u : 0u;
+    i32 rh = fl_draw_kv(fl, fl->x0, fl->x1, y,
+                        "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F",
+                        "\xD0\x92\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD1\x8F",
+                        OMMESH_FW_VER, can_stack, cv->fg);
+    y += rh + ((m->h >= 120u) ? 5 : 2);
+
+    if (fl->y_bot - y >= (i32)ui_style_cap_h(m->st_body) + (i32)ui_style_cap_h(m->st_sub) + 14) {
+        const char *q = "\xD0\xA3\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5?";
+        UiStyle st_q = fl_fit_style(q, aw, m->st_body, m->st_sub);
+        ui_cv_set_style(cv, st_q);
+        ui_cv_text_col_trunc(cv, fl->x0, y + 2, q, cv->fg);
+        y += (i32)ui_style_cap_h(st_q) + 8;
+    }
+
+    if (fl->y_bot - y >= (i32)ui_style_cap_h(m->st_sub) + 1) {
+        const char *hint = "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\x9E\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB0";
+        UiStyle pref_h = (fl_is_epd(fl) && (fl->y_bot - y >= (i32)ui_style_cap_h(m->st_body) + 4))
+            ? m->st_body : m->st_sub;
+        UiStyle st_h = fl_fit_style(hint, aw, pref_h, m->st_sub);
+        ui_cv_set_style(cv, st_h);
+        ui_cv_text_col_trunc(cv, fl->x0, fl->y_bot - (i32)ui_style_cap_h(st_h) - 2, hint, cv->dim);
+    }
+}
+
+static void draw_scr_ble_pin(UiFlow *fl) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    char b_pin[16];
+    i32 cx = (i32)(m->w >> 1);
+    i32 y = fl->y + ((m->h >= 120u) ? 6 : 2);
+    i32 bw = m->ble_big ? 14 : 7;
+    i32 bh = m->ble_big ? 16 : 9;
+    const char *lbl = "\xD0\x9A\xD0\xBE\xD0\xB4 \xD1\x81\xD0\xBE\xD0\xBF\xD1\x80\xD1\x8F\xD0\xB6\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F";
+    UiStyle st_l = fl_fit_style(lbl, fl_avail_w(fl) - bw - 8,
+                                (m->h >= 160u) ? m->st_body : m->st_sub, m->st_sub);
+    i32 tw = bw + 6 + (i32)ui_cv_utf8_width_st(lbl, st_l);
+    i32 x0 = cx - (tw >> 1);
+    if (x0 < fl->x0) x0 = fl->x0;
+    ui_cv_icon_ble(cv, x0, y, m->ble_big);
+    ui_cv_set_style(cv, st_l);
+    ui_cv_text_col_trunc(cv, x0 + bw + 6, y + ((bh - (i32)ui_style_cap_h(st_l)) >> 1), lbl, cv->dim);
+
+    i32 row_h = (bh > (i32)ui_style_cap_h(st_l)) ? bh : (i32)ui_style_cap_h(st_l);
+    i32 y_pin = y + row_h + ((m->h >= 120u) ? 10 : 5);
+    ui_fmt_ble_pin6(b_pin);
+    i32 aw = fl_avail_w(fl);
+    i32 rem = fl->y_bot - y_pin;
+    UiStyle st_p = ST_14;
+    if ((i32)ui_cv_utf8_width_st(b_pin, ST_28) <= aw && rem >= 30)      st_p = ST_28;
+    else if ((i32)ui_cv_utf8_width_st(b_pin, ST_21) <= aw && rem >= 22) st_p = ST_21;
+    i32 py = y_pin + ((rem > (i32)ui_style_cap_h(st_p)) ? ((rem - (i32)ui_style_cap_h(st_p)) >> 1) : 0);
+    ui_cv_set_style(cv, st_p);
+    ui_cv_center_col(cv, cx, py, b_pin, cv->acc);
+}
+
+static void draw_scr_ota_status(UiFlow *fl, u32 ota_state) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    char b_kb[32], b_rhs[24];
+    u32 done = 0u, total = 0u;
+    const char *ver = NULL;
+    const char *st_txt = ui_ota_info(ota_state, &done, &total, &ver);
+    if (ota_state == OTA_UI_READY && m->w < 220u) {
+        st_txt = "\xD0\x9F\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA";
+    } else if (ota_state == OTA_UI_ERROR && m->w < 220u && fl_is_epd(fl)) {
+        st_txt = "\xD0\x9E\xD1\x88\xD0\xB8\xD0\xB1\xD0\xBA\xD0\xB0";
+    }
+    ui_fmt_ota_right(b_rhs, ota_state, done, total);
+
+    i32 y = fl->y + ((m->h >= 125u) ? 1 : 0);
+    i32 aw = fl_avail_w(fl);
+    i32 gap_t = (ui_style_cap_h(m->st_title) >= 18u) ? 14 : 10;
+    i32 gap_b = (ui_style_cap_h(m->st_body) >= 12u) ? 10 : 6;
+    UiStyle st_top = m->st_sub;
+    if ((i32)ui_cv_utf8_width_st(st_txt, m->st_title) + gap_t +
+        (i32)ui_cv_utf8_width_st(b_rhs, m->st_title) <= aw) {
+        st_top = m->st_title;
+    } else if ((i32)ui_cv_utf8_width_st(st_txt, m->st_body) + gap_b +
+               (i32)ui_cv_utf8_width_st(b_rhs, m->st_body) <= aw) {
+        st_top = m->st_body;
+    }
+    ui_cv_set_style(cv, st_top);
+    ui_cv_right_col(cv, fl->x1, y, b_rhs, cv->fg);
+    i32 slim = fl->x1 - (i32)ui_cv_utf8_width_st(b_rhs, st_top) - 6;
+    cv->xmax = (u16)((slim > fl->x0) ? slim : fl->x0);
+    ui_cv_text_col_trunc(cv, fl->x0, y, st_txt, cv->acc);
+    cv->xmax = cv->w;
+    y += (i32)ui_style_cap_h(st_top) + ((m->h >= 120u) ? 6 : 3);
+
+    i32 bar_h = (m->h >= 200u) ? 18 : ((m->h >= 115u) ? 14 : 9);
+    ui_cv_progress(cv, fl->x0, y, aw, bar_h, done, total);
+    y += bar_h + ((m->h >= 120u) ? 6 : 3);
+
+    char *p = ui_fmt_u32(b_kb, done >> 10);
+    p = ui_fmt_cstr(p, " / ");
+    p = ui_fmt_u32(p, total >> 10);
+    ui_fmt_cstr(p, " \xD0\x9A\xD0\x91");
+    i32 rh = fl_draw_kv(fl, fl->x0, fl->x1, y, b_kb, b_kb, ver, 0u, cv->fg);
+    y += rh + ((m->h >= 120u) ? 4 : 2);
+
+    i32 rem_h = fl->y_bot - y;
+    u32 can_stack = (m->h >= 180u && rem_h >= (i32)ui_style_cap_h(m->st_sub) + 4 +
+                     (i32)ui_style_cap_h(m->st_body) + 24) ? 1u : 0u;
+    if (rem_h >= (i32)ui_style_cap_h(m->st_sub)) {
+        rh = fl_draw_kv(fl, fl->x0, fl->x1, y,
+                        "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F",
+                        "\xD0\x92\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD1\x8F",
+                        OMMESH_FW_VER, can_stack, cv->fg);
+        y += rh + ((m->h >= 170u) ? 6 : 4);
+    }
+
+    if (m->h >= 130u && fl->y_bot - y >= (i32)ui_style_cap_h(m->st_body) + 2) {
+        const u8 *sp = (const u8 *)mc_weak_ptr((void *)g_ui_ota_src);
+        if (sp && sp[0]) {
+            fl_draw_kv(fl, fl->x0, fl->x1, y, "\xD0\x9A\xD0\xB0\xD0\xBD\xD0\xB0\xD0\xBB",
+                       "\xD0\x9A\xD0\xB0\xD0\xBD\xD0\xB0\xD0\xBB", (const char *)sp, 0u, cv->fg);
+        }
+    }
+}
+
+static void draw_scr_neighbors(UiFlow *fl, const NodeState *node, u32 is_comp) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    u8 nidx[8];
+    char b_l[40], b_rf[32], b_rs[24];
+    u32 total = ui_collect_neighbors(node, nidx, 8u);
+    if (total == 0u) {
+        UiStyle st = (m->h >= 115u) ? m->st_body : m->st_sub;
+        ui_cv_set_style(cv, st);
+        i32 cy = (fl->y + fl->y_bot - (i32)ui_style_cap_h(st)) >> 1;
+        ui_cv_center_col(cv, (i32)(m->w >> 1), cy, "\xD0\x9F\xD1\x83\xD1\x81\xD1\x82\xD0\xBE", cv->dim);
         return;
     }
 
-    /* --- Shared Nodes/Neighbors page (up to 5 crisp scale=2 rows, or 4 + "+N") --- */
-#if defined(ROLE_COMPANION)
-    if (page == 2u) {
-#elif defined(ROLE_REPEATER)
-    if (page == 1u) {
-#else
-    if ((is_comp && page == 2u) || (!is_comp && page == 1u)) {
-#endif
-        u8 nidx[5];
-        u32 total = ui_collect_neighbors(node, nidx, 5u);
-        ctx->scale = 2;
-        if (total == 0u) {
-            ui_cv_center_col(ctx, W >> 1, 64, "\xD0\x9F\xD1\x83\xD1\x81\xD1\x82\xD0\xBE", ctx->dim);
-            ctx->scale = 1;
-            return;
-        }
-        u32 shown = (total > 5u) ? 4u : total;
-        u32 pitch = (total <= 4u) ? 22u : 19u;
-        u32 y0    = (total <= 4u) ? 28u : 26u;
-        for (u32 i = 0; i < shown; i++) {
-            ui_fmt_nbr_entry_paper(node, nidx[i], is_comp, b1, b2);
-            ui_cv_kv_row(ctx, P250_M, P250_R, (i32)(y0 + i * pitch), b1, b2);
-        }
-        if (total > shown) {
-            char *p = ui_fmt_chr(b1, '+');
-            ui_fmt_u32(p, total - shown);
-            ui_cv_text_fg(ctx, P250_M, (i32)(y0 + shown * pitch), b1);
-        }
-        ctx->scale = 1;
-        return;
+    i32 y = fl->y;
+    i32 aw = fl_avail_w(fl);
+    i32 ah = fl_avail_h(fl);
+    UiStyle st = m->st_body;
+    i32 pitch = (i32)ui_style_cap_h(st) +
+        ((m->h >= 170u) ? 8 : ((m->h >= 110u) ? 6 : ((m->h >= 75u) ? 5 : 4)));
+    if (mc_udiv32((u32)ah, (u32)pitch) < 3u &&
+        (st.font != m->st_sub.font || st.scale != m->st_sub.scale)) {
+        st = m->st_sub;
+        pitch = (i32)ui_style_cap_h(st) + 4;
     }
+    u32 max_rows = mc_udiv32((u32)(ah + 4), (u32)pitch);
+    if (max_rows == 0u) max_rows = 1u;
+    if (max_rows > 8u) max_rows = 8u;
+    u32 has_more = (total > max_rows) ? 1u : 0u;
+    u32 shown = has_more ? (max_rows - 1u) : total;
+    if (shown == 0u) shown = 1u;
+
+    ui_cv_set_style(cv, st);
+    for (u32 i = 0u; i < shown; i++) {
+        ui_fmt_nbr_entry_ex(node, nidx[i], is_comp, 1u, b_l, b_rf);
+        const char *rhs = b_rf;
+        if ((i32)ui_cv_utf8_width_st(b_l, st) + 8 + (i32)ui_cv_utf8_width_st(b_rf, st) > aw) {
+            ui_fmt_nbr_entry_ex(node, nidx[i], is_comp, 0u, b_l, b_rs);
+            rhs = b_rs;
+        }
+        i32 ry = y + (i32)(i * (u32)pitch);
+        u32 rcol = (i == 0u && fl_is_color(fl)) ? cv->acc : cv->fg;
+        ui_cv_right_col(cv, fl->x1, ry, rhs, rcol);
+        i32 rw = (i32)ui_cv_utf8_width_st(rhs, st);
+        i32 lim = fl->x1 - rw - 5;
+        cv->xmax = (u16)((lim > fl->x0) ? lim : fl->x0);
+        ui_cv_text_col_trunc(cv, fl->x0, ry, b_l, cv->fg);
+        cv->xmax = cv->w;
+
+        if (cv->mode != 0u && (i + 1u < shown || has_more)) {
+            i32 dy = ry + pitch - ((m->h >= 170u) ? 4 : 3);
+            if (fl_is_epd(fl)) {
+                for (i32 dx = fl->x0; dx < fl->x1; dx += 3) ui_cv_pset(cv, dx, dy, cv->fg);
+            } else {
+                ui_cv_hline(cv, fl->x0, fl->x1, dy, cv->cardbd);
+            }
+        }
+    }
+    if (has_more) {
+        char *p = ui_fmt_chr(b_l, '+');
+        p = ui_fmt_u32(p, total - shown);
+        ui_fmt_cstr(p, " \xD0\xB5\xD1\x89\xD1\x91");
+        UiStyle mst = fl_is_color(fl) ? m->st_sub : st;
+        ui_cv_set_style(cv, mst);
+        ui_cv_text_col_trunc(cv, fl->x0, y + (i32)(shown * (u32)pitch), b_l, cv->dim);
+    }
+}
 
 #if !defined(ROLE_REPEATER)
-    if (is_comp) {
-        if (page == 0u) {
-            const u8 *sc = (const u8 *)mc_weak_ptr((void *)&g_comp_ui_show_clock);
-            if (sc && *sc) {
-                ui_fmt_home_clock(b1, node);
-                if (unread == 0) {
-                    ctx->scale = 6;
-                    ui_cv_center_col(ctx, W >> 1, 52, b1, ctx->fg);
-                    ctx->scale = 1;
-                } else {
-                    ctx->scale = 4;
-                    ui_cv_center_col(ctx, W >> 1, 35, b1, ctx->fg);
-                    ctx->scale = 1;
-                    ui_fmt_u32(b2, unread);
-                    i32 tw = (i32)ui_cv_utf8_width(b2, 3) + 44;
-                    i32 x0 = (W - tw) >> 1;
-                    ui_cv_icon_env(ctx, x0, 76, 34, 24, unread);
-                    ctx->scale = 3;
-                    ui_cv_text_col(ctx, x0 + 44, 78, b2, ctx->acc);
-                    ctx->scale = 1;
-                }
-            } else {
-                ui_fmt_u32(b1, unread);
-                i32 tw = (i32)ui_cv_utf8_width(b1, 4) + 52;
-                i32 x0 = (W - tw) >> 1;
-                ui_cv_icon_env(ctx, x0, 58, 40, 28, unread);
-                ctx->scale = 4;
-                ui_cv_text_col(ctx, x0 + 52, 58, b1, unread ? ctx->acc : ctx->fg);
-                ctx->scale = 1;
-            }
-            return;
-        }
-        if (page == 1u) {
-            const char *m_from = NULL, *m_text = NULL;
-            u32 m_ts = 0u, m_idx = 0u;
-            u32 avail = ui_cur_msg(&m_from, &m_text, &m_ts, &m_idx);
-            if (avail == 0u) {
-                ui_cv_icon_env(ctx, (W - 38) >> 1, 44, 38, 26, 0);
-                ctx->scale = 2;
-                ui_cv_center_col(ctx, W >> 1, 78, "\xD0\x9D\xD0\xB5\xD1\x82 \xD1\x81\xD0\xBE\xD0\xBE\xD0\xB1\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9", ctx->dim);
-                ctx->scale = 1;
-                return;
-            }
-            const char *body = ui_split_channel_sender(m_from, m_text, b1, sizeof(b1));
-            ctx->scale = 2;
-            ui_draw_msg_meta(ctx, node, P250_M, P250_R, 28, 18, 1u, (m_idx > 0u) ? 1u : 0u,
-                             m_idx, avail, m_from, b1, m_ts);
-            ctx->scale = 1;
-            ui_cv_hline(ctx, P250_M, P250_R, 47, ctx->fg);
-            ui_cv_hline(ctx, P250_M, P250_R, 48, ctx->fg);
+static void draw_scr_comp_home(UiFlow *fl, const NodeState *node, u32 unread) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    char b1[24], b2[16];
+    i32 cx = (i32)(m->w >> 1);
+    i32 ah = fl_avail_h(fl);
+    i32 cy = (fl->y + fl->y_bot) >> 1;
 
-            i32 body_y = 51;
-            i32 avail_h = 122 - body_y - 2;
-            i32 bx = P250_M + 7;
-            i32 bw = P250_R - bx;
-            u32 max_l2 = mc_udiv32((u32)(avail_h + 4), 18u);
-            u32 max_l1 = mc_udiv32((u32)(avail_h + 3), 10u);
-            if (max_l2 == 0u) max_l2 = 1u;
-            if (max_l1 == 0u) max_l1 = 1u;
+    const u8 *sc = (const u8 *)mc_weak_ptr((void *)&g_comp_ui_show_clock);
+    if (sc && *sc) {
+        ui_fmt_home_clock(b1, node);
+        if (unread == 0u) {
+            UiStyle st = (m->w >= 200u && ah >= 60) ? ST_42
+                       : ((m->w >= 160u && ah >= 48) ? ST_35 : ST_28);
+            ui_cv_set_style(cv, st);
+            ui_cv_center_col(cv, cx, cy - ((i32)ui_style_cap_h(st) >> 1), b1, cv->fg);
+        } else {
+            UiStyle st_c = (ah >= 85) ? ST_28 : ((ah >= 58) ? ST_21 : ST_14);
+            UiStyle st_n = (ah >= 85) ? ST_21 : ST_14;
+            i32 ew = (ah >= 85) ? 34 : ((ah >= 58) ? 24 : 18);
+            i32 eh = (ah >= 85) ? 24 : ((ah >= 58) ? 16 : 12);
+            i32 gap_y = (ah >= 85) ? 12 : 6;
+            i32 bot_h = (eh > (i32)ui_style_cap_h(st_n)) ? eh : (i32)ui_style_cap_h(st_n);
+            i32 y0 = cy - (((i32)ui_style_cap_h(st_c) + gap_y + bot_h) >> 1);
+            ui_cv_set_style(cv, st_c);
+            ui_cv_center_col(cv, cx, y0, b1, cv->fg);
 
-            u32 lines;
-            i32 bar_h;
-            const char *slice = ui_msg_slice_body(body);
-            const char *next_p = NULL;
-            if (g_ui_msg_scroll_off == 0u && ui_cv_fits_wrapped(slice, bw, 2u, max_l2)) {
-                ctx->scale = 2;
-                lines = ui_cv_draw_wrapped_page(ctx, bx, body_y, bw, 18u, max_l2, slice, 0u, &next_p);
-                ctx->scale = 1;
-                if (lines == 0u) lines = 1u;
-                bar_h = (i32)(lines * 18u - 4u);
-            } else {
-                lines = ui_cv_draw_wrapped_page(ctx, bx, body_y, bw, 10u, max_l1, slice, 1u, &next_p);
-                if (lines == 0u) lines = 1u;
-                bar_h = (i32)(lines * 10u - 3u);
-            }
-            if (!s_ui_render_ro) {
-                g_ui_msg_next_off = (next_p && *next_p) ? (u32)(next_p - body) : 0u;
-            }
-            if (bar_h > avail_h) bar_h = avail_h;
-            ui_cv_fill_rect(ctx, P250_M, body_y, 3, bar_h, ctx->acc);
-            return;
+            i32 y1 = y0 + (i32)ui_style_cap_h(st_c) + gap_y;
+            ui_fmt_u32(b2, unread);
+            i32 gap_x = (ew >= 30) ? 10 : 6;
+            i32 tw = ew + gap_x + (i32)ui_cv_utf8_width_st(b2, st_n);
+            i32 x0 = cx - (tw >> 1);
+            if (x0 < fl->x0) x0 = fl->x0;
+            ui_cv_icon_env(cv, x0, y1, ew, eh, unread);
+            ui_cv_set_style(cv, st_n);
+            ui_cv_text_col(cv, x0 + ew + gap_x, y1 + ((eh - (i32)ui_style_cap_h(st_n)) >> 1), b2, cv->acc);
         }
-        if (page == 3u) {
-            ctx->scale = 2;
-            char *p = ui_fmt_freq_mhz(b1, node->radio.freq_hz);
-            ui_fmt_cstr(p, " \xD0\x9C\xD0\x93\xD1\x86");
-            p = ui_fmt_i32(b2, (i32)node->radio.tx_power);
-            ui_fmt_cstr(p, " \xD0\xB4\xD0\x91\xD0\xBC");
-            ui_cv_kv_row(ctx, P250_M, P250_R, 27, b1, b2);
-
-            p = ui_fmt_cstr(b1, "SF"); p = ui_fmt_u32(p, node->radio.sf);
-            p = ui_fmt_cstr(p, " \xC2\xB7 BW "); p = ui_fmt_bw_khz(p, node->radio.bw_hz);
-            p = ui_fmt_cstr(p, " \xC2\xB7 CR"); ui_fmt_u32(p, node->radio.cr);
-            ui_cv_text_fg(ctx, P250_M, 50, b1);
-
-            const i16 *rp = (const i16 *)mc_weak_ptr((void *)&g_ui_last_rssi);
-            i32 rssi = rp ? (i32)(*rp) : 0;
-            if (rssi == 0 && node->neighbor_count > 0u) {
-                u8 tidx = 0u;
-                if (ui_collect_neighbors(node, &tidx, 1u) > 0u) rssi = (i32)node->neighbors[tidx].rssi;
-            }
-            p = ui_fmt_cstr(b1, "RSSI ");
-            if (rssi == 0) ui_fmt_cstr(p, "--");
-            else           ui_fmt_i32(p, rssi);
-            ui_fmt_noise(b2, 0);
-            ui_cv_kv_row(ctx, P250_M, P250_R, 73, b1, b2);
-
-            p = ui_fmt_u32(b2, node->rx_count);
-            p = ui_fmt_cstr(p, " / ");
-            ui_fmt_u32(p, node->tx_count);
-            ui_cv_kv_row(ctx, P250_M, P250_R, 96, "RX / TX", b2);
-            ctx->scale = 1;
-            return;
-        }
-        if (page == 4u) {
-            u32 st = ui_gps_info(node, b2);
-            ctx->scale = 2;
-            if (st == 1u || st == 3u) {
-                ui_fmt_udeg(b1, node->lat_udeg);
-                ui_cv_text_fg(ctx, P250_M, 27, b1);
-                ui_fmt_udeg(b1, node->lon_udeg);
-                ui_cv_text_fg(ctx, P250_M, 48, b1);
-                ui_cv_sat(ctx, P250_M, 71, 16);
-                ui_cv_text_fg(ctx, P250_M + 22, 72, b2);
-                ui_cv_hold_pill(ctx, P250_M, P250_PILL_Y, P250_PILL_H, "\xD0\x92\xD1\x8B\xD0\xBA\xD0\xBB GPS");
-            } else {
-                ui_cv_text_fg(ctx, P250_M, 28, b2);
-                ui_cv_text_fg(ctx, P250_M, 52,
-                              (st == 2u) ? "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xBE\xD1\x82\xD0\xBA\xD0\xBB."
-                                         : "\xD0\x9E\xD0\xB6\xD0\xB8\xD0\xB4\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 NMEA");
-                ui_cv_hold_pill(ctx, P250_M, P250_PILL_Y, P250_PILL_H,
-                                (st == 2u) ? "\xD0\x92\xD0\xBA\xD0\xBB GPS" : "\xD0\x92\xD1\x8B\xD0\xBA\xD0\xBB GPS");
-            }
-            ctx->scale = 1;
-            return;
-        }
-        if (page == UI_PAGE_COMP_OTA) {
-            const u32 *tp = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_total);
-            if (ota_state != OTA_UI_IDLE || (tp && *tp != 0)) {
-                draw_paper250_body(ctx, node, is_comp, UI_PAGE_OTA_STATUS, ota_state, unread);
-                return;
-            }
-            const char *top = NULL, *left = NULL, *right = NULL;
-            u32 show = ui_ota_chk_info(&top, &left, &right);
-            ctx->scale = 2;
-            ui_cv_text_fg(ctx, P250_M, 28, top);
-            if (left) {
-                ui_cv_kv_row(ctx, P250_M, P250_R, 51, left, right);
-                ui_cv_kv_row(ctx, P250_M, P250_R, 73, "\xD0\x92\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD1\x8F", OMMESH_FW_VER);
-            } else {
-                ui_cv_kv_row(ctx, P250_M, P250_R, 56, "\xD0\x92\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD1\x8F", OMMESH_FW_VER);
-            }
-            if (show) {
-                ui_cv_hold_pill(ctx, P250_M, P250_PILL_Y, P250_PILL_H,
-                                (show == 2u) ? "\xD0\xA3\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C"
-                                             : "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
-            }
-            ctx->scale = 1;
-            return;
-        }
-        /* Advert (page 6) */
-        ui_cv_icon_beacon(ctx, 28, 48, 18, 0);
-        ctx->scale = 2;
-        ui_cv_text_fg(ctx, 58, 32, "\xD0\x9B\xD0\xBE\xD0\xBA\xD0\xB0\xD0\xBB\xD1\x8C\xD0\xBD\xD1\x8B\xD0\xB9");
-        ui_cv_text_fg(ctx, 58, 56, ui_adv_comp_sub());
-        ui_cv_hold_pill(ctx, P250_M, P250_PILL_Y, P250_PILL_H, "\xD0\x9E\xD1\x82\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C");
-        ctx->scale = 1;
         return;
     }
-#endif
+
+    UiStyle st_n = (m->w >= 240u && ah >= 90) ? ST_28 : ((m->w >= 200u) ? ST_21 : ST_14);
+    i32 ew = (st_n.scale >= 4u) ? 40 : ((st_n.scale >= 3u) ? 36 : 24);
+    i32 eh = (st_n.scale >= 4u) ? 28 : ((st_n.scale >= 3u) ? 24 : 16);
+    ui_fmt_u32(b1, unread);
+    i32 gap_x = (ew >= 36) ? 12 : 8;
+    i32 tw = ew + gap_x + (i32)ui_cv_utf8_width_st(b1, st_n);
+    i32 x0 = cx - (tw >> 1);
+    if (x0 < fl->x0) x0 = fl->x0;
+    i32 y0 = cy - (eh >> 1);
+    ui_cv_icon_env(cv, x0, y0, ew, eh, unread);
+    ui_cv_set_style(cv, st_n);
+    ui_cv_text_col(cv, x0 + ew + gap_x, y0 + ((eh - (i32)ui_style_cap_h(st_n)) >> 1),
+                   b1, unread ? cv->acc : cv->fg);
+}
+
+static void draw_scr_comp_msg(UiFlow *fl, const NodeState *node) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    char b_snd[48], b_ts[32];
+    const char *m_from = NULL, *m_text = NULL;
+    u32 m_ts = 0u, m_idx = 0u;
+    u32 avail = ui_cur_msg(&m_from, &m_text, &m_ts, &m_idx);
+
+    if (avail == 0u) {
+        i32 ah = fl_avail_h(fl);
+        i32 cx = (i32)(m->w >> 1);
+        i32 cy = (fl->y + fl->y_bot) >> 1;
+        i32 ew = (ah >= 85) ? 36 : ((ah >= 55) ? 24 : 18);
+        i32 eh = (ah >= 85) ? 24 : ((ah >= 55) ? 16 : 12);
+        const char *empty_s = "\xD0\x9D\xD0\xB5\xD1\x82 \xD1\x81\xD0\xBE\xD0\xBE\xD0\xB1\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9";
+        UiStyle st = fl_fit_style(empty_s, fl_avail_w(fl), m->st_body, m->st_sub);
+        i32 gap = (ah >= 85) ? 8 : 5;
+        i32 y0 = cy - ((eh + gap + (i32)ui_style_cap_h(st)) >> 1);
+        ui_cv_icon_env(cv, cx - (ew >> 1), y0, ew, eh, 0u);
+        ui_cv_set_style(cv, st);
+        ui_cv_center_col(cv, cx, y0 + eh + gap, empty_s, cv->dim);
+        return;
+    }
+
+    const char *body = ui_split_channel_sender(m_from, m_text, b_snd, sizeof(b_snd));
+    i32 y = fl->y;
+    UiStyle meta_st = (m->w >= 200u) ? m->st_sub : ST_5X7;
+    i32 pill_h = (i32)ui_style_cap_h(meta_st) + ((m->w >= 160u) ? 4 : 2);
+    u32 compact_ts = (m->w < 200u) ? 1u : 0u;
+    u32 show_idx = (m->w >= 160u && avail >= 2u) ? 1u : 0u;
+
+    char *p = ui_fmt_msg_ts_ex(b_ts, node, m_ts, compact_ts);
+    if (show_idx) {
+        if (p != b_ts) p = ui_fmt_cstr(p, " \xC2\xB7 ");
+        p = ui_fmt_u32(p, m_idx + 1u);
+        p = ui_fmt_chr(p, '/');
+        ui_fmt_u32(p, avail);
+    }
+
+    ui_cv_set_style(cv, meta_st);
+    i32 ty = y + ((pill_h - (i32)ui_style_cap_h(meta_st)) >> 1);
+    i32 meta_max = fl->x1;
+    if (b_ts[0] != '\0') {
+        ui_cv_right_col(cv, fl->x1, ty, b_ts, cv->dim);
+        meta_max = fl->x1 - (i32)ui_cv_utf8_width_st(b_ts, meta_st) - 5;
+        if (meta_max < fl->x0) meta_max = fl->x0;
+    }
+
+    if (m_from && m_from[0] == '#') {
+        i32 pad_p = (m->w >= 160u) ? 4 : 2;
+        i32 pw = (i32)ui_cv_utf8_width_st(m_from, meta_st) + pad_p * 2;
+        if (fl->x0 + pw > meta_max) pw = meta_max - fl->x0;
+        if (pw >= 8) {
+            ui_cv_round_fill(cv, fl->x0, y, pw, pill_h, cv->acc);
+            u32 pfg = fl_is_color(fl) ? COL_TFT_DARKTXT : cv->bg;
+            cv->xmax = (u16)(fl->x0 + pw - 1);
+            ui_cv_text_col(cv, fl->x0 + pad_p, ty, m_from, pfg);
+            i32 sx = fl->x0 + pw + ((m->w >= 160u) ? 5 : 3);
+            if (b_snd[0] != '\0' && sx + 12 < meta_max) {
+                cv->xmax = (u16)meta_max;
+                ui_cv_text_col_trunc(cv, sx, ty, b_snd, cv->fg);
+            }
+        }
+    } else if (m_from) {
+        cv->xmax = (u16)meta_max;
+        ui_cv_text_col_trunc(cv, fl->x0, ty, m_from, cv->acc);
+    }
+    cv->xmax = cv->w;
+
+    y += pill_h + ((m->h >= 80u) ? 3 : 2);
+    if (m->h >= 80u) {
+        fl_divider(fl, y);
+        y += (m->h >= 120u) ? 5 : 3;
+    }
+
+    i32 bx = fl->x0 + ((m->w >= 160u) ? 6 : 4);
+    i32 bw = fl->x1 - bx;
+    i32 rem_h = fl->y_bot - y;
+    if (rem_h < 10) rem_h = 10;
+
+    u32 step_b = ui_style_line_step(m->st_body);
+    u32 step_s = ui_style_line_step(m->st_sub);
+    u32 max_lb = mc_udiv32((u32)(rem_h + 4), step_b);
+    u32 max_ls = mc_udiv32((u32)(rem_h + 2), step_s);
+    if (max_lb == 0u) max_lb = 1u;
+    if (max_ls == 0u) max_ls = 1u;
+
+    const char *slice = ui_msg_slice_body(body);
+    const char *next_p = NULL;
+    u32 lines;
+    i32 bar_h;
+    if (g_ui_msg_scroll_off == 0u && ui_cv_fits_wrapped_st(slice, bw, m->st_body, max_lb)) {
+        ui_cv_set_style(cv, m->st_body);
+        lines = ui_cv_draw_wrapped_page(cv, bx, y, bw, step_b, max_lb, slice, 0u, &next_p);
+        if (lines == 0u) lines = 1u;
+        bar_h = (i32)(lines * step_b - 3u);
+    } else {
+        ui_cv_set_style(cv, m->st_sub);
+        lines = ui_cv_draw_wrapped_page(cv, bx, y, bw, step_s, max_ls, slice, 1u, &next_p);
+        if (lines == 0u) lines = 1u;
+        bar_h = (i32)(lines * step_s - 2u);
+    }
+    if (!s_ui_render_ro) {
+        g_ui_msg_next_off = (next_p && *next_p) ? (u32)(next_p - body) : 0u;
+    }
+    if (bar_h > rem_h) bar_h = rem_h;
+    if (bar_h < 7) bar_h = 7;
+    ui_cv_fill_rect(cv, fl->x0, y, fl_is_epd(fl) ? 3 : 2, bar_h, cv->acc);
+}
+
+static void draw_scr_comp_radio(UiFlow *fl, const NodeState *node) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    char b_freq[32], b_pwr[16], b_mod[36], b_rssi[24], b_noise[24], b_rxtx[32];
+
+    char *p = ui_fmt_freq_mhz(b_freq, node->radio.freq_hz);
+    ui_fmt_cstr(p, " \xD0\x9C\xD0\x93\xD1\x86");
+    p = ui_fmt_i32(b_pwr, (i32)node->radio.tx_power);
+    ui_fmt_cstr(p, " \xD0\xB4\xD0\x91\xD0\xBC");
+    p = ui_fmt_cstr(b_mod, "SF"); p = ui_fmt_u32(p, node->radio.sf);
+    p = ui_fmt_cstr(p, " \xC2\xB7 BW "); p = ui_fmt_bw_khz(p, node->radio.bw_hz);
+    p = ui_fmt_cstr(p, " \xC2\xB7 CR"); ui_fmt_u32(p, node->radio.cr);
+
+    const i16 *rp = (const i16 *)mc_weak_ptr((void *)&g_ui_last_rssi);
+    i32 rssi = rp ? (i32)(*rp) : 0;
+    if (rssi == 0 && node->neighbor_count > 0u) {
+        u8 tidx = 0u;
+        if (ui_collect_neighbors(node, &tidx, 1u) > 0u) rssi = (i32)node->neighbors[tidx].rssi;
+    }
+    p = ui_fmt_cstr(b_rssi, "RSSI ");
+    if (rssi == 0) ui_fmt_cstr(p, "--");
+    else           ui_fmt_i32(p, rssi);
+    ui_fmt_noise(b_noise, 0u);
+
+    i32 y = fl->y;
+    i32 aw = fl_avail_w(fl);
+    UiStyle st_f = fl_fit_style(b_freq, aw - (i32)ui_cv_utf8_width_st(b_pwr, m->st_body) - 6,
+                                (m->w >= 280u) ? m->st_title : m->st_body, m->st_body);
+    UiStyle st_p = ((i32)ui_cv_utf8_width_st(b_freq, st_f) + 6 +
+                    (i32)ui_cv_utf8_width_st(b_pwr, m->st_body) <= aw) ? m->st_body : m->st_sub;
+    ui_cv_set_style(cv, st_f);
+    ui_cv_text_col_trunc(cv, fl->x0, y, b_freq, cv->acc);
+    u32 pwr_inline = ((i32)ui_cv_utf8_width_st(b_freq, st_f) + 6 +
+                      (i32)ui_cv_utf8_width_st(b_pwr, st_p) <= aw) ? 1u : 0u;
+    if (pwr_inline) {
+        ui_cv_set_style(cv, st_p);
+        i32 py = y + (((i32)ui_style_cap_h(st_f) > (i32)ui_style_cap_h(st_p))
+                      ? ((i32)ui_style_cap_h(st_f) - (i32)ui_style_cap_h(st_p)) : 0);
+        ui_cv_right_col(cv, fl->x1, py, b_pwr, cv->fg);
+    }
+    y += (i32)ui_style_cap_h(st_f) + ((m->h >= 120u) ? 6 : 4);
+
+    UiStyle st_m = fl_fit_style(b_mod, aw, (m->w >= 240u) ? m->st_body : m->st_sub, m->st_sub);
+    ui_cv_set_style(cv, st_m);
+    ui_cv_text_col_trunc(cv, fl->x0, y, b_mod, fl_is_color(fl) ? cv->dim : cv->fg);
+    y += (i32)ui_style_cap_h(st_m) + ((m->h >= 120u) ? 6 : 4);
+
+    if (m->h >= 80u) {
+        fl_divider(fl, y);
+        y += (m->h >= 120u) ? 6 : 4;
+    }
+
+    if (!pwr_inline) {
+        y += fl_draw_kv(fl, fl->x0, fl->x1, y,
+                        "\xD0\x9C\xD0\xBE\xD1\x89\xD0\xBD\xD0\xBE\xD1\x81\xD1\x82\xD1\x8C", "TX",
+                        b_pwr, 0u, cv->fg) + (i32)m->row_gap + 4;
+    }
+
+    p = ui_fmt_u32(b_rxtx, node->rx_count);
+    p = ui_fmt_cstr(p, (m->h >= 115u) ? " / " : "/");
+    ui_fmt_u32(p, node->tx_count);
+
+    i32 rem_h = fl->y_bot - y;
+    if (fl_is_color(fl) && m->w >= 220u && rem_h >= 40) {
+        i32 mid_x = (fl->x0 + fl->x1) >> 1;
+        ui_cv_fill_rect(cv, mid_x, y, 1, rem_h, cv->cardbd);
+        i32 lx0 = fl->x0, lx1 = mid_x - 8;
+        i32 rx0 = mid_x + 10, rx1 = fl->x1;
+        UiStyle val_st = (rem_h >= 72 && m->w >= 280u) ? m->st_hero : m->st_body;
+        i32 gap_v = (rem_h >= 60) ? 6 : 4;
+        i32 sub_h = (i32)ui_style_cap_h(m->st_sub);
+
+        ui_cv_set_style(cv, m->st_sub);
+        ui_cv_text_col(cv, lx0, y, "\xD0\xA1\xD0\xB8\xD0\xB3\xD0\xBD\xD0\xB0\xD0\xBB", cv->dim);
+        UiStyle st_r = fl_fit_style(b_rssi, lx1 - lx0, val_st, m->st_body);
+        ui_cv_set_style(cv, st_r);
+        cv->xmax = (u16)lx1;
+        ui_cv_text_col_trunc(cv, lx0, y + sub_h + gap_v, b_rssi, cv->fg);
+        if (rem_h >= 42) {
+            ui_cv_set_style(cv, m->st_sub);
+            ui_cv_text_col_trunc(cv, lx0, y + sub_h + gap_v + (i32)ui_style_cap_h(st_r) + gap_v, b_noise, cv->dim);
+        }
+
+        ui_cv_set_style(cv, m->st_sub);
+        cv->xmax = (u16)rx1;
+        ui_cv_text_col(cv, rx0, y, "RX / TX", cv->dim);
+        if ((i32)ui_cv_utf8_width_st(b_rxtx, val_st) > (rx1 - rx0)) {
+            p = ui_fmt_u32(b_rxtx, node->rx_count);
+            p = ui_fmt_chr(p, '/');
+            ui_fmt_u32(p, node->tx_count);
+        }
+        UiStyle st_t = fl_fit_style(b_rxtx, rx1 - rx0, val_st, m->st_body);
+        ui_cv_set_style(cv, st_t);
+        ui_cv_text_col_trunc(cv, rx0, y + sub_h + gap_v, b_rxtx, cv->acc);
+        if (rem_h >= 42) {
+            ui_cv_set_style(cv, m->st_sub);
+            ui_cv_text_col_trunc(cv, rx0, y + sub_h + gap_v + (i32)ui_style_cap_h(st_t) + gap_v,
+                                 "\xD0\xBF\xD0\xB0\xD0\xBA\xD0\xB5\xD1\x82\xD0\xBE\xD0\xB2", cv->dim);
+        }
+        cv->xmax = cv->w;
+    } else {
+        i32 rh = fl_draw_kv(fl, fl->x0, fl->x1, y, b_rssi, b_rssi,
+                            (m->h >= 115u) ? b_noise : b_rxtx, 0u, cv->fg);
+        y += rh + (i32)m->row_gap + ((m->h >= 115u) ? 4 : 2);
+        if (m->h >= 115u && fl->y_bot - y >= (i32)ui_style_cap_h(m->st_sub)) {
+            fl_draw_kv(fl, fl->x0, fl->x1, y, "RX / TX", "RX/TX", b_rxtx, 0u, cv->fg);
+        }
+    }
+}
+
+static void draw_scr_comp_gps(UiFlow *fl, const NodeState *node) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    char b_coord[40], b_st[32];
+    u32 st = ui_gps_info(node, b_st);
+    const char *pill_lbl = (st == 2u)
+        ? "\xD0\x92\xD0\xBA\xD0\xBB GPS"
+        : "\xD0\x92\xD1\x8B\xD0\xBA\xD0\xBB GPS";
+    fl_reserve_pill(fl, pill_lbl, m->st_body);
+
+    i32 y = fl->y + ((m->h >= 120u) ? 2 : 0);
+    i32 sat_sz = (m->h >= 120u) ? 16 : 10;
+    i32 aw = fl_avail_w(fl);
+
+    if (st == 1u || st == 3u) {
+        if (m->h >= 110u) {
+            UiStyle st_c = (m->w >= 280u) ? m->st_title : m->st_body;
+            ui_cv_set_style(cv, st_c);
+            ui_fmt_udeg(b_coord, node->lat_udeg);
+            ui_cv_text_col_trunc(cv, fl->x0, y, b_coord, cv->fg);
+            y += (i32)ui_style_cap_h(st_c) + ((m->h >= 130u) ? 6 : 4);
+            ui_fmt_udeg(b_coord, node->lon_udeg);
+            ui_cv_text_col_trunc(cv, fl->x0, y, b_coord, cv->fg);
+            y += (i32)ui_style_cap_h(st_c) + ((m->h >= 130u) ? 7 : 5);
+            if (fl->y_bot - y >= sat_sz) {
+                ui_cv_sat(cv, fl->x0, y, sat_sz);
+                UiStyle st_s = fl_fit_style(b_st, aw - sat_sz - 6,
+                                            (m->h >= 120u) ? m->st_body : m->st_sub, m->st_sub);
+                ui_cv_set_style(cv, st_s);
+                ui_cv_text_col_trunc(cv, fl->x0 + sat_sz + 6,
+                                     y + ((sat_sz - (i32)ui_style_cap_h(st_s)) >> 1),
+                                     b_st, (st == 1u) ? cv->acc : cv->dim);
+            }
+        } else {
+            ui_cv_sat(cv, fl->x0, y, sat_sz);
+            ui_cv_set_style(cv, m->st_body);
+            ui_cv_text_col_trunc(cv, fl->x0 + sat_sz + 4, y + 1, b_st, (st == 1u) ? cv->acc : cv->dim);
+            y += sat_sz + 4;
+            char *p = ui_fmt_udeg(b_coord, node->lat_udeg);
+            p = ui_fmt_cstr(p, ", ");
+            ui_fmt_udeg(p, node->lon_udeg);
+            ui_cv_set_style(cv, fl_fit_style(b_coord, aw, m->st_body, m->st_sub));
+            ui_cv_text_col_trunc(cv, fl->x0, y, b_coord, cv->fg);
+        }
+    } else {
+        ui_cv_sat(cv, fl->x0, y, sat_sz);
+        UiStyle st_h = fl_fit_style(b_st, aw - sat_sz - 6, m->st_body, m->st_sub);
+        ui_cv_set_style(cv, st_h);
+        ui_cv_text_col_trunc(cv, fl->x0 + sat_sz + 6,
+                             y + ((sat_sz - (i32)ui_style_cap_h(st_h)) >> 1), b_st, cv->fg);
+        i32 top_h = (sat_sz > (i32)ui_style_cap_h(st_h)) ? sat_sz : (i32)ui_style_cap_h(st_h);
+        y += top_h + ((m->h >= 120u) ? 8 : 4);
+        const char *sub = (st == 2u)
+            ? "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xBE\xD1\x82\xD0\xBA\xD0\xBB."
+            : "\xD0\x9E\xD0\xB6\xD0\xB8\xD0\xB4\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 NMEA";
+        ui_cv_set_style(cv, fl_fit_style(sub, aw, (m->h >= 120u) ? m->st_body : m->st_sub, m->st_sub));
+        ui_cv_text_col_trunc(cv, fl->x0, y, sub, cv->dim);
+    }
+}
+
+static void draw_scr_comp_ota(UiFlow *fl, u32 ota_state) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    const u32 *tp = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_total);
+    if (ota_state != OTA_UI_IDLE || (tp && *tp != 0u)) {
+        draw_scr_ota_status(fl, ota_state);
+        return;
+    }
+
+    const char *top = NULL, *left = NULL, *right = NULL;
+    u32 show = ui_ota_chk_info(&top, &left, &right);
+    if (show) {
+        fl_reserve_pill(fl, (show == UI_OTA_ACT_INSTALL)
+            ? "\xD0\xA3\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C"
+            : "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C",
+            m->st_body);
+    }
+
+    UiStyle st_top = fl_fit_style(top, fl_avail_w(fl), m->st_title, m->st_body);
+    if ((i32)ui_cv_utf8_width_st(top, st_top) > fl_avail_w(fl)) st_top = m->st_sub;
+
+    i32 y = fl->y + ((m->h >= 125u) ? 2 : 0);
+    ui_cv_set_style(cv, st_top);
+    ui_cv_text_col_trunc(cv, fl->x0, y, top, cv->acc);
+    y += (i32)ui_style_cap_h(st_top) + ((m->h >= 120u) ? ((i32)m->pad_y + 1) : 3);
+    if (m->h >= 115u) {
+        fl_divider(fl, y);
+        y += (i32)m->pad_y + 2;
+    }
+
+    u32 n_rows = left ? 2u : 1u;
+    i32 rem_h = fl->y_bot - y;
+    i32 stack_row_h = (i32)ui_style_cap_h(m->st_sub) + 4 + (i32)ui_style_cap_h(m->st_body);
+    i32 stack_need = (i32)n_rows * stack_row_h + (left ? ((i32)m->row_gap + 5) : 0);
+    u32 allow_stack = (m->h >= 120u && rem_h >= stack_need) ? 1u : 0u;
+    i32 gap_r = (i32)m->row_gap + ((m->h >= 120u) ? 4 : 2);
+
+    if (left) {
+        i32 rh = fl_draw_kv(fl, fl->x0, fl->x1, y, left, left, right ? right : "",
+                            allow_stack, cv->acc);
+        y += rh + gap_r;
+        fl_draw_kv(fl, fl->x0, fl->x1, y,
+                   "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F",
+                   "\xD0\x92\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD1\x8F",
+                   OMMESH_FW_VER, allow_stack, cv->fg);
+    } else {
+        fl_draw_kv(fl, fl->x0, fl->x1, y,
+                   "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F \xD0\xB2\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD1\x8F",
+                   "\xD0\x92\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD1\x8F",
+                   OMMESH_FW_VER, allow_stack, cv->fg);
+    }
+}
+
+static void draw_scr_comp_adv(UiFlow *fl) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    fl_reserve_pill(fl, "\xD0\x9E\xD1\x82\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C", m->st_body);
+
+    i32 r = (m->h >= 120u) ? 18 : 10;
+    i32 bx = fl->x0 + r + ((m->h >= 120u) ? 4 : 2);
+    i32 cy = (fl->y + fl->y_bot) >> 1;
+    ui_cv_icon_beacon(cv, bx, cy - 3, r, 0u);
+
+    i32 tx = bx + r + ((m->h >= 120u) ? 10 : 6);
+    i32 tw = fl->x1 - tx;
+    const char *s1 = "\xD0\x9B\xD0\xBE\xD0\xBA\xD0\xB0\xD0\xBB\xD1\x8C\xD0\xBD\xD1\x8B\xD0\xB9";
+    const char *s2 = ui_adv_comp_sub();
+    UiStyle st1 = fl_fit_style(s1, tw, (m->w >= 280u) ? m->st_title : m->st_body, m->st_body);
+    UiStyle st2 = fl_fit_style(s2, tw, m->st_body, m->st_sub);
+    i32 gap = (m->h >= 120u) ? 6 : 3;
+    i32 y0 = cy - (((i32)ui_style_cap_h(st1) + gap + (i32)ui_style_cap_h(st2)) >> 1);
+    ui_cv_set_style(cv, st1);
+    ui_cv_text_col_trunc(cv, tx, y0, s1, cv->fg);
+    ui_cv_set_style(cv, st2);
+    ui_cv_text_col_trunc(cv, tx, y0 + (i32)ui_style_cap_h(st1) + gap, s2, cv->dim);
+}
+#endif /* !ROLE_REPEATER */
 
 #if !defined(ROLE_COMPANION)
-    /* Repeater Wide E-Paper 250x122 */
-    if (page == 0u) {
-        UiSpoolInfo si;
-        u32 has_sp = ui_get_spool_info(node, &si);
-        u32 n_nbr = ui_collect_neighbors(node, NULL, 0u);
-        ctx->scale = 2;
-        char *p = ui_fmt_cstr(b1, "ID #"); ui_fmt_hex(p, node->pub_key, 2);
-        ui_fmt_nbr_count_ru(b2, n_nbr);
-        ui_cv_kv_row(ctx, P250_M, P250_R, 27, b1, b2);
+static void draw_scr_rptr_home(UiFlow *fl, const NodeState *node) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    char b1[32], b2[32], b3[32];
+    UiSpoolInfo si;
+    u32 has_sp = ui_get_spool_info(node, &si);
 
-        ui_cv_hline(ctx, P250_M, P250_R, 46, ctx->fg);
-        ui_cv_hline(ctx, P250_M, P250_R, 47, ctx->fg);
+    i32 y = fl->y + ((m->h >= 125u) ? 1 : 0);
+    if (m->h >= 115u) {
+        u32 n_nbr = ui_collect_neighbors(node, NULL, 0u);
+        char *p = ui_fmt_cstr(b1, "ID #"); ui_fmt_hex(p, node->pub_key, 2u);
+        ui_fmt_nbr_count_ru(b2, n_nbr);
+        i32 aw = fl_avail_w(fl);
+        UiStyle st_id = fl_fit_style(b1, (aw >> 1) + 20, m->st_title, m->st_body);
+        UiStyle st_nb = ((i32)ui_cv_utf8_width_st(b1, st_id) + 8 +
+                         (i32)ui_cv_utf8_width_st(b2, m->st_body) <= aw) ? m->st_body : m->st_sub;
+        ui_cv_set_style(cv, st_id);
+        ui_cv_text_col(cv, fl->x0, y, b1, cv->acc);
+        ui_cv_set_style(cv, st_nb);
+        i32 ny = y + (((i32)ui_style_cap_h(st_id) > (i32)ui_style_cap_h(st_nb))
+                      ? ((i32)ui_style_cap_h(st_id) - (i32)ui_style_cap_h(st_nb)) : 0);
+        ui_cv_right_col(cv, fl->x1, ny, b2, cv->dim);
+        y += (i32)ui_style_cap_h(st_id) + 5;
+        fl_divider(fl, y);
+        y += 6;
+
+        u32 n_rows = 3u; /* Uptime, FW, Archive or Radio summary */
+        i32 rem = fl->y_bot - y - (i32)(n_rows * ui_style_cap_h(m->st_body));
+        i32 gap = (rem > 0) ? (i32)mc_udiv32((u32)rem, n_rows) : 3;
+        if (gap < 3) gap = 3;
+        if (gap > 14) gap = 14;
 
         ui_fmt_uptime(b2, node->uptime_ms);
-        ui_cv_kv_row(ctx, P250_M, P250_R, 53, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
-        ui_cv_kv_row(ctx, P250_M, P250_R, 76, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
+        y += fl_draw_kv(fl, fl->x0, fl->x1, y, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC",
+                        "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2, 0u, cv->fg) + gap;
+        y += fl_draw_kv(fl, fl->x0, fl->x1, y, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0",
+                        "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER, 0u, cv->fg) + gap;
         if (has_sp) {
-            ui_fmt_spool_home_val(b2, &si);
-            ui_cv_kv_row(ctx, P250_M, P250_R, 99, "\xD0\x90\xD1\x80\xD1\x85\xD0\xB8\xD0\xB2", b2);
+            ui_fmt_spool_home_val(b3, &si);
+            fl_draw_kv(fl, fl->x0, fl->x1, y, "\xD0\x90\xD1\x80\xD1\x85\xD0\xB8\xD0\xB2",
+                       "\xD0\x90\xD1\x80\xD1\x85\xD0\xB8\xD0\xB2", b3, 0u, cv->fg);
         } else {
             p = ui_fmt_freq_mhz(b1, node->radio.freq_hz);
             ui_fmt_cstr(p, " \xD0\x9C\xD0\x93\xD1\x86");
             p = ui_fmt_i32(b2, (i32)node->radio.tx_power);
             ui_fmt_cstr(p, " \xD0\xB4\xD0\x91\xD0\xBC");
-            ui_cv_kv_row(ctx, P250_M, P250_R, 99, b1, b2);
+            fl_draw_kv(fl, fl->x0, fl->x1, y, b1, b1, b2, 0u, cv->fg);
         }
-        ctx->scale = 1;
-    } else if (page == 2u) {
-        ctx->scale = 2;
-        ui_fmt_u32(b2, node->rx_count);  ui_cv_kv_row(ctx, P250_M, 118, 28, "RX", b2);
-        ui_fmt_u32(b2, node->tx_count);  ui_cv_kv_row(ctx, 130, P250_R, 28, "TX", b2);
-        ui_fmt_u32(b2, node->fwd_count); ui_cv_kv_row(ctx, P250_M, 118, 51, "FWD", b2);
-        ui_fmt_rx_err_pct(b2, node);     ui_cv_kv_row(ctx, 130, P250_R, 51, "ERR", b2);
-        ui_cv_fill_rect(ctx, 123, 27, 2, 40, ctx->fg);
-        ui_cv_hline(ctx, P250_M, P250_R, 70, ctx->fg);
-        ui_cv_hline(ctx, P250_M, P250_R, 71, ctx->fg);
-        ui_fmt_airtime_val(b2);
-        ui_cv_kv_row(ctx, P250_M, P250_R, 77, "\xD0\xAD\xD1\x84\xD0\xB8\xD1\x80", b2);
-        const i16 *np = (const i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
-        i32 nv = np ? (i32)(*np) : 0;
-        if (nv == 0) ui_fmt_cstr(b2, "--");
-        else { char *p = ui_fmt_i32(b2, nv); ui_fmt_cstr(p, " \xD0\xB4\xD0\x91\xD0\xBC"); }
-        ui_cv_kv_row(ctx, P250_M, P250_R, 100, "\xD0\xA8\xD1\x83\xD0\xBC", b2);
-        ctx->scale = 1;
-    } else if (page == 3u) {
-        ui_fmt_freq_mhz(b1, node->radio.freq_hz);
-        ctx->scale = 3;
-        i32 ex = ui_cv_text_col(ctx, P250_M, 28, b1, ctx->acc);
-        ctx->scale = 2;
-        ui_cv_text_fg(ctx, ex + 6, 35, "\xD0\x9C\xD0\x93\xD1\x86");
-        char *p = ui_fmt_cstr(b1, "SF"); p = ui_fmt_u32(p, node->radio.sf);
-        p = ui_fmt_cstr(p, " \xC2\xB7 CR"); ui_fmt_u32(p, node->radio.cr);
-        p = ui_fmt_cstr(b2, "BW "); p = ui_fmt_bw_khz(p, node->radio.bw_hz);
-        ui_fmt_cstr(p, " \xD0\xBA\xD0\x93\xD1\x86");
-        ui_cv_kv_row(ctx, P250_M, P250_R, 62, b1, b2);
-        p = ui_fmt_i32(b1, (i32)node->radio.tx_power); ui_fmt_cstr(p, " \xD0\xB4\xD0\x91\xD0\xBC");
-        ui_fmt_noise(b2, 1);
-        ui_cv_kv_row(ctx, P250_M, P250_R, 92, b1, b2);
-        ctx->scale = 1;
-    } else if (page == UI_PAGE_RPTR_ARCHIVE) {
-        UiSpoolInfo si;
-        ui_get_spool_info(node, &si);
-        draw_paper250_rptr_archive(ctx, &si);
-    } else {
-        ctx->scale = 2;
-        ui_fmt_powersave_val(b2, node);
-        ui_cv_kv_row(ctx, P250_M, P250_R, 30, "\xD0\xAD\xD0\xBD\xD0\xB5\xD1\x80\xD0\xB3\xD0\xBE\xD1\x81\xD0\xB1.", b2);
-        ui_fmt_duty_val(b2);
-        ui_cv_kv_row(ctx, P250_M, P250_R, 58, "\xD0\x9B\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x8D\xD1\x84\xD0\xB8\xD1\x80\xD0\xB0", b2);
-        ui_cv_hold_pill(ctx, P250_M, P250_PILL_Y, P250_PILL_H, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
-        ctx->scale = 1;
+        return;
+    }
+
+    /* Compact OLED (128x64, y=17..63) & T096 (160x80) */
+    char *p = ui_fmt_cstr(b1, "#"); ui_fmt_hex(p, node->pub_key, 2u);
+    i32 gap = (m->h <= 64u) ? (has_sp ? 4 : 6) : 3;
+    y += fl_draw_kv(fl, fl->x0, fl->x1, y, "ID \xD1\x83\xD0\xB7\xD0\xBB\xD0\xB0", "ID", b1, 0u, cv->acc) + gap;
+    ui_fmt_uptime(b2, node->uptime_ms);
+    y += fl_draw_kv(fl, fl->x0, fl->x1, y, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC",
+                    "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2, 0u, cv->fg) + gap;
+    y += fl_draw_kv(fl, fl->x0, fl->x1, y, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0",
+                    "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER, 0u, cv->fg) + gap;
+    if (has_sp && y + (i32)ui_style_cap_h(m->st_sub) <= (i32)m->h) {
+        ui_fmt_spool_home_val(b3, &si);
+        fl_draw_kv(fl, fl->x0, fl->x1, y, "\xD0\x90\xD1\x80\xD1\x85\xD0\xB8\xD0\xB2",
+                   "\xD0\x90\xD1\x80\xD1\x85\xD0\xB8\xD0\xB2", b3, 0u, cv->fg);
+    }
+}
+
+static void draw_scr_rptr_traffic(UiFlow *fl, const NodeState *node) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    char v_rx[16], v_tx[16], v_fwd[16], v_err[16], v_air[32];
+    ui_fmt_u32(v_rx, node->rx_count);
+    ui_fmt_u32(v_tx, node->tx_count);
+    ui_fmt_u32(v_fwd, node->fwd_count);
+    ui_fmt_rx_err_pct(v_err, node);
+    ui_fmt_airtime_val(v_air);
+
+    if (m->w >= 200u) {
+        i32 bot_h = (i32)ui_style_cap_h(m->st_body) + ((m->h >= 160u) ? 10 : 8);
+        i32 gy0 = fl->y + 2;
+        i32 gh = fl->y_bot - bot_h - gy0;
+        if (gh < 32) gh = 32;
+        i32 mid_x = (fl->x0 + fl->x1) >> 1;
+        i32 mid_y = gy0 + (gh >> 1);
+        u32 dcol = fl_is_color(fl) ? cv->cardbd : cv->fg;
+        i32 dt = fl_is_epd(fl) ? 2 : 1;
+
+        ui_cv_fill_rect(cv, mid_x, gy0, dt, gh - 4, dcol);
+        ui_cv_fill_rect(cv, fl->x0, mid_y, fl_avail_w(fl), dt, dcol);
+        ui_cv_fill_rect(cv, fl->x0, gy0 + gh - 2, fl_avail_w(fl), dt, dcol);
+
+        const char *lbls[4] = { "RX", "TX", "FWD", "ERR" };
+        const char *vals[4] = { v_rx, v_tx, v_fwd, v_err };
+        i32 cx0[4] = { fl->x0, mid_x + 8, fl->x0, mid_x + 8 };
+        i32 cx1[4] = { mid_x - 8, fl->x1, mid_x - 8, fl->x1 };
+        i32 cy0[4] = { gy0, gy0, mid_y + 4, mid_y + 4 };
+        i32 cy1[4] = { mid_y - 4, mid_y - 4, gy0 + gh - 5, gy0 + gh - 5 };
+
+        for (u32 i = 0u; i < 4u; i++) {
+            i32 ch = cy1[i] - cy0[i];
+            u32 vcol = (i == 0u && fl_is_color(fl)) ? cv->acc : cv->fg;
+            if (ch >= 52) {
+                UiStyle vst = fl_fit_style(vals[i], cx1[i] - cx0[i], m->st_hero, m->st_body);
+                ui_cv_set_style(cv, m->st_body);
+                ui_cv_text_col(cv, cx0[i], cy0[i] + 2, lbls[i], cv->dim);
+                ui_cv_set_style(cv, vst);
+                ui_cv_right_col(cv, cx1[i], cy1[i] - (i32)ui_style_cap_h(vst) - 2, vals[i], vcol);
+            } else {
+                i32 lw = (i32)ui_cv_utf8_width_st(lbls[i], m->st_sub);
+                UiStyle vst = fl_fit_style(vals[i], cx1[i] - cx0[i] - lw - 6, m->st_body, m->st_sub);
+                i32 vh = (i32)ui_style_cap_h(vst);
+                i32 lh = (i32)ui_style_cap_h(m->st_sub);
+                i32 ty = cy0[i] + ((ch > vh) ? ((ch - vh) >> 1) : 0);
+                ui_cv_set_style(cv, m->st_sub);
+                ui_cv_text_col(cv, cx0[i], ty + ((vh > lh) ? ((vh - lh) >> 1) : 0), lbls[i], cv->dim);
+                ui_cv_set_style(cv, vst);
+                ui_cv_right_col(cv, cx1[i], ty, vals[i], vcol);
+            }
+        }
+
+        i32 by = gy0 + gh + ((m->h >= 160u) ? 4 : 3);
+        fl_draw_kv(fl, fl->x0, fl->x1, by,
+                   "\xD0\xAD\xD1\x84\xD0\xB8\xD1\x80 (TX/RX)", "\xD0\xAD\xD1\x84\xD0\xB8\xD1\x80",
+                   v_air, 0u, cv->fg);
+        return;
+    }
+
+    /* Compact OLED (128x64) & T096 (160x80) */
+    i32 y = fl->y;
+    i32 gap = (m->h <= 64u) ? 4 : 2;
+    y += fl_draw_kv(fl, fl->x0, fl->x1, y, "RX",  "RX",  v_rx,  0u, cv->acc) + gap;
+    y += fl_draw_kv(fl, fl->x0, fl->x1, y, "TX",  "TX",  v_tx,  0u, cv->fg) + gap;
+    y += fl_draw_kv(fl, fl->x0, fl->x1, y, "FWD", "FWD", v_fwd, 0u, cv->fg) + gap;
+    fl_draw_kv(fl, fl->x0, fl->x1, y, "ERR", "ERR", v_err, 0u, cv->fg);
+}
+
+static void draw_scr_rptr_radio(UiFlow *fl, const NodeState *node) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    char b1[40], b2[32];
+
+    i32 y = fl->y + ((m->h >= 120u) ? 2 : 0);
+    i32 aw = fl_avail_w(fl);
+    ui_fmt_freq_mhz(b1, node->radio.freq_hz);
+    const char *unit = "\xD0\x9C\xD0\x93\xD1\x86";
+    UiStyle st_f = ((i32)ui_cv_utf8_width_st(b1, m->st_hero) + 6 +
+                    (i32)ui_cv_utf8_width_st(unit, m->st_body) <= aw) ? m->st_hero : m->st_body;
+    UiStyle st_u = (st_f.scale == m->st_hero.scale && st_f.font == m->st_hero.font) ? m->st_body : m->st_sub;
+    ui_cv_set_style(cv, st_f);
+    i32 ex = ui_cv_text_col(cv, fl->x0, y, b1, cv->acc);
+    ui_cv_set_style(cv, st_u);
+    ui_cv_text_col(cv, ex + 5, y + (i32)ui_style_cap_h(st_f) - (i32)ui_style_cap_h(st_u), unit, cv->fg);
+    y += (i32)ui_style_cap_h(st_f) + ((m->h >= 120u) ? 8 : 4);
+
+    if (m->h >= 120u) {
+        fl_divider(fl, y - 2);
+        y += 4;
+    }
+    char *p = ui_fmt_cstr(b1, "SF"); p = ui_fmt_u32(p, node->radio.sf);
+    p = ui_fmt_cstr(p, " \xC2\xB7 CR"); p = ui_fmt_u32(p, node->radio.cr);
+    p = ui_fmt_cstr(p, " \xC2\xB7 BW "); ui_fmt_bw_khz(p, node->radio.bw_hz);
+    UiStyle st_m = fl_fit_style(b1, aw, m->st_body, m->st_sub);
+    ui_cv_set_style(cv, st_m);
+    ui_cv_text_col_trunc(cv, fl->x0, y, b1, cv->fg);
+    y += (i32)ui_style_cap_h(st_m) + ((m->h >= 120u) ? 8 : 4);
+
+    p = ui_fmt_i32(b1, (i32)node->radio.tx_power); ui_fmt_cstr(p, " \xD0\xB4\xD0\x91\xD0\xBC");
+    ui_fmt_noise(b2, 1u);
+    fl_draw_kv(fl, fl->x0, fl->x1, y, b1, b1, b2, 0u, cv->fg);
+}
+
+static void draw_scr_rptr_power(UiFlow *fl, const NodeState *node) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    char b2[32];
+    fl_reserve_pill(fl, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE", m->st_body);
+
+    i32 y = fl->y + ((m->h >= 120u) ? 4 : 1);
+    ui_fmt_powersave_val(b2, node);
+    y += fl_draw_kv(fl, fl->x0, fl->x1, y,
+                    "\xD0\xAD\xD0\xBD\xD0\xB5\xD1\x80\xD0\xB3\xD0\xBE\xD1\x81\xD0\xB1.",
+                    "\xD0\xAD\xD0\xBD\xD0\xB5\xD1\x80\xD0\xB3\xD0\xBE",
+                    b2, 0u, cv->acc) + ((m->h >= 120u) ? 10 : 4);
+    if (m->h >= 120u) {
+        fl_divider(fl, y - 4);
+        y += 2;
+    }
+    ui_fmt_duty_val(b2);
+    fl_draw_kv(fl, fl->x0, fl->x1, y,
+               "\xD0\x9B\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x8D\xD1\x84\xD0\xB8\xD1\x80\xD0\xB0",
+               "\xD0\xAD\xD1\x84\xD0\xB8\xD1\x80", b2, 0u, cv->fg);
+}
+
+static void draw_scr_rptr_archive(UiFlow *fl, const NodeState *node) {
+    CvCtx *cv = fl->cv;
+    const UiMetrics *m = fl->m;
+    char b1[40], b2[32], b3[32];
+    UiSpoolInfo si;
+    ui_get_spool_info(node, &si);
+
+    if (si.needs_format) {
+        fl_reserve_pill(fl, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE", m->st_body);
+        i32 y = fl->y + ((m->h >= 120u) ? 2 : 0);
+        i32 aw = fl_avail_w(fl);
+        const char *hdr = "\xD0\x9D\xD1\x83\xD0\xB6\xD0\xBD\xD0\xB0 \xD1\x80\xD0\xB0\xD0\xB7\xD0\xBC\xD0\xB5\xD1\x82\xD0\xBA\xD0\xB0";
+        UiStyle st_t = fl_fit_style(hdr, aw, m->st_title, m->st_body);
+        ui_cv_set_style(cv, st_t);
+        ui_cv_text_col_trunc(cv, fl->x0, y, hdr, cv->acc);
+        y += (i32)ui_style_cap_h(st_t) + ((m->h >= 120u) ? 6 : 3);
+        UiStyle st_c = fl_fit_style("spooler format", aw, m->st_body, m->st_sub);
+        ui_cv_set_style(cv, st_c);
+        ui_cv_text_col_trunc(cv, fl->x0, y, "spooler format", cv->fg);
+        y += (i32)ui_style_cap_h(st_c) + 4;
+        if (fl->y_bot - y >= (i32)ui_style_cap_h(m->st_sub)) {
+            ui_cv_set_style(cv, m->st_sub);
+            ui_cv_text_col_trunc(cv, fl->x0, y, "\xD1\x87\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7 USB / BLE", cv->dim);
+        }
+        return;
+    }
+
+    i32 y = fl->y + ((m->h >= 125u) ? 1 : 0);
+    i32 aw = fl_avail_w(fl);
+    char *p = ui_fmt_cstr(b1, "DM ");
+    p = ui_fmt_u32(p, si.dm_cnt);
+    p = ui_fmt_cstr(p, " \xC2\xB7 \xD0\x9A\xD0\xB0\xD0\xBD ");
+    ui_fmt_u32(p, si.grp_cnt);
+    p = ui_fmt_u32(b2, si.fill_pct);
+    ui_fmt_chr(p, '%');
+
+    if ((i32)ui_cv_utf8_width_st(b1, m->st_body) + 8 +
+        (i32)ui_cv_utf8_width_st(b2, m->st_body) > aw && m->w >= 180u) {
+        p = ui_fmt_cstr(b1, "DM ");
+        p = ui_fmt_u32(p, si.dm_cnt);
+        p = ui_fmt_cstr(p, " \xC2\xB7 \xD0\x9A ");
+        ui_fmt_u32(p, si.grp_cnt);
+    }
+    UiStyle st_r1 = ((i32)ui_cv_utf8_width_st(b1, m->st_body) + 8 +
+                     (i32)ui_cv_utf8_width_st(b2, m->st_body) <= aw) ? m->st_body : m->st_sub;
+    ui_cv_set_style(cv, st_r1);
+    ui_cv_right_col(cv, fl->x1, y, b2, cv->fg);
+    i32 lim = fl->x1 - (i32)ui_cv_utf8_width_st(b2, st_r1) - 6;
+    cv->xmax = (u16)((lim > fl->x0) ? lim : fl->x0);
+    ui_cv_text_col_trunc(cv, fl->x0, y, b1, cv->acc);
+    cv->xmax = cv->w;
+    y += (i32)ui_style_cap_h(st_r1) + ((m->h >= 120u) ? 6 : 3);
+
+    i32 bar_h = (m->h >= 170u) ? 16 : ((m->h >= 115u) ? 14 : 9);
+    ui_cv_progress(cv, fl->x0, y, aw, bar_h, si.fill_pct, 100u);
+    y += bar_h + ((m->h >= 120u) ? 7 : 3);
+
+    p = ui_fmt_cstr(b1, si.public_mode ? "\xD0\x9E\xD1\x82\xD0\xBA\xD1\x80 \xC2\xB7 " : "ACL \xC2\xB7 ");
+    p = ui_fmt_u32(p, si.ttl_hours);
+    ui_fmt_cstr(p, "\xD1\x87");
+    p = ui_fmt_cstr(b3, si.public_mode ? "\xD0\x9E\xD1\x82\xD0\xBA\xD1\x80 " : "ACL ");
+    p = ui_fmt_u32(p, si.ttl_hours);
+    ui_fmt_cstr(p, "\xD1\x87");
+    p = ui_fmt_cstr(b2, "\xD0\x92\xD1\x8B\xD0\xB4: ");
+    ui_fmt_u32(p, si.served_cnt);
+    i32 rh = fl_draw_kv(fl, fl->x0, fl->x1, y, b1, b3, b2, 0u, cv->fg);
+    y += rh + ((m->h >= 120u) ? 5 : 2);
+
+    if (fl->y_bot - y >= (i32)ui_style_cap_h(m->st_sub)) {
+        fl_draw_kv(fl, fl->x0, fl->x1, y, "\xD0\xA7\xD0\xB0\xD1\x81\xD1\x8B",
+                   "\xD0\xA7\xD0\xB0\xD1\x81\xD1\x8B",
+                   si.timesync_ok ? "TimeSync OK" : "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC",
+                   0u, si.timesync_ok ? cv->acc : cv->dim);
+    }
+}
+#endif /* !ROLE_COMPANION */
+
+static void draw_unified_body(UiFlow *fl, const NodeState *node, u32 is_comp,
+                              u32 page, u32 ota_state, u32 unread) {
+    if (page == UI_PAGE_POWEROFF)   { draw_scr_poweroff(fl); return; }
+    if (page == UI_PAGE_CATCHUP)    { draw_scr_catchup(fl, node); return; }
+    if (page == UI_PAGE_OTA_PROMPT) { draw_scr_ota_prompt(fl, ota_state); return; }
+    if (page == UI_PAGE_BLE_PIN)    { draw_scr_ble_pin(fl); return; }
+    if (page == UI_PAGE_OTA_STATUS) { draw_scr_ota_status(fl, ota_state); return; }
+
+#if defined(ROLE_COMPANION)
+    if (page == 2u) { draw_scr_neighbors(fl, node, 1u); return; }
+#elif defined(ROLE_REPEATER)
+    if (page == 1u) { draw_scr_neighbors(fl, node, 0u); return; }
+#else
+    if ((is_comp && page == 2u) || (!is_comp && page == 1u)) {
+        draw_scr_neighbors(fl, node, is_comp);
+        return;
     }
 #endif
+
+#if !defined(ROLE_REPEATER)
+    if (is_comp) {
+        if (page == 0u)               { draw_scr_comp_home(fl, node, unread); return; }
+        if (page == 1u)               { draw_scr_comp_msg(fl, node); return; }
+        if (page == 3u)               { draw_scr_comp_radio(fl, node); return; }
+        if (page == 4u)               { draw_scr_comp_gps(fl, node); return; }
+        if (page == UI_PAGE_COMP_OTA) { draw_scr_comp_ota(fl, ota_state); return; }
+        draw_scr_comp_adv(fl);
+        return;
+    }
+#endif
+
+#if !defined(ROLE_COMPANION)
+    (void)unread;
+    if (page == 0u)                   { draw_scr_rptr_home(fl, node); return; }
+    if (page == 2u)                   { draw_scr_rptr_traffic(fl, node); return; }
+    if (page == 3u)                   { draw_scr_rptr_radio(fl, node); return; }
+    if (page == UI_PAGE_RPTR_ARCHIVE) { draw_scr_rptr_archive(fl, node); return; }
+    draw_scr_rptr_power(fl, node);
+#endif
 }
-#endif /* UI_HAS_PAPER250 */
 
 /* ============================================================================
- * 3. Public Render Entrypoints
+ * 5. Public Render Entrypoints
  * ============================================================================ */
 
 static u32 ui_surface_supported(u8 mode) {
-    if (mode == 0u) return 1u;
-    if (mode == 1u) return UI_HAS_TFT160 ? 1u : 0u;
-    if (mode == 2u || mode == 3u) return UI_HAS_LARGE ? 1u : 0u;
-    if (mode == 4u) return UI_HAS_PAPER250 ? 1u : 0u;
-    return 0u;
+    return (mode <= 5u) ? 1u : 0u;
 }
 
 static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
                                   u8 *buf, u32 mode_and_band, u32 read_only) {
-    if (!ui || !node || !buf) return 0;
+    if (!ui || !node || !buf) return 0u;
 
     u8 mode = (u8)(mode_and_band & 0xFFu);
-    if (!ui_surface_supported(mode)) return 0;
+    if (!ui_surface_supported(mode)) return 0u;
 
     u8 *os_p = (u8 *)mc_weak_ptr((void *)&g_ui_ota_state);
     u32 ota_state = os_p ? (u32)(*os_p) : 0u;
-    /* Auto-clear transient OTA_UI_ERROR overlay after 15 s so screen never stays stuck */
     if (!read_only) {
         if (ota_state == OTA_UI_ERROR) {
             if (g_ui_ota_err_since_ms == 0u) {
@@ -2076,34 +1755,31 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
         if (dec_p && *dec_p == OTA_DECISION_ACCEPT) ota_state = OTA_UI_RECEIVING;
     }
 
+    const UiMetrics *m = &k_ui_metrics[mode];
     CvCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.buf = buf;
-    ctx.mode = mode;
-    ctx.scale = 1;
-
-    switch (mode) {
-        case 1: ctx.w = 160; ctx.h = 80;  ctx.stride = 320; break;
-        case 2: ctx.w = 240; ctx.h = 135; ctx.stride = 480; break;
-        case 3: ctx.w = 200; ctx.h = 200; ctx.stride = 25;  break;
-        case 4: ctx.w = 250; ctx.h = 122; ctx.stride = 32;  break;
-        default: ctx.w = 128; ctx.h = 64; ctx.stride = 0;   break;
-    }
-    ctx.xmax = ctx.w;
+    ctx.buf    = buf;
+    ctx.mode   = mode;
+    ctx.w      = m->w;
+    ctx.h      = m->h;
+    ctx.stride = m->stride;
+    ctx.xmax   = m->w;
+    ctx.scale  = 1u;
+    ctx.font   = UI_FONT_5X7;
+    ctx.flags  = m->flags;
 
     u32 by0 = (mode_and_band >> 8) & 0xFFFu;
     u32 bh  = (mode_and_band >> 20) & 0xFFFu;
-    if (bh == 0) bh = ctx.h;
+    if (bh == 0u) bh = ctx.h;
     u32 by1 = by0 + bh;
     if (by1 > ctx.h) by1 = ctx.h;
     ctx.by0 = (u16)by0;
     ctx.by1 = (u16)by1;
     u32 band_rows = (by1 > by0) ? (by1 - by0) : 0u;
 
-    /* Clear buffer */
     if (mode == 0u) {
-        memset(buf, 0, 1024);
-    } else if (mode < 3u) {
+        memset(buf, 0, 1024u);
+    } else if (m->flags & CV_F_RGB565) {
         memset(buf, 0, band_rows * ctx.stride);
     } else {
         memset(buf, 0xFF, band_rows * ctx.stride);
@@ -2119,28 +1795,26 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
     UiCatchupInfo cu_chk;
     u32 catchup_act = is_comp ? ui_get_catchup_info(node, &cu_chk) : 0u;
 
-    /* Check screen lit state (Power-Off, BLE PIN or OTA auto-wakes; catchup keeps AUTO/MANUAL lit; read_only bypasses sleep) */
     u32 pwroff = (node->flags & NODE_FLAG_POWEROFF) ? 1u : 0u;
     const u32 *pin_act_p = (const u32 *)mc_weak_ptr((void *)&g_ui_ble_pin_active);
     u32 pin_act = pin_act_p ? *pin_act_p : 0u;
     if (!read_only && !pwroff && !pin_act && ota_state == OTA_UI_IDLE) {
         u8 smode = ui_get_mode(ui);
-        if (smode == UI_MODE_OFF) return 0;
+        if (smode == UI_MODE_OFF) return 0u;
         if (!catchup_act) {
             if (smode == UI_MODE_MANUAL) {
-                if (ui_get_manoff(ui)) return 0;
+                if (ui_get_manoff(ui)) return 0u;
                 u32 lit = ui_get_lit(ui);
                 if (ui_manual_expired(now_ms, lit)) {
-                    ui_set_manoff(ui, 1);
-                    return 0;
+                    ui_set_manoff(ui, 1u);
+                    return 0u;
                 }
             } else {
-                if (ui_auto_expired(now_ms, ui_get_lit(ui))) return 0;
+                if (ui_auto_expired(now_ms, ui_get_lit(ui))) return 0u;
             }
         }
     }
 
-    /* Idle return to favorite/home screen after 60s (unsigned wrap-safe; skipped for read-only snapshot) */
     u32 page = ui_get_page(ui);
     u8 home_pg = ui_get_home(ui);
     if (!read_only && ota_state == OTA_UI_IDLE && !catchup_act &&
@@ -2166,7 +1840,7 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
     } else if (catchup_act) {
         page = UI_PAGE_CATCHUP;
     } else if (page >= pcnt) {
-        page = 0;
+        page = 0u;
     }
 
     if (!read_only && (!is_comp || page != 1u)) {
@@ -2175,16 +1849,13 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
         g_ui_msg_next_off = 0u;
     }
 
-    /* Badge reflects queued client-unfetched text messages (cleared by client
-     * sync or local Messages view), falling back to g_ui_msg_count - g_ui_msg_seen
-     * only in standalone UI-only test/preview harnesses without comp_state.c. */
     u32 unread = ui_get_unread(ui);
 #if !defined(ROLE_REPEATER)
     if (is_comp) {
 #if defined(ROLE_COMPANION)
         if (!read_only && page == 1u) mc_companion_ui_mark_seen();
         unread = mc_companion_ui_pending_messages();
-        if (!read_only) ui_set_unread(ui, (u8)(unread > 255u ? 255u : unread)); /* Saturated to u8. */
+        if (!read_only) ui_set_unread(ui, (u8)(unread > 255u ? 255u : unread));
 #else
         u32 (*pend_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_companion_ui_pending_messages);
         if (pend_fn) {
@@ -2193,13 +1864,13 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
                 if (seen_fn) seen_fn();
             }
             unread = pend_fn();
-            if (!read_only) ui_set_unread(ui, (u8)(unread > 255u ? 255u : unread)); /* Saturated to u8. */
+            if (!read_only) ui_set_unread(ui, (u8)(unread > 255u ? 255u : unread));
         } else {
             const u32 *mcp = (const u32 *)mc_weak_ptr((void *)&g_ui_msg_count);
             if (mcp) {
                 u32 total_m = *mcp;
                 u32 seen = g_ui_msg_seen;
-                if (seen > total_m) seen = 0;
+                if (seen > total_m) seen = 0u;
                 if (!read_only) {
                     if (page == 1u) seen = total_m;
                     g_ui_msg_seen = seen;
@@ -2214,9 +1885,8 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
 #endif
     s_ui_render_ro = (u8)(read_only ? 1u : 0u);
 
-    /* Setup palette */
-#if UI_HAS_COLOR_TFT
-    if (mode == 1u || mode == 2u) {
+    /* Setup surface palette */
+    if (m->flags & CV_F_RGB565) {
         ctx.fg = COL_TFT_FG;
         ctx.bg = COL_TFT_BG;
         ctx.dim = COL_TFT_DIM;
@@ -2234,135 +1904,19 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
             }
         }
         ui_cv_fill_rect(&ctx, 0, 0, ctx.w, ctx.h, COL_TFT_BG);
-    } else
-#endif
-    {
-        ctx.fg = 1; ctx.bg = 0; ctx.acc = 1; ctx.dim = 1; ctx.cardbg = 0; ctx.cardbd = 1;
-    }
-
-    char vbuf[24];
-    u16 batt = node->batt_mv;
-
-    if (mode == 0u) {
-        /* OLED 128x64 header */
-        if (is_comp && page < UI_PAGE_OTA_STATUS && ui_ble_icon_visible()) {
-            ui_cv_icon_ble(&ctx, batt ? 90 : 120, 0, 0);
-        }
-        if (batt) {
-            ui_fmt_volts(vbuf, batt, 0);
-            ui_cv_right_col(&ctx, 127, 2, vbuf, 1);
-        }
-        const char *title = ui_resolve_title(node, is_comp, page);
-        u16 txmax = (is_comp && page < UI_PAGE_OTA_STATUS) ? 88u : 96u;
-        if (!batt) txmax += 28u;
-        ctx.xmax = txmax;
-        ui_cv_text_fg(&ctx, 1, 2, title);
-        ctx.xmax = 128;
-
-        ui_cv_hline(&ctx, 0, 128, 10, 1);
-        if (page < UI_PAGE_OTA_STATUS) {
-            i32 x0 = (i32)mc_udiv32(page << 7, pcnt);
-            i32 x1 = (i32)mc_udiv32((page + 1u) << 7, pcnt);
-            ui_cv_hline(&ctx, x0, x1, 11, 1);
-        }
-        draw_oled_body(&ctx, node, is_comp, page, ota_state, unread);
-    } else if (mode == 1u) {
-#if UI_HAS_TFT160
-        /* TFT 160x80 header */
-        ui_cv_fill_rect(&ctx, 0, 0, 160, 14, COL_TFT_HDR);
-        ui_cv_hline(&ctx, 0, 160, 14, COL_TFT_CARDBD);
-        i32 bx0 = (page < UI_PAGE_OTA_STATUS) ? (i32)mc_udiv32(page * 160u, pcnt) : 0;
-        i32 bx1 = (page < UI_PAGE_OTA_STATUS) ? (i32)mc_udiv32((page + 1u) * 160u, pcnt) : 160;
-        ui_cv_hline(&ctx, bx0, bx1, 14, ctx.acc);
-        ui_cv_hline(&ctx, bx0, bx1, 15, ctx.acc);
-
-        if (is_comp && page < UI_PAGE_OTA_STATUS && ui_ble_icon_visible()) {
-            ui_cv_icon_ble(&ctx, batt ? 118 : 149, 2, 0);
-        }
-        if (batt) {
-            ui_fmt_volts(vbuf, batt, 0);
-            ui_cv_right_col(&ctx, 156, 3, vbuf, ctx.fg);
-        }
-        const char *title = ui_resolve_title(node, is_comp, page);
-        u16 txmax = (is_comp && page < UI_PAGE_OTA_STATUS) ? 115u : 124u;
-        if (!batt) txmax += 28u;
-        ctx.xmax = txmax;
-        ui_cv_text_fg(&ctx, 4, 3, title);
-        ctx.xmax = 160;
-
-        draw_tft160_body(&ctx, node, is_comp, page, ota_state, unread);
-#endif
-    } else if (mode == 4u) {
-#if UI_HAS_PAPER250
-        /* Wide E-Paper 250x122 header (compact 22px chrome, 2px black strokes) */
-        i32 W = 250;
-        ui_cv_hline(&ctx, 0, W, 19, ctx.fg);
-        ui_cv_hline(&ctx, 0, W, 20, ctx.fg);
-
-        i32 bx0 = (page < UI_PAGE_OTA_STATUS) ? (i32)mc_udiv32(page * (u32)W, pcnt) : 0;
-        i32 bx1 = (page < UI_PAGE_OTA_STATUS) ? (i32)mc_udiv32((page + 1u) * (u32)W, pcnt) : W;
-        ui_cv_hline(&ctx, bx0, bx1, 21, ctx.acc);
-        ui_cv_hline(&ctx, bx0, bx1, 22, ctx.acc);
-
-        i32 right_end = W - P250_M;
-        if (batt) {
-            ui_fmt_volts(vbuf, batt, 0);
-            ctx.scale = 2;
-            ui_cv_right_col(&ctx, right_end, 3, vbuf, ctx.fg);
-            right_end -= (i32)ui_cv_utf8_width(vbuf, 2u) + 6;
-            ctx.scale = 1;
-        }
-        if (is_comp && page < UI_PAGE_OTA_STATUS && ui_ble_icon_visible()) {
-            ui_cv_icon_ble(&ctx, right_end - 14, 2, 1);
-            right_end -= 18;
-        }
-        const char *title = ui_resolve_title(node, is_comp, page);
-        ctx.xmax = (u16)(right_end > P250_M ? right_end : P250_M);
-        ctx.scale = 2;
-        ui_cv_text_fg(&ctx, P250_M, 3, title);
-        ctx.scale = 1;
-        ctx.xmax = (u16)W;
-
-        draw_paper250_body(&ctx, node, is_comp, page, ota_state, unread);
-#endif
     } else {
-#if UI_HAS_LARGE
-        /* Large surfaces (240x135 TFT, 200x200 EPD) header */
-        i32 W = (i32)ctx.w;
-        if (mode == 2u) ui_cv_fill_rect(&ctx, 0, 0, W, 22, COL_TFT_HDR);
-        u32 dcol = (mode == 2u) ? COL_TFT_CARDBD : ctx.fg;
-        ui_cv_hline(&ctx, 0, W, 22, dcol);
-        ui_cv_hline(&ctx, 0, W, 23, dcol);
-
-        i32 bx0 = (page < UI_PAGE_OTA_STATUS) ? (i32)mc_udiv32(page * (u32)W, pcnt) : 0;
-        i32 bx1 = (page < UI_PAGE_OTA_STATUS) ? (i32)mc_udiv32((page + 1u) * (u32)W, pcnt) : W;
-        ui_cv_hline(&ctx, bx0, bx1, 24, ctx.acc);
-        ui_cv_hline(&ctx, bx0, bx1, 25, ctx.acc);
-
-        if (batt) {
-            ui_fmt_volts(vbuf, batt, 0);
-            ctx.scale = 2;
-            ui_cv_right_col(&ctx, W - 6, 4, vbuf, ctx.fg);
-            ctx.scale = 1;
-        }
-        if (is_comp && page < UI_PAGE_OTA_STATUS && ui_ble_icon_visible()) {
-            ui_cv_icon_ble(&ctx, batt ? (W - 78) : (W - 20), 3, 1);
-        }
-        const char *title = ui_resolve_title(node, is_comp, page);
-        i32 txmax = (is_comp && page < UI_PAGE_OTA_STATUS) ? (W - 82) : (W - 64);
-        if (!batt) txmax += 58;
-        ctx.xmax = (u16)txmax;
-        ctx.scale = 2;
-        ui_cv_text_fg(&ctx, 6, 4, title);
-        ctx.scale = 1;
-        ctx.xmax = (u16)W;
-
-        draw_large_body(&ctx, node, is_comp, page, ota_state, unread);
-#endif
+        ctx.fg = 1u; ctx.bg = 0u; ctx.acc = 1u; ctx.dim = 1u; ctx.cardbg = 0u; ctx.cardbd = 1u;
     }
+
+    UiFlow fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.cv = &ctx;
+    fl.m  = m;
+    fl_draw_header(&fl, node, is_comp, page, pcnt);
+    draw_unified_body(&fl, node, is_comp, page, ota_state, unread);
 
     s_ui_render_ro = 0u;
-    return 1;
+    return 1u;
 }
 
 u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
@@ -2461,8 +2015,6 @@ u32 mc_ui_remote_render_band(const NodeState *node, u32 mode, u32 band_y0, u32 b
     if (!nd || !buf) return 0u;
     if (!ui_surface_supported((u8)mode)) return 0u;
 
-    /* Copy live UiState onto stack and render read-only so remote snapshots
-     * NEVER mutate page, sleep timer, history index, or unread/seen counters. */
     McUiState snap_st;
     if (g_ui_last_st) {
         memcpy(&snap_st, g_ui_last_st, sizeof(snap_st));
@@ -2481,7 +2033,7 @@ void mc_ui_remote_ctl_action(const NodeState *node, u32 action, u32 arg) {
     u32 is_comp = (nd && nd->role == MC_ADV_TYPE_CHAT) ? 1u : 0u;
     u32 pcnt = ui_effective_page_count((const McUiState *)ui, nd, is_comp);
 
-    if (action == 3u) { /* clear OTA error/overlay or catch-up overlay */
+    if (action == 3u) {
         u32 *os32 = (u32 *)mc_weak_ptr((void *)&g_ui_ota_state);
         u32 *er32 = (u32 *)mc_weak_ptr((void *)&g_ui_ota_err);
         u32 *dc32 = (u32 *)mc_weak_ptr((void *)&g_ui_ota_decision);
@@ -2493,18 +2045,17 @@ void mc_ui_remote_ctl_action(const NodeState *node, u32 action, u32 arg) {
     }
     if (ui) {
         u32 timeout = ui_get_timeout(ui);
-        if (action == 1u) { /* next page */
+        if (action == 1u) {
             u8 p = (u8)(ui_get_page(ui) + 1u);
             if (p >= pcnt) p = 0u;
             ui_set_page(ui, p);
-        } else if (action == 2u) { /* prev page */
+        } else if (action == 2u) {
             u8 cur = ui_get_page(ui);
             u8 p = (u8)((cur == 0u) ? (pcnt - 1u) : (cur - 1u));
             ui_set_page(ui, p);
-        } else if (action == 4u && arg < pcnt) { /* set page */
+        } else if (action == 4u && arg < pcnt) {
             ui_set_page(ui, (u8)arg);
         }
-        /* Wake display so physical screen reflects remote action */
         ui_set_manoff(ui, 0u);
         ui_set_waking(ui, 0u);
         ui_set_lit(ui, ui_arm_deadline(now_ms, timeout));

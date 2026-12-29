@@ -44,6 +44,7 @@ MODES = [
     {"id": 2, "slug": "tft_240x135", "title": "Colour IPS TFT 240×135 RGB565 (Heltec T114)", "w": 240, "h": 135, "stride": 480, "buf_bytes": 64800, "scale": 3, "sheet_scale": 2, "sheet_cols": 4},
     {"id": 3, "slug": "epd_200x200", "title": "Square E-Paper 200×200 (LilyGO T-Echo)", "w": 200, "h": 200, "stride": 25, "buf_bytes": 5000, "scale": 3, "sheet_scale": 2, "sheet_cols": 5},
     {"id": 4, "slug": "epd_250x122", "title": "Wide E-Paper 250×122 (Heltec Wireless Paper / MeshPocket)", "w": 250, "h": 122, "stride": 32, "buf_bytes": 3904, "scale": 3, "sheet_scale": 2, "sheet_cols": 4},
+    {"id": 5, "slug": "tft_320x240", "title": "Colour IPS TFT 320×240 RGB565 (M5Stack E22)", "w": 320, "h": 240, "stride": 640, "buf_bytes": 153600, "scale": 2, "sheet_scale": 1, "sheet_cols": 4},
 ]
 
 # Scenario IDs populated into real `.bss` RAM before calling `mc_ui_render_surface`
@@ -356,7 +357,7 @@ g_ui_msg_seen:        .space 12
 g_ui_spool_info:      .space 24
 g_ui_catchup_info:    .space 32
 h_ui:                 .space 64
-h_fb:                 .space 65536
+h_fb:                 .space 163840
 """
 
 
@@ -681,7 +682,7 @@ def decode_epaper(buf: bytes, w: int, h: int, stride: int,
 def decode_mode_frame(m: dict, chunk: bytes) -> Image.Image:
     if m["id"] == 0:
         return decode_oled_128x64(chunk)
-    if m["id"] in (1, 2):
+    if m["id"] in (1, 2, 5):
         return decode_rgb565_be(chunk, m["w"], m["h"])
     return decode_epaper(chunk, m["w"], m["h"], m["stride"])
 
@@ -889,7 +890,7 @@ def build_class_sheet(
         return sheet
 
     col_step = (W - margin_x * 2 - (sw + 4)) // (cols - 1)
-    bezel_base = (68, 90, 124) if m["id"] <= 2 else (112, 120, 124)
+    bezel_base = (68, 90, 124) if m["id"] in (0, 1, 2, 5) else (112, 120, 124)
 
     sections = [
         ("КОМПАНЬОН  (все 7 вкладок карусели вкл. OTA + живой приём OTA)", (0, 229, 255), COMP_SCREENS),

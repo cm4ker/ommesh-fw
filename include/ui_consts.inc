@@ -59,7 +59,14 @@
 .equ CV_CARDBG,              24
 .equ CV_CARDBD,              26
 .equ CV_XMAX,                28
-.equ CV_PAD,                 30
+.equ CV_FONT,                30
+.equ CV_FLAGS,               31
+
+.equ UI_FONT_5X7,            0
+.equ UI_FONT_8X11,           1
+.equ CV_F_RGB565,            1
+.equ CV_F_EPD,               2
+.equ CV_F_TRUNC,             4
 
 /* --- TFT RGB565 Palette --- */
 .equ COL_TFT_BG,             0x0862

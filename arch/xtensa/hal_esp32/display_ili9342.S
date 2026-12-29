@@ -9,9 +9,9 @@
  *   BL  = BDESC_DISP_BL  (GPIO32, active HIGH)
  *
  * Uses official M5Stack ILI9342C landscape initialization (0xC8 unlock,
- * MADCTL=0x08 BGR native 320x240) and streams our Russian Color TFT UI
- * surface (mode=2, 240x135 RGB565) centered at (X=40..279, Y=52..186) using
- * a 480-byte scanline buffer (zero 150 KB framebuffer RAM!).
+ * MADCTL=0x08 BGR native 320x240) and streams our adaptive Color TFT UI
+ * surface (mode=5, native 320x240 RGB565) full-screen using a 640-byte
+ * scanline buffer (zero 150 KB framebuffer RAM!).
  *
  * Shared-bus safety: esp32_vspi_tx_buf() guarantees SX1262 NSS (GPIO26) is HIGH
  * before driving VSPI, and TFT CS is deasserted HIGH after every command/frame.
@@ -45,12 +45,6 @@
     .byte 0x00, 0x00, 0x01, 0x3F
 .Lili_full_raset:
     .byte 0x00, 0x00, 0x00, 0xEF
-
-/* Centered 240x135 UI window (X=40..279, Y=52..186) */
-.Lili_ui_caset:
-    .byte 0x00, 0x28, 0x01, 0x17
-.Lili_ui_raset:
-    .byte 0x00, 0x34, 0x00, 0xBA
 
     .bss
     .align 4
@@ -259,8 +253,8 @@ hal_display_init:
 
 /* ----------------------------------------------------------------------------
  * void hal_display_blit_1bit(const u8 *fb)
- *   NULL -> hal_display_off(). Non-NULL -> renders 135 RGB565 scanlines via
- *   mc_ui_render_last_band(mode=2, y, 1, g_ili_line_buf) into centered window.
+ *   NULL -> hal_display_off(). Non-NULL -> renders 240 RGB565 scanlines via
+ *   mc_ui_render_last_band(mode=5, y, 1, g_ili_line_buf) full-screen 320x240.
  * ---------------------------------------------------------------------------- */
     .section .text.hal_display_blit_1bit, "ax", @progbits
     .align 4
@@ -299,17 +293,17 @@ hal_display_blit_1bit:
     movi    a8, mc_ui_render_last_band
     beqz    a8, .Ldb_done
 
-    /* Set centered 240x135 window (X=40..279, Y=52..186) */
+    /* Set full native 320x240 window (X=0..319, Y=0..239) */
     movi    a10, 0x2A
-    movi    a11, .Lili_ui_caset
+    movi    a11, .Lili_full_caset
     movi    a12, 4
     call8   _ili_cmd
     movi    a10, 0x2B
-    movi    a11, .Lili_ui_raset
+    movi    a11, .Lili_full_raset
     movi    a12, 4
     call8   _ili_cmd
 
-    /* Start RAMWR (0x2C), then stream 135 scanlines x 480 B */
+    /* Start RAMWR (0x2C), then stream 240 scanlines x 640 B */
     movi    a5, g_board_desc
     l8ui    a6, a5, BDESC_DISP_CS
     l8ui    a7, a5, BDESC_DISP_DC
@@ -330,11 +324,11 @@ hal_display_blit_1bit:
     movi    a11, 1
     call8   hal_gpio_write
 
-    movi    a4, 0                   /* y = 0..134 */
+    movi    a4, 0                   /* y = 0..239 */
 .Ldb_row:
-    movi    a8, 135
+    movi    a8, 240
     bgeu    a4, a8, .Ldb_end_frame
-    movi    a10, 2                  /* mode = 2 (240x135 RGB565) */
+    movi    a10, 5                  /* mode = 5 (native 320x240 RGB565) */
     mov     a11, a4                 /* band_y0 */
     movi    a12, 1                  /* band_h = 1 scanline */
     movi    a13, g_ili_line_buf
@@ -342,7 +336,7 @@ hal_display_blit_1bit:
     callx8  a8
 
     movi    a10, g_ili_line_buf
-    movi    a11, 480                /* 240 * 2 bytes */
+    movi    a11, 640                /* 320 * 2 bytes */
     call8   esp32_vspi_tx_buf
     addi    a4, a4, 1
     j       .Ldb_row

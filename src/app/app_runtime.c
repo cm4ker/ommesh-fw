@@ -71,6 +71,7 @@ u8            g_ui_fb[1024] __attribute__((aligned(4)));
 static u32    s_last_ui_ms;
 static u8     s_applied_screen_mode;
 static u32    s_ble_pin_ui_prev;
+static u8     s_ui_dirty_pending;
 #endif
 #if MC_HAS_SW_BLE
 BleHost       g_ble_host __attribute__((aligned(4)));
@@ -137,7 +138,11 @@ void app_rt_refresh_ui(u32 now_ms) {
     (void)now_ms;
     (void)role_get_screen_mode(&dummy);
 #else
-    if (hal_display_poll() != 0u) return;
+    if (hal_display_poll() != 0u) {
+        s_ui_dirty_pending = 1u;
+        return;
+    }
+    s_ui_dirty_pending = 0u;
     u8 dirty = 0u;
     u8 sm = role_get_screen_mode(&dirty);
     if (dirty != 0u) {
@@ -645,7 +650,13 @@ void app_main(void) {
         u32 now_ms = hal_millis();
         g_node_state.uptime_ms = now_ms;
         u32 active_net = 0u;
-        (void)hal_display_poll();
+        u32 epd_busy = hal_display_poll();
+#if MC_HAS_DISPLAY
+        if (epd_busy == 0u && s_ui_dirty_pending != 0u) {
+            app_rt_refresh_ui(now_ms);
+            epd_busy = hal_display_poll();
+        }
+#endif
 #ifdef MC_ALERT_FEATURE
         if (!APP_IS_REPEATER) mc_alert_tick(now_ms);
 #endif
@@ -771,6 +782,15 @@ void app_main(void) {
         u32 arm_alert_hold = 0u;
         u32 busy = (g_frm_state != 0u) || (g_line_len != 0u) || (g_ui_ota_state != 0u)
                  || role_is_busy(now_ms, &arm_ms, &arm_alert_hold);
+#if MC_HAS_DISPLAY
+        if (s_ui_dirty_pending != 0u) {
+            epd_busy = hal_display_poll();
+            if (epd_busy == 0u) busy = 1u;
+        }
+        if (epd_busy != 0u && arm_ms > 25u) arm_ms = 25u;
+#else
+        (void)epd_busy;
+#endif
         PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
         if (ps && (i32)(now_ms - ps->awake_until_ms) < 0) busy = 1u;
         app_plat_idle_sleep(now_ms, ps_on, busy, active_net, g_app_ble_active,

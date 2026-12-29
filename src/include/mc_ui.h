@@ -58,7 +58,7 @@ u32  mc_ui_handle_intent(void *ui, u32 intent, u32 role, u32 now_ms);
 u32  mc_ui_render(void *ui, const NodeState *node, u32 now_ms, u8 *fb);
 u32  mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms, u8 *buf, u32 mode_and_band);
 
-/* Canvas rendering context */
+/* Canvas rendering context (32 bytes, matches CV_* in ui_consts.inc) */
 typedef struct {
     u8  *buf;
     u16  w;
@@ -75,8 +75,37 @@ typedef struct {
     u16  cardbg;
     u16  cardbd;
     u16  xmax;
-    u16  _pad;
+    u8   font;    /* UI_FONT_5X7 (0) or UI_FONT_8X11 (1) */
+    u8   flags;   /* CV_F_RGB565 | CV_F_EPD | CV_F_TRUNC */
 } CvCtx;
+_Static_assert(sizeof(CvCtx) == 32u, "CvCtx size");
+
+typedef struct {
+    u8 font;
+    u8 scale;
+} UiStyle;
+
+static inline u32 ui_style_cap_h(UiStyle st) {
+    u32 sc = st.scale ? (u32)st.scale : 1u;
+    return ((st.font == UI_FONT_8X11) ? 9u : 7u) * sc;
+}
+static inline u32 ui_style_cell_h(UiStyle st) {
+    u32 sc = st.scale ? (u32)st.scale : 1u;
+    return ((st.font == UI_FONT_8X11) ? 11u : 7u) * sc;
+}
+static inline u32 ui_style_line_step(UiStyle st) {
+    u32 sc = st.scale ? (u32)st.scale : 1u;
+    if (st.font == UI_FONT_8X11) return 13u * sc;
+    return (sc == 1u) ? 10u : ((sc == 2u) ? 18u : (9u * sc));
+}
+static inline void ui_cv_set_style(CvCtx *ctx, UiStyle st) {
+    ctx->font  = st.font;
+    ctx->scale = st.scale ? st.scale : 1u;
+}
+static inline UiStyle ui_cv_get_style(const CvCtx *ctx) {
+    UiStyle st = { ctx->font, ctx->scale ? ctx->scale : 1u };
+    return st;
+}
 
 /* Fonts & Icon Glyphs (defined in ui_resources.c) */
 extern const u8 k_ui_glyph_flame_5x7[5];
@@ -86,6 +115,13 @@ extern const u8 k_ui_glyph_ellipsis_5x7[5];
 extern const u8 k_ui_font_ascii_5x7[95 * 5];
 extern const u8 k_ui_font_cyr_5x7[33 * 5];
 extern const u8 k_ui_font_cyr_lo_5x7[33 * 5];
+extern const u8 k_ui_glyph_flame_8x11[11];
+extern const u8 k_ui_glyph_middot_8x11[11];
+extern const u8 k_ui_glyph_ellipsis_8x11[11];
+extern const u8 k_ui_glyph_emdash_8x11[11];
+extern const u8 k_ui_font_ascii_8x11[95 * 11];
+extern const u8 k_ui_font_cyr_8x11[33 * 11];
+extern const u8 k_ui_font_cyr_lo_8x11[33 * 11];
 extern const char * const k_ui_comp_titles[UI_COMP_PAGES];
 extern const char * const k_ui_rptr_titles[UI_RPTR_MAX_PAGES];
 
@@ -169,8 +205,10 @@ void ui_cv_fill_rect(CvCtx *ctx, i32 x, i32 y, i32 w, i32 h, u32 col);
 void ui_cv_round_fill(CvCtx *ctx, i32 x, i32 y, i32 w, i32 h, u32 col);
 void ui_cv_stroke_round(CvCtx *ctx, i32 x, i32 y, i32 w, i32 h, u32 col);
 u32  ui_cv_utf8_width(const char *s, u32 scale);
+u32  ui_cv_utf8_width_st(const char *s, UiStyle st);
 void ui_cv_draw_glyph(CvCtx *ctx, i32 x, i32 y, const u8 *glyph5, u32 col);
 i32  ui_cv_text_col(CvCtx *ctx, i32 x, i32 y, const char *s, u32 col);
+i32  ui_cv_text_col_trunc(CvCtx *ctx, i32 x, i32 y, const char *s, u32 col);
 i32  ui_cv_text_fg(CvCtx *ctx, i32 x, i32 y, const char *s);
 void ui_cv_right_col(CvCtx *ctx, i32 x_right, i32 y, const char *s, u32 col);
 void ui_cv_center_col(CvCtx *ctx, i32 cx, i32 y, const char *s, u32 col);
@@ -179,6 +217,7 @@ u32  ui_cv_draw_wrapped(CvCtx *ctx, i32 x, i32 y, i32 max_w, u32 line_step, u32 
 u32  ui_cv_draw_wrapped_ex(CvCtx *ctx, i32 x, i32 y, i32 max_w, u32 line_step, u32 max_lines, const char *text, u32 add_ellipsis);
 u32  ui_cv_draw_wrapped_page(CvCtx *ctx, i32 x, i32 y, i32 max_w, u32 line_step, u32 max_lines, const char *text, u32 add_ellipsis, const char **out_next);
 u32  ui_cv_fits_wrapped(const char *text, i32 max_w, u32 scale, u32 max_lines);
+u32  ui_cv_fits_wrapped_st(const char *text, i32 max_w, UiStyle st, u32 max_lines);
 
 /* Widgets (ui_canvas.c) */
 void ui_cv_icon_ble(CvCtx *ctx, i32 x, i32 y, u32 big);
@@ -206,6 +245,7 @@ u32   ui_get_msg(u32 age_idx, const char **out_from, const char **out_text, u32 
 void  mc_ui_msg_next(void);
 u32   ui_collect_neighbors(const NodeState *node, u8 *out_idx, u32 max_out);
 void  ui_fmt_nbr_entry(const NodeState *node, u32 idx, char *buf_l, char *buf_r, u32 wide);
+void  ui_fmt_nbr_entry_ex(const NodeState *node, u32 idx, u32 is_comp, u32 with_age, char *buf_l, char *buf_r);
 void  ui_fmt_nbr_entry_paper(const NodeState *node, u32 idx, u32 is_comp, char *buf_l, char *buf_r);
 char *ui_fmt_nbr_count_ru(char *p, u32 n);
 char *ui_fmt_noise(char *p, u32 with_unit);
