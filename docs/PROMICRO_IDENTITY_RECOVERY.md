@@ -1,10 +1,9 @@
 # Pro Micro Companion identity recovery
 
-This applies only to physical nRF52840 Pro Micro Companion boots. The old
-meshcore-rs v0.8.7-dev.6-r90 Companion identity pair (0x7B000 / 0x7C000)
-is read-only. The ordinary current pair is 0x8F000 / 0x90000; the former
-0x9C000 / 0x9D000 pair still loads. A stale ASM log shared by Companion
-and Repeater is not a trusted key source.
+This applies only to physical nRF52840 Pro Micro Companion boots. The legacy
+Companion identity pair (0x7B000 / 0x7C000) is read-only. The ordinary current
+pair is 0x8F000 / 0x90000; the former 0x9C000 / 0x9D000 pair still loads. A
+stale ASM log shared by Companion and Repeater is not a trusted key source.
 
 When no identity can be selected safely, this build stays in USB recovery
 instead of starting LoRa or BLE. Open a normal USB CDC serial terminal and

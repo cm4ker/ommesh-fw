@@ -21,7 +21,7 @@ This repository (`meshcore_asm` / `ommesh-fw`) is a **bare-metal hybrid Freestan
    python tools/symbol_index.py --largest 20                      # largest functions to watch/decompose
    python tools/symbol_index.py --write-doc                       # regenerate docs/SYMBOL_MAP.md after moving/adding symbols
    ```
-3. **Static references**: `docs/CLI_COMMANDS.md` (authoritative CLI catalog), `docs/SYMBOL_MAP.md` (cross-ISA symbol map), `docs/OTA_MIGRATION_PLAN.md`, `docs/ABI_SPEC.md`, and `docs/PHASE2_MESHCORE_RS_SPEC.md`.
+3. **Static references**: `docs/CLI_COMMANDS.md` (authoritative CLI catalog), `docs/SYMBOL_MAP.md` (cross-ISA symbol map), `docs/OTA_MIGRATION_PLAN.md`, `docs/ABI_SPEC.md`, and `docs/PHASE2_SUBSYSTEM_SPEC.md`.
 
 ---
 

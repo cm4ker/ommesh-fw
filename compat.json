@@ -18,12 +18,9 @@
           "pr": 4014,
           "summary": "Read-only пароль и сохранённый ACL, телеметрия по подписке (репитеры и сенсоры), периодический GPS и GpsGuard, RTC guard, advert.loc, adc.multiplier, ble.name, дробный tz.offset, Scope 0 и фильтрация LoRa без CRC"
         },
-        "meshcore_rs": {
-          "repo": "cm4ker/meshcore-rs",
-          "commit": "50e1f91bb420852ea1826f1fa8bd5ff79feb88de",
-          "short": "50e1f91",
+        "ommesh_mcep": {
+          "version": 4,
           "date": "2026-12-04",
-          "pr": 68,
           "summary": "Хранилище MCRS/MCLG, MCEP v4, потоковая дельта-OTA (bsdiff40 + zlib + MCIP), TimeServe, BLE LESC, звуковые и световые оповещения компаньона, офлайн-архив MCSP v2.3 (Spooler), защита АКБ (batt.cutoff/resume/sleep), температура МК в CayenneLPP"
         }
       }

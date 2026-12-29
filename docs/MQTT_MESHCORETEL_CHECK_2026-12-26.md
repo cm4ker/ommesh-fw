@@ -15,7 +15,7 @@
 | Прошивка | Наблюдатели | Записи | Из них FLOOD | С непустым `hash` | С `propagation_id` |
 |---|---:|---:|---:|---:|---:|
 | ommesh-fw D354/D355 | 4 | 400 | 194 | 0 | 0 |
-| RS и VBart | 3 | 300 | 134 | 300 | 300 |
+| Другие наблюдатели | 3 | 300 | 134 | 300 | 300 |
 
 У одного наблюдателя D355 в [Ommesh](https://nw.ommesh.ru/oms) нашлись пять приёмов и одна передача
 [FLOOD-пакета `1BE3C80FB8E31EAE`](https://meshcoretel.ru/ru/OMS/packets/propagations/1BE3C80FB8E31EAE/402880079).

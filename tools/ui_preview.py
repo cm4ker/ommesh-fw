@@ -34,7 +34,6 @@ import toolchain  # noqa: E402
 BUILD_DIR = ROOT / "build" / "ui_preview"
 FRAMES_DIR = BUILD_DIR / "frames"
 BEFORE_DIR = BUILD_DIR / "before"
-REF_RS_DIR = BUILD_DIR / "ref_rs"
 DOCS_IMG_DIR = ROOT / "docs" / "images"
 
 UNIFORM_CANVAS = (2240, 1440)
@@ -998,28 +997,15 @@ def build_ota_and_messages_sheet(
     return sheet
 
 
-def crop_ref_rs_tile(sheet_name: str, col: int, row: int, w: int, h: int, scale: int) -> Image.Image | None:
-    p = REF_RS_DIR / sheet_name
-    if not p.exists():
-        return None
-    ref = Image.open(p).convert("RGB")
-    gap = 12
-    label_h = 14
-    sw, sh = w * scale, h * scale
-    x0 = gap + col * (sw + gap)
-    y0 = gap + row * (sh + label_h + gap)
-    return ref.crop((x0, y0, x0 + sw, y0 + sh)).resize((w, h), Image.Resampling.NEAREST)
-
-
 def build_evolution_collage_oled(
     rendered: dict[tuple[str, str], Image.Image],
-    canvas_size: tuple[int, int] = UNIFORM_CANVAS,
+    canvas_size: tuple[int, int] = (2240, 980),
 ) -> Image.Image:
     W, H = canvas_size
     sheet = Image.new("RGB", (W, H), (11, 15, 23))
     draw_header_banner(
         sheet,
-        "Эволюция OLED 128×64  ·  До  →  Эталон meshcore-rs  →  Чистый meshcore_asm (0 моков + OTA)",
+        "Эволюция OLED 128×64  ·  До (ранний прототип)  →  Актуальный ommesh-fw (0 моков + OTA)",
         "3× целочисленный nearest-neighbor (384×192 px на экран)",
     )
     draw = ImageDraw.Draw(sheet)
@@ -1027,11 +1013,11 @@ def build_evolution_collage_oled(
     f_lbl = load_ui_font(16, bold=False)
 
     cols_spec = [
-        ("Компаньон · Дом",    "oled_comp_0_home_1x.png",    (0, 0),  "comp_0_home"),
-        ("Сообщения (пусто)",  "oled_comp_1_msg_1x.png",     (1, 0),  "comp_1_msg_empty"),
-        ("Сообщения (чат)",    "oled_comp_1_msg_1x.png",     (1, 0),  "comp_1_msg"),
-        ("Запрос OTA",         "oled_rptr_0_home_1x.png",    (2, 15), "rptr_5_ota_req"),
-        ("Приём OTA (83%)",    "oled_rptr_2_traffic_1x.png", (2, 15), "comp_6_ota"),
+        ("Компаньон · Дом",    "oled_comp_0_home_1x.png",    "comp_0_home"),
+        ("Сообщения (пусто)",  "oled_comp_1_msg_1x.png",     "comp_1_msg_empty"),
+        ("Сообщения (чат)",    "oled_comp_1_msg_1x.png",     "comp_1_msg"),
+        ("Запрос OTA",         "oled_rptr_0_home_1x.png",    "rptr_5_ota_req"),
+        ("Приём OTA (83%)",    "oled_rptr_2_traffic_1x.png", "comp_6_ota"),
     ]
 
     sw, sh = 128 * 3, 64 * 3
@@ -1039,24 +1025,21 @@ def build_evolution_collage_oled(
     col_step = (W - margin_x * 2 - (sw + 4)) // (len(cols_spec) - 1)
 
     row_defs = [
-        ("1. БЫЛО (старый meshcore_asm: зашитые моки сообщений, капслок, нет диалога OTA)", (255, 112, 96)),
-        ("2. ЭТАЛОН (meshcore-rs firmware/ui mono_128x64.rs)", (140, 180, 255)),
-        ("3. СТАЛО (meshcore_asm ARM/RV32/Xtensa: 0% моков, реальное кольцо сообщений, запрос и прогресс OTA)", (0, 230, 160)),
+        ("1. БЫЛО (ранний прототип: зашитые моки сообщений, капслок, нет диалога OTA)", (255, 112, 96)),
+        ("2. СТАЛО (ommesh-fw ARM/RV32/Xtensa: 0% моков, живое кольцо сообщений, запрос и прогресс OTA)", (0, 230, 160)),
     ]
 
     for r_i, (r_title, r_col) in enumerate(row_defs):
-        ry = 110 + r_i * 428
+        ry = 120 + r_i * 420
         draw.rounded_rectangle([margin_x, ry, margin_x + 12, ry + 24], radius=3, fill=r_col)
         draw.text((margin_x + 22, ry - 1), r_title, font=f_row, fill=(230, 238, 248))
 
-        for c_i, (col_lbl, before_fn, rs_coord, new_slug) in enumerate(cols_spec):
+        for c_i, (col_lbl, before_fn, new_slug) in enumerate(cols_spec):
             cx = margin_x + c_i * col_step
-            cy = ry + 38
+            cy = ry + 42
             if r_i == 0:
                 bp = BEFORE_DIR / before_fn
                 im1 = Image.open(bp).convert("RGB") if bp.exists() else rendered[("oled_128x64", new_slug)]
-            elif r_i == 1:
-                im1 = crop_ref_rs_tile("Mono128x64.png", rs_coord[0], rs_coord[1], 128, 64, 2) or rendered[("oled_128x64", new_slug)]
             else:
                 im1 = rendered[("oled_128x64", new_slug)]
 
@@ -1069,13 +1052,13 @@ def build_evolution_collage_oled(
 
 def build_evolution_collage_tft(
     rendered: dict[tuple[str, str], Image.Image],
-    canvas_size: tuple[int, int] = UNIFORM_CANVAS,
+    canvas_size: tuple[int, int] = (2240, 1020),
 ) -> Image.Image:
     W, H = canvas_size
     sheet = Image.new("RGB", (W, H), (11, 15, 23))
     draw_header_banner(
         sheet,
-        "Эволюция IPS TFT  ·  До (1-бит окно)  →  Эталон meshcore-rs  →  16-бит RGB565 без моков + OTA",
+        "Эволюция IPS TFT  ·  До (1-бит окно)  →  16-бит RGB565 ommesh-fw без моков + OTA",
         "2× / 3× nearest-neighbor без размытия (480 px ширина тайла)",
     )
     draw = ImageDraw.Draw(sheet)
@@ -1083,34 +1066,30 @@ def build_evolution_collage_tft(
     f_lbl = load_ui_font(16, bold=False)
 
     cols4 = [
-        ("Сообщения (пусто)",       "t096_comp_1_msg_1x.png",  (1, 0),  "comp_1_msg_empty"),
-        ("Сообщения (2 в списке)",  "t096_comp_1_msg_1x.png",  (1, 0),  "comp_1_msg"),
-        ("Запрос OTA (модал)",      "t096_comp_5_adv_1x.png",  (2, 15), "rptr_5_ota_req"),
-        ("Приём OTA (83%)",         "t096_comp_5_adv_1x.png",  (2, 15), "comp_6_ota"),
+        ("Сообщения (пусто)",       "t096_comp_1_msg_1x.png",  "comp_1_msg_empty"),
+        ("Сообщения (2 в списке)",  "t096_comp_1_msg_1x.png",  "comp_1_msg"),
+        ("Запрос OTA (модал)",      "t096_comp_5_adv_1x.png",  "rptr_5_ota_req"),
+        ("Приём OTA (83%)",         "t096_comp_5_adv_1x.png",  "comp_6_ota"),
     ]
     margin_x = 36
     col_step4 = (W - margin_x * 2 - 484) // 3
 
     rows_info = [
-        ("1. БЫЛО в meshcore_asm (монохромное окно 128×64 с моками на цветном TFT Heltec T096)", (255, 112, 96), 98),
-        ("2. ЭТАЛОН meshcore-rs (tft_240x135.rs, 240×135 @ 2×)", (140, 180, 255), 506),
-        ("3. СТАЛО в meshcore_asm (16-бит RGB565 ST7789 240×135 @ 2×: живой список чата и экраны OTA)", (0, 230, 118), 948),
+        ("1. БЫЛО (монохромное окно 128×64 с моками на цветном TFT Heltec T096)", (255, 112, 96), 116),
+        ("2. СТАЛО в ommesh-fw (16-бит RGB565 ST7789 240×135 @ 2×: живой список чата и экраны OTA)", (0, 230, 118), 530),
     ]
 
     for r_i, (r_title, r_col, ry) in enumerate(rows_info):
         draw.rounded_rectangle([margin_x, ry, margin_x + 12, ry + 24], radius=3, fill=r_col)
         draw.text((margin_x + 22, ry - 1), r_title, font=f_row, fill=(230, 238, 248))
 
-        for c_i, (col_lbl, before_fn, rs_c, slug) in enumerate(cols4):
+        for c_i, (col_lbl, before_fn, slug) in enumerate(cols4):
             cx = margin_x + c_i * col_step4
-            cy = ry + 36
+            cy = ry + 40
             if r_i == 0:
                 bp = BEFORE_DIR / before_fn
                 im1 = Image.open(bp).convert("RGB") if bp.exists() else rendered[("tft_160x80", slug)]
                 im_up = im1.resize((160 * 3, 80 * 3), Image.Resampling.NEAREST)
-            elif r_i == 1:
-                im1 = crop_ref_rs_tile("Tft240x135.png", rs_c[0], rs_c[1], 240, 135, 2) or rendered[("tft_240x135", slug)]
-                im_up = im1.resize((240 * 2, 135 * 2), Image.Resampling.NEAREST)
             else:
                 im1 = rendered[("tft_240x135", slug)]
                 im_up = im1.resize((240 * 2, 135 * 2), Image.Resampling.NEAREST)

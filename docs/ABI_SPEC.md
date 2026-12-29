@@ -6,14 +6,14 @@
 > Paths such as `arch/<isa>/{core,proto,ota,net}/*.S` no longer exist — see `AGENTS.md` / `README.md`.
 
 This repository (`ommesh-fw`) is a freestanding C + hand-written assembly firmware, wire-compatible
-with upstream `meshcore_rust` (MeshCore LoRa mesh firmware), covering **all 10 hardware boards**
+with the MeshCore LoRa mesh protocol, covering **all 12 hardware boards**
 across **3 CPU architectures**:
 
 | Architecture | Toolchain | QEMU User Runner (WSL2) | Boards |
 |---|---|---|---|
-| **ARM Cortex-M4F (Thumb-2)** | `C:\Program Files\LLVM\bin\clang.exe --target=thumbv7em-none-eabihf -mcpu=cortex-m4 -mthumb` + `ld.lld` | `wsl -d Ubuntu -- qemu-arm-static` | `promicro`, `t-echo`, `t114`, `t096`, `mesh-pocket` (nRF52840 + SX1262) |
-| **RISC-V RV32IMAC** | `C:\Program Files\LLVM\bin\clang.exe --target=riscv32-unknown-none-elf -march=rv32imac -mabi=ilp32` + `ld.lld` | `wsl -d Ubuntu -- qemu-riscv32-static` | `xiao-c6` (ESP32-C6 + Semtech LR2021) |
-| **Xtensa LX7** | `C:\Users\cmake\.rustup\toolchains\esp\xtensa-esp-elf\bin\xtensa-esp32s3-elf-gcc.exe` + `xtensa-esp32s3-elf-ld.exe` | `wsl -d Ubuntu -- qemu-xtensa-static -cpu dc232b` | `heltec-v4`, `heltec-v3`, `heltec-paper`, `t3s3` (ESP32-S3 + SX1262) |
+| **ARM Cortex-M4F (Thumb-2)** | `clang --target=thumbv7em-none-eabihf -mcpu=cortex-m4 -mthumb` + `ld.lld` | `wsl -d Ubuntu -- qemu-arm-static` | `promicro`, `t-echo`, `t114`, `t096`, `mesh-pocket` (nRF52840 + SX1262) |
+| **RISC-V RV32IMAC** | `clang --target=riscv32-unknown-none-elf -march=rv32imac -mabi=ilp32` + `ld.lld` | `wsl -d Ubuntu -- qemu-riscv32-static` | `xiao-c6` (ESP32-C6 + Semtech LR2021) |
+| **Xtensa LX7 / LX6** | `xtensa-esp32s3-elf-gcc` / `xtensa-esp32-elf-gcc` + GNU `ld` | `wsl -d Ubuntu -- qemu-xtensa-static -cpu dc232b` | `heltec-v4`, `heltec-v4-r8`, `heltec-v3`, `heltec-paper`, `t3s3` (ESP32-S3), `m5stack-e22` (ESP32) |
 
 > **IMPORTANT Xtensa Compatibility Rule:**
 > `qemu-xtensa-static -cpu dc232b` supports full Windowed ABI (`entry`, `call8`, `retw.n`) and
@@ -70,7 +70,7 @@ All assembly functions across every architecture use the standard platform ABI:
 10. **`mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32)`**
     - Exact match to `meshcore::identity::LocalIdentity::from_seed`: `SHA-512(seed32) -> prv64`, clamp `prv64[0] &= 248; prv64[31] &= 63; prv64[31] |= 64`, `pub32 = [prv64[0..32]] * B`.
 11. **`mc_ed25519_derive_pub(const u8 *prv64, u8 *pub32)`**
-    - Re-derives `pub32` from expanded `prv64` (`[clamp(prv64[0..32])] * B`). Note `meshcore_rust` calls `mul_base_clamped(prv[..32])`, so clamping the scalar copy matches both pre-clamped and raw expanded keys!
+    - Re-derives `pub32` from expanded `prv64` (`[clamp(prv64[0..32])] * B`). Clamping the scalar copy matches both pre-clamped and raw expanded keys.
 12. **`mc_ed25519_sign(const u8 *prv64, const u8 *pub32, const u8 *msg, u32 msg_len, u8 *sig64)`**
     - Exact RFC 8032 / `orlp/ed25519` signing using expanded `prv64 = (scalar_a || prefix)`:
       - `r = SHA-512(prv64[32..64] || msg) mod L`
@@ -138,7 +138,7 @@ Exported radio functions:
 
 ---
 
-## 3. Target Boards Matrix (All 10 Devices from `meshcore_rust`)
+## 3. Target Boards Matrix (All 12 Supported Devices)
 
 | # | Board | Arch / MCU | Radio | Console / Display | Roles | Flash Layout |
 |---|---|---|---|---|---|---|
@@ -149,8 +149,10 @@ Exported radio functions:
 | 5 | `mesh-pocket` | ARM / nRF52840 | SX1262 | USB/UART + e-paper | `companion` | `0x26000` (UF2) |
 | 6 | `xiao-c6` | RV32 / ESP32-C6 | Semtech LR2021 | USB-Serial/JTAG | `repeater`, `companion` | ESP32-C6 app |
 | 7 | `heltec-v4` | Xtensa / ESP32-S3 | SX1262 + GC1109/KCT8103L FEM | USB-Serial/JTAG + SSD1306 OLED | `repeater`, `companion` | ESP32-S3 app |
-| 8 | `heltec-v3` | Xtensa / ESP32-S3 | SX1262 | UART0 (CP2102) + SSD1306 OLED | `repeater`, `companion` | ESP32-S3 app |
-| 9 | `heltec-paper` | Xtensa / ESP32-S3 | SX1262 | UART0 (CP2102) + SSD1682 e-paper | `repeater`, `companion` | ESP32-S3 app |
-| 10 | `t3s3` | Xtensa / ESP32-S3 | SX1262 | USB-Serial/JTAG + SSD1306 OLED | `repeater`, `companion` | ESP32-S3 app |
+| 8 | `heltec-v4-r8` | Xtensa / ESP32-S3R8 | SX1262 + KCT8103L FEM | USB-Serial/JTAG + SSD1306 OLED | `repeater`, `companion` | ESP32-S3 app |
+| 9 | `heltec-v3` | Xtensa / ESP32-S3 | SX1262 | UART0 (CP2102) + SSD1306 OLED | `repeater`, `companion` | ESP32-S3 app |
+| 10 | `heltec-paper` | Xtensa / ESP32-S3 | SX1262 | UART0 (CP2102) + SSD1682 e-paper | `repeater`, `companion` | ESP32-S3 app |
+| 11 | `t3s3` | Xtensa / ESP32-S3 | SX1262 | USB-Serial/JTAG + SSD1306 OLED | `repeater`, `companion` | ESP32-S3 app |
+| 12 | `m5stack-e22` | Xtensa / ESP32 | SX1262 + E22 FEM | UART0 + ILI9342C 320x240 TFT | `repeater`, `companion` | ESP32 app |
 
-Pinouts are copied directly from the upstream `meshcore_rust` firmware model definitions.
+Board pinouts are defined in `boards/<board>/board.S`.

@@ -17,7 +17,7 @@
 [![Silicon & RF Tested](https://img.shields.io/badge/Live_868_MHz_RF-Verified_on_Silicon-9b59b6?style=for-the-badge)](#-проверено-на-живом-железе-и-в-реальном-эфире)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
 
-*Freestanding C (`-ffreestanding -nostdlib`) + чистый ассемблер (`crypto`, `HAL`, 2.4 ГГц радио) • 3 архитектуры • Zero-Blob Wi-Fi/BLE • в **2–9 раз компактнее** аналогов на Rust/C++*
+*Freestanding C (`-ffreestanding -nostdlib`) + чистый ассемблер (`crypto`, `HAL`, 2.4 ГГц радио) • 3 архитектуры • 12 плат • Zero-Blob Wi-Fi/BLE • в **2–5.4 раза компактнее** MeshCore C++ (Stock SDK)*
 
 </div>
 
@@ -25,17 +25,17 @@
 
 ## ✨ Зачем и что это такое?
 
-**ommesh-fw** — это бескомпромиссная bare-metal прошивка для экосистемы [Ommesh](https://ommesh.ru) (совместимая по радиоэфиру, флеш-разделам `MCRS`/`MCLG` и USB/BLE-протоколу с сетью MeshCore и [meshcore-rs](https://github.com/cm4ker/meshcore-rs)), построенная **без SDK, RTOS, стандартной библиотеки C и бинарных радио-блобов ESP-IDF**:
+**ommesh-fw** — это бескомпромиссная bare-metal прошивка для экосистемы [Ommesh](https://ommesh.ru), полностью совместимая по радиоэфиру, отказоустойчивому хранилищу настроек (`MCRS`/`MCLG`) и USB/BLE-протоколу с сетью [MeshCore](https://github.com/meshcore-dev/MeshCore) и расширениями **MCEP v4**, построенная **без SDK, RTOS, стандартной библиотеки C и бинарных радио-блобов ESP-IDF**:
 
 - **Гибрид лучшего из двух миров — Freestanding C + ручной ассемблер:**
-  - Вся **криптография** (`SHA-256/512`, `AES-128`, `Ed25519`/`X25519`, константный по времени `NIST P-256`), **стартап**, прямое управление регистрами периферии (`USBD`, `SPIM` EasyDMA, `TWIM`, `SAADC`/eFuse `ADC`, `TSENS`/`TEMP`, `NVMC`, `QSPI`, `RNG`, `RTC`, `WDT`, `SSD1306`, `ST7735`, `ST7789`, `SSD1680/1681/1682`), `SoftDevice S140`, бесблобовые контроллеры **Wi-Fi WMAC DMA** и **BLE 5.0/5.3 Mask ROM LL**, а также автономные OTA-установщики написаны вручную на **чистом ассемблере** под каждую из трёх архитектур.
+  - Вся **криптография** (`SHA-256/512`, `AES-128`, `Ed25519`/`X25519`, константный по времени `NIST P-256`), **стартап**, прямое управление регистрами периферии (`USBD`, `SPIM` EasyDMA, `TWIM`, `SAADC`/eFuse `ADC`, `TSENS`/`TEMP`, `NVMC`, `QSPI`, `RNG`, `RTC`, `WDT`, `SSD1306`, `ST7735`, `ST7789`, `ILI9342C`, `SSD1680/1681/1682`), `SoftDevice S140`, бесблобовые контроллеры **Wi-Fi WMAC DMA** и **BLE 5.0/5.3 Mask ROM LL**, а также автономные OTA-установщики написаны вручную на **чистом ассемблере** под каждую из трёх архитектур.
   - Вся общая логика протокола, сетевой стек `802.11`/`WPA2`/`TCP/IP`/`MQTT`, хост-стек `BLE LESC`, потоковая дельта-OTA, хранилище `MCRS`/`MCLG`, драйверы радио (`SX1262`/`LR2021`) и 9 I2C-сенсоров, русский UI и приложения вынесены в **единую кросс-архитектурную кодовую базу на freestanding C** (`-ffreestanding -nostdlib -fno-builtin -Oz/-Os`) без `libc`, `malloc` и кучи — только статические таблицы фиксированного размера в SRAM.
-- **В 2.2–8.9 раз компактнее аналогов на Rust/C++ (и на 60% меньше кода, чем тройной ассемблер):** отказ от тройного дублирования бизнес-логики сократил исходники прошивки почти на **120 000 строк**, сохранив (а на ESP32-S3 и компаньонах nRF52840 / ESP32-C6 — даже дополнительно уменьшив) минимальный размер готовых бинарных образов.
-- **Бесшовный переход с `meshcore-rs` (по USB и напрямую по OTA):** при прошивке поверх `meshcore-rs` узел сам читает разделы `MCRS` (`Identity`, `Prefs`, `Channels`, `Clock`), `MCUI v2`, `MCRS-LNT` и журнал контактов `MCLG`, мгновенно выходя в эфир со старым ключом, именем, частотой и всеми каналами (подробный регламент миграции — в [`docs/OTA_MIGRATION_PLAN.md`](docs/OTA_MIGRATION_PLAN.md)).
+- **В 2.1–5.4 раза компактнее MeshCore C++ (Stock SDK) при полном наборе функций:** отсутствие тяжёлых SDK, RTOS и бинарных радио-блобов удерживает размер готовых прошивок в пределах **167–180 КБ** на nRF52840, **~211 КБ** на ESP32 и **299–321 КБ** на ESP32-C6 / ESP32-S3 (включая бесблобовый Wi-Fi, BLE 5.0, MQTT, Spooler и дельта-OTA), а автономные ASM-установщики занимают всего **2.2–2.6 КБ**.
+- **Сохранность профиля и бесшовное обновление (по USB, BLE, Wi-Fi и LoRa OTA):** узел хранит настройки и ключи в отказоустойчивых NOR-разделах (`MCRS` для `Identity`/`Prefs`/`Channels`/`Clock`, `MCUI v2`, `MCRS-LNT` и журнал контактов `MCLG`), поддерживает миграцию ключей из `LittleFS v1` (MeshCore C++) и при обновлении мгновенно выходит в эфир со старым ключом, именем, частотой и всеми каналами (подробный регламент обновлений — в [`docs/OTA_MIGRATION_PLAN.md`](docs/OTA_MIGRATION_PLAN.md)).
 - **Полный паритет консольного API и протокола ([`compat.json`](compat.json), [`docs/CLI_COMMANDS.md`](docs/CLI_COMMANDS.md), [fw.ommesh.ru/commands](https://fw.ommesh.ru/commands)):** перенесены консольные команды и ключевые возможности `MeshCore C++` (read-only пароль и сохранённый `ACL`, подписки на телеметрию, периодический GPS и `GpsGuard`, RTC guard, `advert.loc`, `adc.multiplier`, `ble.name`, дробный `tz.offset`, `Scope 0`, фильтрация LoRa без CRC) и расширения **ommesh-fw / MCEP v4** (хранилище `MCRS`/`MCLG`, потоковая дельта-OTA, `TimeServe`, `BLE LESC`, звуковые и световые оповещения компаньона, офлайн-архив `MCSP v2.3` Spooler, защита АКБ `batt.cutoff`/`batt.resume`/`batt.sleep`, настройки экрана `screen.timeout`/`screen.home`, внутренняя температура МК в `CayenneLPP`).
 
 <div align="center">
-  <img src="docs/images/size-comparison.jpg" alt="Firmware Size Comparison — ommesh-fw up to 9x smaller" width="100%" />
+  <img src="docs/images/size-comparison.jpg" alt="Firmware Size Comparison — ommesh-fw up to 5.4x smaller than MeshCore C++ (Stock SDK)" width="100%" />
 </div>
 
 ---
@@ -43,16 +43,16 @@
 ## 🧩 Три процессорные архитектуры — единое C-ядро и нативный ASM
 
 <div align="center">
-  <img src="docs/images/mascot-tri-isa.jpg" alt="Shared Freestanding C Core over ARM Thumb-2 • RISC-V RV32 • Xtensa LX7 Assembly" width="92%" />
+  <img src="docs/images/mascot-tri-isa.jpg" alt="Shared Freestanding C Core over ARM Thumb-2 • RISC-V RV32 • Xtensa LX7/LX6 Assembly" width="92%" />
 </div>
 
 Единая кросс-архитектурная логика из `src/` и общие константы (`include/*_consts.inc`, `src/include/`) компилируются напрямую поверх нативных ассемблерных слоёв криптографии, HAL и 2.4 ГГц радио для трёх разных систем команд, обеспечивая побитовую идентичность поведения в эфире:
 
-| Архитектура | Целевые МК | Компилятор / ABI | Трансиверы и 2.4 ГГц (ASM HAL) | Платы |
+| Архитектура | Целевые МК | Компилятор / ABI | Трансиверы и 2.4 ГГц (ASM HAL) | Платы (12 шт.) |
 |---|---|---|---|---|
 | **ARM Cortex-M4F** (`Thumb-2`) | Nordic **nRF52840** | `clang --target=thumbv7em-none-eabihf` (`-Oz`, AAPCS) | Semtech `SX1262` (+ FEM `KCT8103L`) • `SoftDevice S140 BLE` | `ProMicro (Faketec)`, `LilyGO T-Echo`, `Heltec T114`, `Heltec T096`, `Heltec Mesh Pocket` |
 | **RISC-V** (`RV32IMAC`) | Espressif **ESP32-C6** | `clang --target=riscv32-unknown-none-elf` (`-Oz`, `ilp32`) | Semtech `LR2021` • **Zero-Blob Wi-Fi** (Mask ROM PHY + WMAC DMA) | `Seeed XIAO ESP32-C6 + Core2021-HF` |
-| **Xtensa** (`LX7`) | Espressif **ESP32-S3** | `xtensa-esp32s3-elf-gcc` (`-Os`, `call8` Windowed ABI\*) | Semtech `SX1262` (+ FEM `GC1109`/`KCT8103L`) • **Zero-Blob Wi-Fi + BLE 5.0** | `Heltec V4`, `Heltec V3`, `Heltec Wireless Paper`, `LilyGo T3-S3` |
+| **Xtensa** (`LX7` / `LX6`) | Espressif **ESP32-S3** / **ESP32** | `xtensa-esp32s3-elf-gcc` / `xtensa-esp32-elf-gcc` (`-Os`, `call8` Windowed ABI\*) | Semtech `SX1262` (+ FEM `GC1109`/`KCT8103L`/`E22`) • **Zero-Blob Wi-Fi + BLE 5.0** | `Heltec V4`, `Heltec V4 R8`, `Heltec V3`, `Heltec Wireless Paper`, `LilyGo T3-S3`, `M5Stack Core + E22` |
 
 > *\*На Xtensa LX7 вся ассемблерная криптография `Curve25519` / `P-256` и деления (`xt_div.S`) реализованы строго без опкодов `muluh`/`mulsh`/`quou`/`remu` (что автоматически проверяется дизассемблером при сборке), гарантируя 100% совместимость как с реальным кремнием ESP32-S3, так и с `qemu-xtensa -cpu dc232b`.*
 
@@ -62,7 +62,7 @@
 
 Сводная карта того, что реализовано в проекте на текущий момент по всем трём процессорным архитектурам:
 
-| Подсистема / Возможность | Слой реализации | ARM Cortex-M4F (`nRF52840`) | RISC-V RV32 (`ESP32-C6`) | Xtensa LX7 (`ESP32-S3`) |
+| Подсистема / Возможность | Слой реализации | ARM Cortex-M4F (`nRF52840`) | RISC-V RV32 (`ESP32-C6`) | Xtensa LX7/LX6 (`ESP32-S3 / ESP32`) |
 |---|---|:---:|:---:|:---:|
 | **Криптография** (`SHA-256/512`, `HMAC`, `AES-128`, `Ed25519`, `X25519` + кеш, `NIST P-256`) | **Pure ASM** | ✅ | ✅ | ✅ |
 | **LoRa-радио** (`CAD`, динамический `CR`, фильтрация без CRC, FEM) | **C + ASM SPI** | ✅ `SX1262` + FEM | ✅ `LR2021` | ✅ `SX1262` + FEM |
@@ -73,9 +73,9 @@
 | **Бесблобовый Wi-Fi 802.11** (STA/AP, `WPA2-PSK`, `ARP`/`IPv4`/`UDP`/`DHCP`/`DNS`/`TCP`) | **ASM WMAC + C стек** | ➖ *(нет Wi-Fi в SoC)* | ✅ **Zero-Blob WMAC** | ✅ **Zero-Blob WMAC** |
 | **Сетевые службы** (`MQTT` uplink с TCP ARQ, `WebSocket/JWT`, `ESP-NOW` бридж) | **Freestanding C** | ➖ *(нет Wi-Fi в SoC)* | ✅ | ✅ |
 | **Синхронизация времени** (`TimeSync` по эфиру + шлюз `TimeServe` + `TimeFetch`) | **Freestanding C** | ✅ `TimeSync` + `TimeServe` | ✅ `TimeSync` + `TimeServe` + `TimeFetch` | ✅ `TimeSync` + `TimeServe` + `TimeFetch` |
-| **Потоковая дельта-OTA** (`zlib` + `bsdiff40`, `Ed25519 MCFW`, `MCIP`, миграция `meshcore-rs`) | **C + ASM установщики** | ✅ USB / BLE / LoRa + установщики | ✅ USB / LoRa / Wi-Fi TCP | ✅ USB / BLE / LoRa / Wi-Fi TCP |
+| **Потоковая дельта-OTA** (`zlib` + `bsdiff40`, `Ed25519 MCFW`, `MCIP`, автооткат) | **C + ASM установщики** | ✅ USB / BLE / LoRa + установщики | ✅ USB / LoRa / Wi-Fi TCP | ✅ USB / BLE / LoRa / Wi-Fi TCP |
 | **Отказоустойчивое хранилище** (`MCRS`/`MCLG`, `MCUI v2`, `MCRS-LNT`, миграция `LittleFS`) | **C + ASM Flash/QSPI** | ✅ + внешняя `QSPI` (T-Echo) | ✅ | ✅ |
-| **Русский UI и экраны** (автосон, `2×` шрифты, экраны `OTA` и `BLE PIN`) | **C + ASM Display HAL** | ✅ OLED / TFT / E-Paper | ➖ *(headless плата)* | ✅ OLED / E-Paper |
+| **Русский UI и экраны** (автосон, `2×` шрифты, экраны `OTA` и `BLE PIN`) | **C + ASM Display HAL** | ✅ OLED / TFT / E-Paper | ➖ *(headless плата)* | ✅ OLED / E-Paper / TFT |
 | **Звук и свет компаньона** (`Tiny` пьезо «Один пин»/«Мост`, внешний/встроенный LED, тихие часы, оффлайн-напоминание, [схемы подключения](docs/alerts/README.md)) | **C + Hardware PWM/LEDC** | ✅ `PWM1/PWM2` EasyDMA | ✅ `LEDC` 40 МГц XTAL | ✅ `LEDC` 40 МГц XTAL |
 | **Офлайн-архив сообщений (`MCSP v2.3` / Spooler)** (репитер-спулер в NOR Flash + прокси компаньона `MCEP 0x0B`, [RFC](docs/RFC_OFFLINE_CATCHUP.md)) | **Freestanding C + Flash** | ✅ прокси компаньона | ✅ Spooler + прокси | ✅ Spooler + прокси |
 | **GPS и телеметрия** (когерентный `NMEA`, `GpsGuard`, 9 I2C-чипов `CayenneLPP`, `ADC`, `TSENS/TEMP`) | **C + ASM I2C/ADC** | ✅ | ✅ | ✅ |
@@ -107,7 +107,7 @@
 
 ### 🪂 Потоковая дельта-OTA (`0xF0..0xF6`) и автономные ASM-установщики
 - Потоковый flash-to-flash декомпрессор **RFC 1950/1951 DEFLATE / zlib** (включая корректную обработку пустых и односимвольных деревьев расстояний `zopfli`) + патчер **`bsdiff40`** + проверка подписи релиза `MCFW` по закреплённым ключам `fw.root` / `fw.owner`.
-- **In-place планировщик секторов (`MCIP` / `MCRS-IP1`) и миграция флота:** расчёт графа перемещения секторов с обратным планом отката, защитой от потери питания в любой точке записи, 3-загрузочным автоматом пробного запуска (`Trial Boot FSM`) и поддержкой прямой OTA-миграции узлов с `meshcore-rs` на `ommesh-fw` (включая `QSPI swap` на T-Echo и `MCRS-LNT take_back()` на nRF52840).
+- **In-place планировщик секторов (`MCIP` / `MCRS-IP1`) и обновление флота:** расчёт графа перемещения секторов с обратным планом отката, защитой от потери питания в любой точке записи, 3-загрузочным автоматом пробного запуска (`Trial Boot FSM`) и поддержкой бесшовных обновлений по воздуху (включая `QSPI swap` на T-Echo и `MCRS-LNT take_back()` на nRF52840).
 - **Доставка по всем каналам:** USB/Serial, BLE NUS, **LoRa OTA** и **Wi-Fi TCP OTA**.
 - **Два ультракомпактных автономных установщика для nRF52840 (100% чистый ассемблер):**
   - `promicro-installer` (~2.6 КБ) — в **~4.6× меньше** лимита загрузочного раздела 12 КБ;
@@ -136,47 +136,51 @@
 - **Heltec Mesh Node T096 (nRF52840 + SX1262 + KCT8103L + ST7735 160×80):**
   - Bare-metal USB 2.0 CDC-ACM (`USBD`) с обходом errata nRF52840 и автосбросом в UF2 по `1200-baud touch`;
   - Цветной экран `ST7735` с русскими страницами, кириллицей, эмодзи-иконками, автосном и вольтметром АКБ (`SAADC`);
-  - Бесшовный подхват профиля `meshcore-rs` (ключ, каналы, контакты, `MCRS-LNT`) и двусторонний обмен `GRP_TXT`, `Self-Advert` и `X25519` личными сообщениями (`TXT_MSG` + `ACK`) через `KCT8103L`.
+  - Сохранность профиля во flash (ключ, каналы, контакты, `MCRS-LNT`) и двусторонний обмен `GRP_TXT`, `Self-Advert` и `X25519` личными сообщениями (`TXT_MSG` + `ACK`) через `KCT8103L`.
 - **LilyGO T-Echo (nRF52840 + SX1262 + QSPI + SSD1681 200×200 E-Paper):** внешняя `QSPI` флеш-память (включая QSPI OTA swap `MCRS-IN2`), `SoftDevice S140 BLE`, `SSD1681` e-paper с крупными `2×` шрифтами и ёмкостная подсветка фронтальной кнопки.
-- **ESP32-S3 (`Heltec V3/V4`, `Heltec Wireless Paper`):** бесблобовый `Wi-Fi` + `MQTT` uplink с `TCP ARQ` и `Deep Modem-Sleep`, одновременный нативный ассемблерный `BLE 5.0` контроллер (TDM), двухпанельный `SSD1682 250×122` e-paper с `HOLD LUT`, eFuse-калиброванный `SAR ADC` АКБ и внутренний датчик температуры `TSENS`.
+- **ESP32-S3 / ESP32 (`Heltec V3/V4/V4 R8`, `Heltec Wireless Paper`, `M5Stack Core + E22`):** бесблобовый `Wi-Fi` + `MQTT` uplink с `TCP ARQ` и `Deep Modem-Sleep`, одновременный нативный ассемблерный `BLE 5.0` контроллер (TDM), двухпанельный `SSD1682 250×122` e-paper с `HOLD LUT`, цветной `ILI9342C 320×240` TFT, eFuse-калиброванный `SAR ADC` АКБ и внутренний датчик температуры `TSENS`.
 
 ---
 
 ## 📦 Матрица поддерживаемых плат и прошивок
 
 <div align="center">
-  <img src="docs/images/hardware-matrix.jpg" alt="ommesh-fw Supported Hardware Matrix" width="100%" />
+  <img src="docs/images/hardware-matrix.jpg" alt="ommesh-fw Supported Hardware Matrix — 12 Boards / 3 ISAs" width="100%" />
 </div>
 
 <details>
-<summary><b>📊 Развернуть полную таблицу сборок (ориентировочный размер и статус верификации)</b></summary>
+<summary><b>📊 Развернуть полную таблицу сборок (актуальный размер и статус верификации)</b></summary>
 
 <br />
 
-| Образ прошивки | Архитектура / МК | Радиочасть | Экран / Периферия | Беспроводные стеки | Компактнее `meshcore-rs` | Статус верификации |
+| Образ прошивки | Архитектура / МК | Радиочасть | Экран / Периферия | Беспроводные стеки | Размер `.bin` (vs MeshCore C++) | Статус верификации |
 |---|---|---|---|---|---:|---|
-| `promicro-repeater` | ARM / nRF52840 | SX1262 | OLED 128×64 (`SSD1306`) | LoRa + `S140 BLE` | **~2.2×** | UF2, `CRC16=0`, `MCRS-NRF` OK |
-| `promicro-companion` | ARM / nRF52840 | SX1262 | OLED 128×64 (`SSD1306`) | LoRa + `S140 BLE` | **~2.3×** | UF2, `CRC16=0`, `MCRS-NRF` OK |
-| `t-echo-repeater` | ARM / nRF52840 | SX1262 | E-Paper 200×200 (`SSD1681`) + QSPI + GPS | LoRa + `S140 BLE` | **~2.7×** | UF2, `CRC16=0`, `MCRS-NRF` OK |
-| `t-echo-companion` | ARM / nRF52840 | SX1262 | E-Paper 200×200 (`SSD1681`) + QSPI + GPS | LoRa + `S140 BLE` | **~2.7×** | UF2, `CRC16=0`, `MCRS-NRF` OK |
-| `t114-repeater` | ARM / nRF52840 | SX1262 | TFT 240×135 (`ST7789`) + GPS | LoRa + `S140 BLE` | **~2.2×** | UF2, `CRC16=0`, `MCRS-NRF` OK |
-| `t114-companion` | ARM / nRF52840 | SX1262 | TFT 240×135 (`ST7789`) + GPS | LoRa + `S140 BLE` | **~2.3×** | UF2, `CRC16=0`, `MCRS-NRF` OK |
-| `t096-companion` | ARM / nRF52840 | SX1262 + `KCT8103L` | TFT 160×80 (`ST7735`) | LoRa + `S140 BLE` | **~2.3×** | **Проверен в живом эфире 868 МГц** + UF2 OK |
-| `mesh-pocket-companion` | ARM / nRF52840 | SX1262 | E-Paper 250×122 (`SSD1680`) | LoRa + `S140 BLE` | **~2.3×** | UF2, `CRC16=0`, `MCRS-NRF` OK |
-| `xiao-c6-repeater` | RV32 / ESP32-C6 | Semtech `LR2021` | Headless + USB-Serial/JTAG | LoRa + **Zero-Blob Wi-Fi** | **~5.5×** | ESP32-C6 `esptool image_info` valid |
-| `xiao-c6-companion` | RV32 / ESP32-C6 | Semtech `LR2021` | Headless + USB-Serial/JTAG | LoRa + **Zero-Blob Wi-Fi** | **~5.3×** | ESP32-C6 `esptool image_info` valid |
-| `heltec-v4-repeater` | Xtensa / ESP32-S3 | SX1262 + FEM | OLED 128×64 (`SSD1306`) + GPS + USB | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **~8.8×** | ESP32-S3 `esptool image_info` valid |
-| `heltec-v4-companion` | Xtensa / ESP32-S3 | SX1262 + FEM | OLED 128×64 (`SSD1306`) + GPS + USB | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **~8.9×** | ESP32-S3 `esptool image_info` valid |
-| `heltec-v3-repeater` | Xtensa / ESP32-S3 | SX1262 | OLED 128×64 (`SSD1306`) + UART0 | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **~7.2×** | ESP32-S3 `esptool image_info` valid |
-| `heltec-v3-companion` | Xtensa / ESP32-S3 | SX1262 | OLED 128×64 (`SSD1306`) + UART0 | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **~7.2×** | ESP32-S3 `esptool image_info` valid |
-| `heltec-paper-repeater` | Xtensa / ESP32-S3 | SX1262 | E-Paper 250×122 (`SSD1682`) + UART0 | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **~7.2×** | ESP32-S3 `esptool image_info` valid |
-| `heltec-paper-companion` | Xtensa / ESP32-S3 | SX1262 | E-Paper 250×122 (`SSD1682`) + UART0 | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **~7.2×** | ESP32-S3 `esptool image_info` valid |
-| `t3s3-repeater` | Xtensa / ESP32-S3 | SX1262 | OLED 128×64 (`SSD1306`) + USB | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **~4.9×** | ESP32-S3 `esptool image_info` valid |
-| `t3s3-companion` | Xtensa / ESP32-S3 | SX1262 | OLED 128×64 (`SSD1306`) + USB | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **~4.8×** | ESP32-S3 `esptool image_info` valid |
-| `promicro-installer` | ARM / nRF52840 | NVMC | Автономный OTA-загрузчик (**Pure ASM**) | — | **~4.6× меньше лимита** | Валидный образ раздела установщика |
-| `t-echo-installer` | ARM / nRF52840 | QSPI + NVMC | Автономный OTA-загрузчик (**Pure ASM**) | — | **~5.6× меньше лимита** | Валидный образ раздела установщика |
+| `promicro-repeater` | ARM / nRF52840 | SX1262 | OLED 128×64 (`SSD1306`) | LoRa + `S140 BLE` | **167 КБ (~2.1×)** | UF2, `CRC16=0`, `MCRS-NRF` OK |
+| `promicro-companion` | ARM / nRF52840 | SX1262 | OLED 128×64 (`SSD1306`) | LoRa + `S140 BLE` | **171 КБ (~2.3×)** | UF2, `CRC16=0`, `MCRS-NRF` OK |
+| `t-echo-repeater` | ARM / nRF52840 | SX1262 | E-Paper 200×200 (`SSD1681`) + QSPI + GPS | LoRa + `S140 BLE` | **176 КБ (~2.1×)** | UF2, `CRC16=0`, `MCRS-NRF` OK |
+| `t-echo-companion` | ARM / nRF52840 | SX1262 | E-Paper 200×200 (`SSD1681`) + QSPI + GPS | LoRa + `S140 BLE` | **176 КБ (~2.3×)** | UF2, `CRC16=0`, `MCRS-NRF` OK |
+| `t114-repeater` | ARM / nRF52840 | SX1262 | TFT 240×135 (`ST7789`) + GPS | LoRa + `S140 BLE` | **172 КБ (~2.4×)** | UF2, `CRC16=0`, `MCRS-NRF` OK |
+| `t114-companion` | ARM / nRF52840 | SX1262 | TFT 240×135 (`ST7789`) + GPS | LoRa + `S140 BLE` | **173 КБ (~2.6×)** | UF2, `CRC16=0`, `MCRS-NRF` OK |
+| `t096-companion` | ARM / nRF52840 | SX1262 + `KCT8103L` | TFT 160×80 (`ST7735`) | LoRa + `S140 BLE` | **172 КБ (~2.7×)** | **Проверен в живом эфире 868 МГц** + UF2 OK |
+| `mesh-pocket-companion` | ARM / nRF52840 | SX1262 | E-Paper 250×122 (`SSD1680`) | LoRa + `S140 BLE` | **171 КБ (~2.1×)** | UF2, `CRC16=0`, `MCRS-NRF` OK |
+| `xiao-c6-repeater` | RV32 / ESP32-C6 | Semtech `LR2021` | Headless + USB-Serial/JTAG | LoRa + **Zero-Blob Wi-Fi** | **315 КБ (~1.9×)** | ESP32-C6 `esptool image_info` valid |
+| `xiao-c6-companion` | RV32 / ESP32-C6 | Semtech `LR2021` | Headless + USB-Serial/JTAG | LoRa + **Zero-Blob Wi-Fi** | **299 КБ (~5.0×)** | ESP32-C6 `esptool image_info` valid |
+| `heltec-v4-repeater` | Xtensa / ESP32-S3 | SX1262 + FEM | OLED 128×64 (`SSD1306`) + GPS + USB | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **317 КБ (~3.6×)** | ESP32-S3 `esptool image_info` valid |
+| `heltec-v4-companion` | Xtensa / ESP32-S3 | SX1262 + FEM | OLED 128×64 (`SSD1306`) + GPS + USB | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **308 КБ (~5.4×)** | ESP32-S3 `esptool image_info` valid |
+| `heltec-v4-r8-repeater` | Xtensa / ESP32-S3R8 | SX1262 + `KCT8103L` | OLED 128×64 (`SSD1306`) + GPS + USB | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **317 КБ (~3.7×)** | ESP32-S3 `esptool image_info` valid |
+| `heltec-v4-r8-companion` | Xtensa / ESP32-S3R8 | SX1262 + `KCT8103L` | OLED 128×64 (`SSD1306`) + GPS + USB | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **308 КБ (~5.3×)** | ESP32-S3 `esptool image_info` valid |
+| `heltec-v3-repeater` | Xtensa / ESP32-S3 | SX1262 | OLED 128×64 (`SSD1306`) + UART0 | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **317 КБ (~3.7×)** | ESP32-S3 `esptool image_info` valid |
+| `heltec-v3-companion` | Xtensa / ESP32-S3 | SX1262 | OLED 128×64 (`SSD1306`) + UART0 | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **308 КБ (~5.3×)** | ESP32-S3 `esptool image_info` valid |
+| `heltec-paper-repeater` | Xtensa / ESP32-S3 | SX1262 | E-Paper 250×122 (`SSD1682`) + UART0 | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **321 КБ (~3.4×)** | ESP32-S3 `esptool image_info` valid |
+| `heltec-paper-companion` | Xtensa / ESP32-S3 | SX1262 | E-Paper 250×122 (`SSD1682`) + UART0 | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **310 КБ (~5.1×)** | ESP32-S3 `esptool image_info` valid |
+| `t3s3-repeater` | Xtensa / ESP32-S3 | SX1262 | OLED 128×64 (`SSD1306`) + USB | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **317 КБ (~3.4×)** | ESP32-S3 `esptool image_info` valid |
+| `t3s3-companion` | Xtensa / ESP32-S3 | SX1262 | OLED 128×64 (`SSD1306`) + USB | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **308 КБ (~3.9×)** | ESP32-S3 `esptool image_info` valid |
+| `m5stack-e22-repeater` | Xtensa / ESP32 (LX6) | SX1262 + E22 FEM | TFT 320×240 (`ILI9342C`) + UART0 | LoRa | **210 КБ (~2.9×)** | ESP32 `esptool image_info` valid |
+| `m5stack-e22-companion` | Xtensa / ESP32 (LX6) | SX1262 + E22 FEM | TFT 320×240 (`ILI9342C`) + UART0 | LoRa | **212 КБ (~2.9×)** | ESP32 `esptool image_info` valid |
+| `promicro-installer` | ARM / nRF52840 | NVMC | Автономный OTA-загрузчик (**Pure ASM**) | — | **2.6 КБ (~4.6× меньше лимита)** | Валидный образ раздела установщика |
+| `t-echo-installer` | ARM / nRF52840 | QSPI + NVMC | Автономный OTA-загрузчик (**Pure ASM**) | — | **2.2 КБ (~5.6× меньше лимита)** | Валидный образ раздела установщика |
 
-*Кратность указана по итоговому размеру прошивки `.bin` относительно эталонных сборок `meshcore-rs` (без учёта MMU-выравнивания сегментов DROM/IROM на ESP32-S3 чистый машинный код ещё компактнее — до ~11× на Heltec V4).*
+*Кратность указана по итоговому размеру готового бинарного образа `.bin` (и `.uf2` для nRF52840) относительно официальных релизов MeshCore C++ v1.19.0 (Stock SDK). Для ESP32-C6 компаньона сравнение приведено со штатной BLE-сборкой ESP32-C6; для M5Stack Core + E22 — со штатной USB-сборкой ESP32.*
 
 </details>
 
@@ -189,7 +193,7 @@ flowchart TB
     subgraph HW["Поддерживаемые платы (boards/* — Pure ASM + .ld)"]
         NRF["nRF52840 (ARM Thumb-2)<br/>ProMicro • T-Echo • T114 • T096 • MeshPocket<br/>+ Pure-ASM OTA Installers"]
         C6["ESP32-C6 (RISC-V RV32IMAC)<br/>XIAO ESP32-C6"]
-        S3["ESP32-S3 (Xtensa LX7)<br/>Heltec V4 • V3 • Paper • LilyGo T3-S3"]
+        S3["ESP32-S3 / ESP32 (Xtensa LX7/LX6)<br/>Heltec V4/R8 • V3 • Paper • T3-S3 • M5Stack E22"]
     end
 
     subgraph ASM["Рукописный ассемблер (arch/{arm,rv32,xtensa}/)"]
@@ -207,7 +211,7 @@ flowchart TB
 ```
 
 ```text
-compat.json               # Сопоставление версий ommesh-fw с коммитами MeshCore и meshcore-rs
+compat.json               # Сопоставление версий ommesh-fw с протоколом MeshCore и MCEP v4
 include/                  # Единые ассемблерные константы (*_consts.inc) и общие таблицы rodata/*.inc
 src/                      # Единая кросс-архитектурная кодовая база на Freestanding C (0 libc, 0 heap)
   ├── include/            # Внутренние заголовки (mc_types.h, mc_consts.h, mc_core.h, mc_ble.h, mc_net.h, ...)
@@ -223,10 +227,10 @@ src/                      # Единая кросс-архитектурная �
   ├── radio/              # Драйверы LoRa-трансиверов: sx1262.c (ARM/Xtensa), lr2021.c (RV32)
   ├── hal/                # Единый 9-чиповый драйвер I2C-датчиков: i2c_sensors.c
   └── app/                # app_common.c (с inline SRAM NVMC self-updater), app_repeater.c, app_companion.c
-arch/                     # Рукописный ассемблер (.S/.inc) под каждую архитектуру (0 C/C++/Rust/блобов)
+arch/                     # Рукописный ассемблер (.S/.inc) под каждую архитектуру (0 C/C++ и бинарных блобов)
   arm/                    # ARM Cortex-M4F (Thumb-2, nRF52840)
   rv32/                   # RISC-V RV32IMAC (ESP32-C6)
-  xtensa/                 # Xtensa LX7 (ESP32-S3)
+  xtensa/                 # Xtensa LX7 / LX6 (ESP32-S3, ESP32)
     ├── crypto/           # sha256.S, sha512.S, aes128.S, ed25519.S (Curve25519 + X25519)
     ├── ble/              # p256.S (константное по времени скалярное умножение NIST P-256)
     ├── core/             # xt_div.S (Xtensa: целочисленное деление без запрещённых опкодов)
@@ -243,13 +247,13 @@ tools/
 docs/
   CLI_COMMANDS.md         # Полный справочник консольных команд CLI (Repeater / Room Server / Companion)
   COMPANION_ALERTS_MCEP.md # Спецификация оповещений компаньона и MCEP v4
-  alerts/README.md        # Схемы подключения пьезопищалки и внешнего LED для всех 10 плат
+  alerts/README.md        # Схемы подключения пьезопищалки и внешнего LED для устройств Ommesh
   RFC_OFFLINE_CATCHUP.md  # Спецификация офлайн-доставки сообщений MCSP v2.3 (Spooler + MCEP 0x0B)
   FLOWS.md                # Карта плат и сквозные потоки подсистем
-  OTA_MIGRATION_PLAN.md   # Регламент OTA-миграции флота с meshcore-rs на ommesh-fw
+  OTA_MIGRATION_PLAN.md   # Регламент сборки, подписи и OTA-обновления флота ommesh-fw
   SYMBOL_MAP.md           # Кросс-архитектурная карта символов
   ABI_SPEC.md             # Спецификация регистровых конвенций и структур в памяти для ARM/RV32/Xtensa
-  PHASE2_MESHCORE_RS_SPEC.md # Карта соответствия подсистем и багфиксов meshcore-rs
+  PHASE2_SUBSYSTEM_SPEC.md # Спецификация подсистем OTA, BLE LESC, MCEP v4, хранилища и UI
 ```
 
 ---
@@ -260,7 +264,7 @@ docs/
 ```powershell
 python tools/verify_all.py
 ```
-Скрипт проверяет гигиену дерева исходников (отсутствие C/C++/Rust/блобов в ассемблерных каталогах `arch/`, `boards/`, `include/` и отсутствие C++/Rust/бинарных блобов в `src/`), собирает и исполняет в QEMU (`qemu-arm-static`, `qemu-riscv32-static`, `qemu-xtensa-static`) весь кросс-архитектурный набор тестов (криптография, протокол, консольный API, BLE, Wi-Fi/TCP/MQTT, OTA, UI, I2C-сенсоры и аппаратные моки), проверяет дизассемблер Xtensa, а затем собирает и валидирует все прошивки и установщики в `dist/`.
+Скрипт проверяет гигиену дерева исходников (отсутствие высокоуровневого кода и бинарных блобов в ассемблерных каталогах `arch/`, `boards/`, `include/` и отсутствие C++/бинарных блобов в `src/`), собирает и исполняет в QEMU (`qemu-arm-static`, `qemu-riscv32-static`, `qemu-xtensa-static`) весь кросс-архитектурный набор тестов (криптография, протокол, консольный API, BLE, Wi-Fi/TCP/MQTT, OTA, UI, I2C-сенсоры и аппаратные моки), проверяет дизассемблер Xtensa, а затем собирает и валидирует все прошивки и установщики в `dist/`.
 
 ### 2. Сборка отдельной платы и роли
 ```powershell
@@ -277,12 +281,12 @@ python tools/toolchain.py build --board xiao-c6 --role repeater
 python tools/toolchain.py build --board heltec-v4 --role companion
 ```
 
-### 3. Прошивка плат nRF52840 по UF2 и OTA-миграция
-Переведите плату в UF2-режим (двойное нажатие `RST` либо автоматический `1200-baud touch` на COM-порту) и скопируйте готовый файл `dist/<board>-<role>.uf2` на появившийся USB-накопитель (`HT-n5262G`, `FTHR840`, `TECHOBOOT` и т.д.). Все пользовательские разделы настроек `meshcore-rs` сохраняются нетронутыми! Для удалённого обновления существующих узлов `meshcore-rs` по воздуху/USB см. [`docs/OTA_MIGRATION_PLAN.md`](docs/OTA_MIGRATION_PLAN.md).
+### 3. Прошивка плат nRF52840 по UF2 и OTA-обновление
+Переведите плату в UF2-режим (двойное нажатие `RST` либо автоматический `1200-baud touch` на COM-порту) и скопируйте готовый файл `dist/<board>-<role>.uf2` на появившийся USB-накопитель (`HT-n5262G`, `FTHR840`, `TECHOBOOT` и т.д.). Все пользовательские разделы настроек и ключи сохраняются нетронутыми! Для удалённого обновления существующих узлов по воздуху/USB см. [`docs/OTA_MIGRATION_PLAN.md`](docs/OTA_MIGRATION_PLAN.md).
 
 ---
 
 ## 📄 Лицензия и благодарности
 
 Проект распространяется под лицензией **[MIT](LICENSE)**.
-Создано на основе протокола [MeshCore](https://github.com/meshcore-dev/MeshCore) и архитектуры [meshcore-rs](https://github.com/cm4ker/meshcore-rs).
+Создано на основе протокола [MeshCore](https://github.com/meshcore-dev/MeshCore).

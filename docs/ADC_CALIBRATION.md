@@ -1,7 +1,7 @@
 # nRF52840 battery calibration
 
 D336 stores `set adc.multiplier N` as a voltage-divider ratio. The same
-numeric argument in some upstream MeshCore, meshcore-rs and older
+numeric argument in some upstream MeshCore and older
 ommesh-fw releases is instead the number of millivolts per ADC count.
 Do not paste a value from another firmware without confirming its unit.
 
