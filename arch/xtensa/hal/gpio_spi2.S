@@ -572,6 +572,16 @@ hal_spi_xfer:
     movi    a11, 1
     call8   hal_gpio_write
 
+    /* Flush APB GPIO write and hold NSS HIGH >= 3 us (SX1262 t_NSS_BUSY <= 600 ns)
+     * so back-to-back SPI commands at 160/240 MHz cannot observe stale BUSY=0. */
+    movi    a4, GPIO_BASE
+    l32i    a8, a4, GPIO_IN_OFF
+    memw
+    movi    a8, 360                 /* 360 * >=2 cycles >= 3.0 us @ 240 MHz / 4.5 us @ 160 MHz */
+.Lxfer_cs_hold:
+    addi    a8, a8, -1
+    bnez    a8, .Lxfer_cs_hold
+
 .Lxfer_ret:
     retw.n
     .size hal_spi_xfer, .-hal_spi_xfer

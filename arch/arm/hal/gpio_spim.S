@@ -682,6 +682,12 @@ hal_spi_xfer:
     ldrb    r0, [r8, #BDESC_RADIO_NSS]
     movs    r1, #1
     bl      hal_gpio_write
+    /* Guarantee SX1262 t_NSS_BUSY (<= 600 ns) before next hal_radio_busy() poll */
+    dsb
+    movs    r1, #48                 /* 48 * 3 cycles = 144 cycles ~= 2.25 us @ 64 MHz */
+4:
+    subs    r1, r1, #1
+    bne     4b
 
 .Lspi_done:
     mov     r0, r9

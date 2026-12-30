@@ -82,8 +82,9 @@ extern u32  mock_cmd_count, mock_reset_count, mock_last_fem, mock_next_irq;
 extern u32  mock_rf_freq, mock_reg_rxgain, mock_reg_ocp, mock_tx_len, mock_rx_len;
 extern u32  mock_pkt_rssi, mock_pkt_snr, mock_reg_rx_crc;
 extern u8   mock_tx_buf[256], mock_rx_buf[256], mock_reg_sw[4];
-extern u8   mock_last_mod[4], mock_tx_mod[4];
-extern u32  mock_mod_writes, mock_tx_count, mock_set_rx_count;
+extern u8   mock_last_mod[4], mock_tx_mod[4], mock_last_txp[2], mock_status_byte;
+extern u32  mock_mod_writes, mock_pa_writes, mock_txp_writes, mock_status_left;
+extern u32  mock_tx_count, mock_set_rx_count;
 extern u32  sx1262_init(const void *cfg);
 extern u32  sx1262_set_rx(void);
 extern u32  sx1262_tx(const u8 *buf, u32 len);
@@ -799,6 +800,44 @@ int test_main(void) {
     CHECK_EQ(sx1262_cad(), 0, "sx1262_cad_clear");
     mock_next_irq = SX1262_IRQ_CAD_DONE | SX1262_IRQ_CAD_DETECTED;
     CHECK_EQ(sx1262_cad(), 1, "sx1262_cad_busy");
+
+    /* 1. TX-power-only re-init updates PA/TX params without hardware reset */
+    {
+        u8 rp_tx[RCFG_STRUCT_SIZE];
+        memcpy(rp_tx, g_node + NODE_OFF_RADIO, RCFG_STRUCT_SIZE);
+        u32 rst0 = mock_reset_count;
+        u32 txp0 = mock_txp_writes;
+        u32 rx0  = mock_set_rx_count;
+        rp_tx[RCFG_OFF_TX_POWER] = (u8)18;
+        CHECK_EQ(sx1262_init(rp_tx), 0u, "sx1262_txp_fast_ok");
+        CHECK_EQ(mock_reset_count, rst0, "sx1262_txp_fast_no_reset");
+        CHECK_EQ(mock_txp_writes, txp0 + 1u, "sx1262_txp_fast_wrote_txp");
+        CHECK_EQ(mock_last_txp[0], 18u, "sx1262_txp_fast_val_18");
+        CHECK_EQ(mock_set_rx_count, rx0 + 1u, "sx1262_txp_fast_rearmed_rx");
+
+        /* 2. If fast path observes STDBY_RC after SetRx, falls back to full reset + init */
+        mock_status_byte = 0x20u; /* ChipMode=STDBY_RC */
+        mock_status_left = 1u;
+        rp_tx[RCFG_OFF_TX_POWER] = (u8)14;
+        CHECK_EQ(sx1262_init(rp_tx), 0u, "sx1262_txp_fallback_ok");
+        CHECK(mock_reset_count > rst0, "sx1262_txp_fallback_reset");
+        CHECK_EQ(mock_last_txp[0], 14u, "sx1262_txp_fallback_val_14");
+
+        /* 3. Persistent CMD_EXEC_FAIL status fails sx1262_init cleanly */
+        mock_status_byte = 0x5Au; /* ChipMode=RX(5), CmdStatus=EXEC_FAIL(5) */
+        mock_status_left = 0u;
+        CHECK_EQ(sx1262_init(g_node + NODE_OFF_RADIO), 2u, "sx1262_init_cmd_err_fails");
+        mock_status_byte = 0u;
+        CHECK_EQ(sx1262_init(g_node + NODE_OFF_RADIO), 0u, "sx1262_reinit_after_err");
+
+        /* 4. sx1262_poll_rx self-heals if chip unexpectedly dropped to STDBY_RC */
+        u32 rx1 = mock_set_rx_count;
+        mock_next_irq = 0u;
+        mock_status_byte = 0x20u; /* ChipMode=STDBY_RC */
+        mock_status_left = 1u;
+        CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), 0, "sx1262_poll_stdby_ret0");
+        CHECK_EQ(mock_set_rx_count, rx1 + 1u, "sx1262_poll_stdby_rearms_rx");
+    }
     t_pass("radio_sx1262_mock_init_tx_rx_cad");
 #endif
 

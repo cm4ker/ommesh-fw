@@ -305,6 +305,11 @@ u32 mock_reg_rx_crc = 0x10;
 u8  mock_last_mod[4];
 u8  mock_tx_mod[4];
 u32 mock_mod_writes;
+u32 mock_pa_writes;
+u32 mock_txp_writes;
+u8  mock_last_txp[2];
+u8  mock_status_byte;
+u32 mock_status_left;
 u32 mock_tx_count;
 u32 mock_set_rx_count;
 u32 mock_tx_len;
@@ -335,6 +340,12 @@ void mock_hal_reset_state(void) {
     memset(mock_last_mod, 0, sizeof(mock_last_mod));
     memset(mock_tx_mod, 0, sizeof(mock_tx_mod));
     mock_mod_writes = 0u;
+    mock_pa_writes = 0u;
+    mock_txp_writes = 0u;
+    mock_last_txp[0] = 0u;
+    mock_last_txp[1] = 0u;
+    mock_status_byte = 0u;
+    mock_status_left = 0u;
     mock_tx_count = 0u;
     mock_set_rx_count = 0u;
     mock_tx_len = 0;
@@ -399,6 +410,27 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
             mock_mod_writes++;
         }
         break;
+    case SX1262_CMD_SET_PA_CONFIG:
+        mock_pa_writes++;
+        break;
+    case SX1262_CMD_SET_TX_PARAMS:
+        if (len >= 3) {
+            mock_last_txp[0] = tx[1];
+            mock_last_txp[1] = tx[2];
+            mock_txp_writes++;
+        }
+        break;
+    case 0xC0: /* GetStatus */
+        if (rx && len >= 2) {
+            if (mock_status_left > 0u) {
+                rx[1] = mock_status_byte;
+                mock_status_left--;
+                if (mock_status_left == 0u) mock_status_byte = 0u;
+            } else {
+                rx[1] = mock_status_byte;
+            }
+        }
+        break;
     case SX1262_CMD_SET_TX:
         memcpy(mock_tx_mod, mock_last_mod, 4);
         mock_tx_count++;
@@ -423,6 +455,13 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
         break;
     case SX1262_CMD_GET_IRQ_STATUS:
         if (rx && len >= 4) {
+            if (mock_status_left > 0u) {
+                rx[1] = mock_status_byte;
+                mock_status_left--;
+                if (mock_status_left == 0u) mock_status_byte = 0u;
+            } else {
+                rx[1] = mock_status_byte;
+            }
             rx[2] = (u8)(mock_next_irq >> 8);
             rx[3] = (u8)mock_next_irq;
         }
