@@ -467,10 +467,20 @@ static u32 fwp_build_own_query(const NodeState *node, void *ota_sess, u32 for_lo
     if (for_lora && g_fwp.by_hand != FWP_HAND_UPDATE && max_file > FWSHARE_MAX_LORA_FILE) {
         max_file = FWSHARE_MAX_LORA_FILE;
     }
-    /* On single-slot in-place boards (no rollback), cap below 2/3 of staging if smaller */
+    /* On single-slot in-place boards (no rollback), delta staging holds both the
+     * compressed patch and reconstructed raw image inside slot_cap:
+     *   align4k(patch) + align4k(new_bin) <= slot_cap.
+     * Cap by 2/3 of slot_cap AND by remaining staging room above the running image
+     * (leaving 16 KiB shrink allowance in case the target build is smaller than base). */
     if (!fwp_board_has_rollback(node)) {
         u32 cap23 = mc_udiv32(slot_cap * 2u, 3u);
         if (max_file > cap23) max_file = cap23;
+        if (run_len != 0u) {
+            u32 arun = (run_len + 4095u) & ~4095u;
+            u32 floor_img = (arun > 16384u) ? (arun - 16384u) : 0u;
+            u32 room = (slot_cap > floor_img) ? (slot_cap - floor_img) : 0u;
+            if (room != 0u && max_file > room) max_file = room;
+        }
     }
     q->max_file = max_file;
     return 1u;

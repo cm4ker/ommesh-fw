@@ -303,6 +303,7 @@ static u32 mcep_build_features(const NodeState *node, u8 wire_board, u8 wire_rol
 #endif
     } else {
         (void)wire_board;
+#ifndef ROLE_COMPANION
         if (node && ((node->flags & 0x0004u) || node->role == MC_ADV_TYPE_ROOM)) {
             n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ROOM, 1u);
         }
@@ -319,6 +320,7 @@ static u32 mcep_build_features(const NodeState *node, u8 wire_board, u8 wire_rol
                 n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SPOOLER, (u8)sp_ver);
             }
         }
+#endif
     }
     return n;
 }

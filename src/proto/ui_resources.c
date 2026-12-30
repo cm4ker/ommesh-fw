@@ -206,6 +206,7 @@ const u8 k_ui_font_cyr_lo_5x7[33 * 5] = {
     0x38,0x55,0x54,0x55,0x18   /* 32 ё */
 };
 
+#if UI_HAS_8X11
 /* ============================================================================
  * Proportional 8x11 Pixel Font (row-major, bit7=leftmost pixel, cap=9px,
  * x-height=6px, descender=2px; tight glyph width computed from OR of rows)
@@ -387,3 +388,4 @@ const u8 k_ui_font_cyr_lo_8x11[33 * 11] = {
     0x00,0x00,0x00,0x7C,0x84,0x7C,0x24,0x44,0x84,0x00,0x00, /* 31 я */
     0x00,0x48,0x00,0x78,0x84,0xFC,0x80,0x84,0x78,0x00,0x00  /* 32 ё */
 };
+#endif /* UI_HAS_8X11 */

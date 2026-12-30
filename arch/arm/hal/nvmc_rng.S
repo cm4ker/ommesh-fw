@@ -175,15 +175,25 @@ _nvmc_wait_ready:
     beq     1b
     bx      lr
 
+#if defined(TARGET_BOARD_T_ECHO) || \
+    (!defined(TARGET_BOARD_PROMICRO) && !defined(TARGET_BOARD_T114) && \
+     !defined(TARGET_BOARD_T096) && !defined(TARGET_BOARD_MESH_POCKET))
+#  define ARM_HAL_HAS_QSPI 1
+#else
+#  define ARM_HAL_HAS_QSPI 0
+#endif
+
 /* u32 hal_flash_read(u32 addr, u8 *dst, u32 len) -> 0=ok, non-zero=err */
     .global hal_flash_read
     .type hal_flash_read, %function
     .thumb_func
 hal_flash_read:
+#if ARM_HAL_HAS_QSPI
     cmp     r0, #0x01000000
     blo     .Lfr_internal
     sub     r0, r0, #0x01000000
     b       hal_qspi_read
+#endif
 .Lfr_internal:
     cmp     r2, #0
     beq     2f
@@ -222,10 +232,12 @@ hal_flash_erase_sector:
     .type hal_flash_erase_page, %function
     .thumb_func
 hal_flash_erase_page:
+#if ARM_HAL_HAS_QSPI
     cmp     r0, #0x01000000
     blo     .Lfe_internal
     sub     r0, r0, #0x01000000
     b       hal_qspi_erase_sector
+#endif
 .Lfe_internal:
     /* Only the application area: never the MBR and SoftDevice below or the bootloader above */
     cmp     r0, #FLASH_APP_START
@@ -264,10 +276,12 @@ hal_flash_erase_page:
     .type hal_flash_write, %function
     .thumb_func
 hal_flash_write:
+#if ARM_HAL_HAS_QSPI
     cmp     r0, #0x01000000
     blo     .Lfw_internal
     sub     r0, r0, #0x01000000
     b       hal_qspi_write
+#endif
 .Lfw_internal:
     tst     r2, #3
     beq     .Lfw_words

@@ -296,6 +296,30 @@ class TestReleaseOpsAndVerifyAll(unittest.TestCase):
         toolchain.check_nrf_staging_room("t114", "repeater", 0x3A000)
         toolchain.check_nrf_staging_room("t-echo", "companion", 0x90000)  # staged in QSPI
 
+    def test_nrf_delta_staging_budget_catches_d363_t096_overflow(self):
+        self.assertEqual(toolchain.nrf_stage_cap("t096", "companion"), 0x33000)
+        self.assertIsNone(toolchain.nrf_stage_cap("t-echo", "companion"))
+        self.assertIsNone(toolchain.nrf_stage_cap("heltec-v4", "repeater"))
+        # D363 T096 regression: 184,340 B image + 19.0 KiB delta overflows legacy 196 KiB staging
+        fits, need, cap = toolchain.check_nrf_delta_fits(
+            "t096", "companion", 184340, 19456, stage_cap=toolchain.NRF_T096_LEGACY_STAGE_CAP
+        )
+        self.assertFalse(fits)
+        self.assertEqual(need, 204 * 1024)
+        self.assertEqual(cap, 196 * 1024)
+        # Compact T096 build (<= 172 KiB) fits 24 KiB delta even on legacy D362 196 KiB staging
+        fits_ok, need_ok, cap_ok = toolchain.check_nrf_delta_fits(
+            "t096", "companion", 175980, 22400, stage_cap=toolchain.NRF_T096_LEGACY_STAGE_CAP
+        )
+        self.assertTrue(fits_ok)
+        self.assertEqual(need_ok, 196 * 1024)
+        self.assertEqual(cap_ok, 196 * 1024)
+        # Raised 204 KiB staging fits 32 KiB delta alongside 172 KiB image
+        fits_new, need_new, cap_new = toolchain.check_nrf_delta_fits("t096", "companion", 175980, 31000)
+        self.assertTrue(fits_new)
+        self.assertEqual(need_new, 204 * 1024)
+        self.assertEqual(cap_new, 204 * 1024)
+
     def test_esp_factory_prefix_must_match_its_pinned_hash(self):
         for board in ("heltec-v4", "heltec-v4-r8", "heltec-v3", "heltec-paper", "t3s3", "m5stack-e22", "xiao-c6"):
             esp_factory.load_factory_prefix(board)

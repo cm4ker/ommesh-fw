@@ -13,13 +13,29 @@ __attribute__((weak)) extern const char *mc_mesh_get_neighbor_name(const u8 *pub
  * ============================================================================ */
 
 static inline u32 cv_is_rgb565(const CvCtx *ctx) {
+#if !UI_HAS_RGB565
+    (void)ctx;
+    return 0u;
+#elif !UI_HAS_OLED && !UI_HAS_EPD
+    (void)ctx;
+    return 1u;
+#else
     return ((ctx->flags & CV_F_RGB565) != 0u ||
             ctx->mode == 1u || ctx->mode == 2u || ctx->mode == 5u) ? 1u : 0u;
+#endif
 }
 
 static inline u32 cv_is_epd(const CvCtx *ctx) {
+#if !UI_HAS_EPD
+    (void)ctx;
+    return 0u;
+#elif !UI_HAS_OLED && !UI_HAS_RGB565
+    (void)ctx;
+    return 1u;
+#else
     return ((ctx->flags & CV_F_EPD) != 0u ||
             ctx->mode == 3u || ctx->mode == 4u) ? 1u : 0u;
+#endif
 }
 
 void ui_cv_hline(CvCtx *ctx, i32 x0, i32 x1_excl, i32 y, u32 col) {
@@ -28,10 +44,13 @@ void ui_cv_hline(CvCtx *ctx, i32 x0, i32 x1_excl, i32 y, u32 col) {
     if (x1_excl > (i32)ctx->w) x1_excl = (i32)ctx->w;
     if (x0 >= x1_excl) return;
 
-    u8 mode = ctx->mode;
     u8 *buf = ctx->buf;
 
-    if (mode == 0u) {
+#if UI_HAS_OLED
+#if UI_HAS_RGB565 || UI_HAS_EPD
+    if (ctx->mode == 0u)
+#endif
+    {
         /* SSD1306 128x64 vertical pages: fb[(y>>3)*128 + x], bit (y&7) */
         u8 *row = buf + ((u32)(y >> 3) << 7);
         u8 bit = (u8)(1u << (y & 7));
@@ -40,7 +59,14 @@ void ui_cv_hline(CvCtx *ctx, i32 x0, i32 x1_excl, i32 y, u32 col) {
         } else {
             for (i32 x = x0; x < x1_excl; x++) row[x] &= (u8)~bit;
         }
-    } else if (cv_is_rgb565(ctx)) {
+        return;
+    }
+#endif
+#if UI_HAS_RGB565
+#if UI_HAS_OLED || UI_HAS_EPD
+    if (cv_is_rgb565(ctx))
+#endif
+    {
         /* Modes 1, 2, 5: RGB565 Big-Endian (2 bytes/px) */
         u8 *p = buf + (u32)(y - (i32)ctx->by0) * ctx->stride + ((u32)x0 << 1);
         u8 hi = (u8)(col >> 8);
@@ -50,7 +76,11 @@ void ui_cv_hline(CvCtx *ctx, i32 x0, i32 x1_excl, i32 y, u32 col) {
             p[1] = lo;
             p += 2;
         }
-    } else {
+        return;
+    }
+#endif
+#if UI_HAS_EPD
+    {
         /* Modes 3 & 4: E-Paper row-major MSB-left; col!=0 => INK (0), col==0 => PAPER (1) */
         u8 *row = buf + (u32)(y - (i32)ctx->by0) * ctx->stride;
         for (i32 x = x0; x < x1_excl; x++) {
@@ -60,6 +90,7 @@ void ui_cv_hline(CvCtx *ctx, i32 x0, i32 x1_excl, i32 y, u32 col) {
             else     row[byte_idx] |= mask;
         }
     }
+#endif
 }
 
 void ui_cv_pset(CvCtx *ctx, i32 x, i32 y, u32 col) {
@@ -105,6 +136,7 @@ void ui_cv_stroke_round(CvCtx *ctx, i32 x, i32 y, i32 w, i32 h, u32 col) {
  * 2. UTF-8 Typography (5x7 + Scale2x, Proportional 8x11) + Word Wrap
  * ============================================================================ */
 
+#if UI_HAS_8X11
 static u32 cv_8x11_tight_w(const u8 *g11, u32 is_digit) {
     u8 mask = 0u;
     for (u32 r = 0u; r < 11u; r++) mask |= g11[r];
@@ -116,10 +148,19 @@ static u32 cv_8x11_tight_w(const u8 *g11, u32 is_digit) {
     if (is_digit && w < 5u) w = 5u;
     return w;
 }
+#endif
 
 static const char *cv_next_glyph_ex(const char *s, u8 font,
                                     const u8 **out_glyph, u32 *out_gw, u32 *out_adv) {
+#if UI_HAS_8X11
     u32 is8 = (font == UI_FONT_8X11) ? 1u : 0u;
+#else
+    (void)font;
+#endif
+    const u8 *g = NULL;
+    u32 gw5 = 5u;
+    u32 is_dig = 0u;
+
     while (1) {
         u8 b0 = (u8)*s;
         if (b0 == 0u) {
@@ -130,53 +171,26 @@ static const char *cv_next_glyph_ex(const char *s, u8 font,
         }
         s++;
 
-        if (b0 == 0xD0u) {
+        if (b0 == 0xD0u || b0 == 0xD1u) {
             u8 b1 = (u8)*s;
             if (b1 == 0u) goto unk;
             s++;
-            if (b1 == 0x81u) {
-                const u8 *g = is8 ? (k_ui_font_cyr_8x11 + 32u * 11u)
-                                  : (k_ui_font_cyr_5x7 + 32u * 5u);
-                u32 gw = is8 ? cv_8x11_tight_w(g, 0u) : 5u;
-                *out_glyph = g; *out_gw = gw; *out_adv = gw + 1u;
-                return s;
-            }
-            if (b1 >= 0x90u && b1 <= 0xAFu) {
-                u32 idx = (u32)(b1 - 0x90u);
-                const u8 *g = is8 ? (k_ui_font_cyr_8x11 + idx * 11u)
-                                  : (k_ui_font_cyr_5x7 + idx * 5u);
-                u32 gw = is8 ? cv_8x11_tight_w(g, 0u) : 5u;
-                *out_glyph = g; *out_gw = gw; *out_adv = gw + 1u;
-                return s;
-            }
-            if (b1 >= 0xB0u && b1 <= 0xBFu) {
-                u32 idx = (u32)(b1 - 0xB0u);
-                const u8 *g = is8 ? (k_ui_font_cyr_lo_8x11 + idx * 11u)
-                                  : (k_ui_font_cyr_lo_5x7 + idx * 5u);
-                u32 gw = is8 ? cv_8x11_tight_w(g, 0u) : 5u;
-                *out_glyph = g; *out_gw = gw; *out_adv = gw + 1u;
-                return s;
-            }
-            goto unk;
-        }
-        if (b0 == 0xD1u) {
-            u8 b1 = (u8)*s;
-            if (b1 == 0u) goto unk;
-            s++;
-            if (b1 == 0x91u) {
-                const u8 *g = is8 ? (k_ui_font_cyr_lo_8x11 + 32u * 11u)
-                                  : (k_ui_font_cyr_lo_5x7 + 32u * 5u);
-                u32 gw = is8 ? cv_8x11_tight_w(g, 0u) : 5u;
-                *out_glyph = g; *out_gw = gw; *out_adv = gw + 1u;
-                return s;
-            }
-            if (b1 >= 0x80u && b1 <= 0x8Fu) {
-                u32 idx = (u32)(b1 - 0x80u + 16u);
-                const u8 *g = is8 ? (k_ui_font_cyr_lo_8x11 + idx * 11u)
-                                  : (k_ui_font_cyr_lo_5x7 + idx * 5u);
-                u32 gw = is8 ? cv_8x11_tight_w(g, 0u) : 5u;
-                *out_glyph = g; *out_gw = gw; *out_adv = gw + 1u;
-                return s;
+#if UI_HAS_8X11
+            u32 stride = is8 ? 11u : 5u;
+            const u8 *t_hi = is8 ? k_ui_font_cyr_8x11 : k_ui_font_cyr_5x7;
+            const u8 *t_lo = is8 ? k_ui_font_cyr_lo_8x11 : k_ui_font_cyr_lo_5x7;
+#else
+            const u32 stride = 5u;
+            const u8 *t_hi = k_ui_font_cyr_5x7;
+            const u8 *t_lo = k_ui_font_cyr_lo_5x7;
+#endif
+            if (b0 == 0xD0u) {
+                if (b1 == 0x81u)                 { g = t_hi + 32u * stride; goto emit; }
+                if (b1 >= 0x90u && b1 <= 0xAFu)  { g = t_hi + (u32)(b1 - 0x90u) * stride; goto emit; }
+                if (b1 >= 0xB0u && b1 <= 0xBFu)  { g = t_lo + (u32)(b1 - 0xB0u) * stride; goto emit; }
+            } else {
+                if (b1 == 0x91u)                 { g = t_lo + 32u * stride; goto emit; }
+                if (b1 >= 0x80u && b1 <= 0x8Fu)  { g = t_lo + (u32)(b1 - 0x80u + 16u) * stride; goto emit; }
             }
             goto unk;
         }
@@ -185,10 +199,13 @@ static const char *cv_next_glyph_ex(const char *s, u8 font,
             if (b1 == 0u) goto unk;
             s++;
             if (b1 == 0xB7u) {
-                const u8 *g = is8 ? k_ui_glyph_middot_8x11 : k_ui_glyph_middot_5x7;
-                u32 gw = is8 ? cv_8x11_tight_w(g, 0u) : 3u;
-                *out_glyph = g; *out_gw = gw; *out_adv = gw + 1u;
-                return s;
+#if UI_HAS_8X11
+                g = is8 ? k_ui_glyph_middot_8x11 : k_ui_glyph_middot_5x7;
+#else
+                g = k_ui_glyph_middot_5x7;
+#endif
+                gw5 = 3u;
+                goto emit;
             }
             goto unk;
         }
@@ -200,22 +217,29 @@ static const char *cv_next_glyph_ex(const char *s, u8 font,
             if (b1 == 0x80u && b2 >= 0x8Bu && b2 <= 0x8Du) continue;
             /* Horizontal ellipsis U+2026 */
             if (b1 == 0x80u && b2 == 0xA6u) {
-                const u8 *g = is8 ? k_ui_glyph_ellipsis_8x11 : k_ui_glyph_ellipsis_5x7;
-                u32 gw = is8 ? cv_8x11_tight_w(g, 0u) : 5u;
-                *out_glyph = g; *out_gw = gw; *out_adv = gw + 1u;
-                return s;
+#if UI_HAS_8X11
+                g = is8 ? k_ui_glyph_ellipsis_8x11 : k_ui_glyph_ellipsis_5x7;
+#else
+                g = k_ui_glyph_ellipsis_5x7;
+#endif
+                goto emit;
             }
             /* En-dash U+2013 / Em-dash U+2014 */
             if (b1 == 0x80u && (b2 == 0x93u || b2 == 0x94u)) {
-                const u8 *g = is8 ? k_ui_glyph_emdash_8x11 : (k_ui_font_ascii_5x7 + (u32)('-' - 0x20u) * 5u);
-                u32 gw = is8 ? cv_8x11_tight_w(g, 0u) : 5u;
-                *out_glyph = g; *out_gw = gw; *out_adv = gw + 1u;
-                return s;
+#if UI_HAS_8X11
+                g = is8 ? k_ui_glyph_emdash_8x11 : (k_ui_font_ascii_5x7 + (u32)('-' - 0x20u) * 5u);
+#else
+                g = k_ui_font_ascii_5x7 + (u32)('-' - 0x20u) * 5u;
+#endif
+                goto emit;
             }
-            const u8 *g = is8 ? k_ui_glyph_middot_8x11 : k_ui_glyph_middot_5x7;
-            u32 gw = is8 ? cv_8x11_tight_w(g, 0u) : 3u;
-            *out_glyph = g; *out_gw = gw; *out_adv = gw + 1u;
-            return s;
+#if UI_HAS_8X11
+            g = is8 ? k_ui_glyph_middot_8x11 : k_ui_glyph_middot_5x7;
+#else
+            g = k_ui_glyph_middot_5x7;
+#endif
+            gw5 = 3u;
+            goto emit;
         }
         if (b0 >= 0xF0u && b0 <= 0xF7u) {
             u8 b1 = (u8)s[0];
@@ -224,10 +248,12 @@ static const char *cv_next_glyph_ex(const char *s, u8 font,
             for (u32 i = 0u; i < 3u && (((u8)*s) & 0xC0u) == 0x80u; i++) s++;
             /* Skip emoji skin-tone modifiers (U+1F3FB..U+1F3FF) */
             if (b0 == 0xF0u && b1 == 0x9Fu && b2 == 0x8Fu && b3 >= 0xBBu && b3 <= 0xBFu) continue;
-            const u8 *g = is8 ? k_ui_glyph_flame_8x11 : k_ui_glyph_flame_5x7;
-            u32 gw = is8 ? cv_8x11_tight_w(g, 0u) : 5u;
-            *out_glyph = g; *out_gw = gw; *out_adv = gw + 1u;
-            return s;
+#if UI_HAS_8X11
+            g = is8 ? k_ui_glyph_flame_8x11 : k_ui_glyph_flame_5x7;
+#else
+            g = k_ui_glyph_flame_5x7;
+#endif
+            goto emit;
         }
         if (b0 >= 0xE0u && b0 <= 0xEFu) {
             u8 b1 = (u8)s[0];
@@ -239,30 +265,37 @@ static const char *cv_next_glyph_ex(const char *s, u8 font,
         }
         if (b0 >= 0x20u && b0 <= 0x7Eu) {
             u32 idx = (u32)(b0 - 0x20u);
+#if UI_HAS_8X11
             if (is8) {
-                const u8 *g = k_ui_font_ascii_8x11 + idx * 11u;
-                u32 is_dig = (b0 >= '0' && b0 <= '9') ? 1u : 0u;
-                u32 gw = (b0 == ' ') ? 3u : cv_8x11_tight_w(g, is_dig);
-                *out_glyph = g; *out_gw = gw; *out_adv = gw + 1u;
-                return s;
+                g = k_ui_font_ascii_8x11 + idx * 11u;
+                is_dig = (b0 >= '0' && b0 <= '9') ? 1u : 0u;
+                goto emit;
             }
-            u32 adv = (b0 == ' ' || b0 == '.' || b0 == ':' || b0 == '!' || b0 == ',') ? 4u : 6u;
-            *out_glyph = k_ui_font_ascii_5x7 + idx * 5u;
-            *out_gw = adv - 1u;
-            *out_adv = adv;
-            return s;
+#endif
+            g = k_ui_font_ascii_5x7 + idx * 5u;
+            if (b0 == ' ' || b0 == '.' || b0 == ':' || b0 == '!' || b0 == ',') gw5 = 3u;
+            goto emit;
         }
 
     unk:
-        if (is8) {
-            const u8 *g = k_ui_font_ascii_8x11 + 31u * 11u; /* '?' */
-            u32 gw = cv_8x11_tight_w(g, 0u);
-            *out_glyph = g; *out_gw = gw; *out_adv = gw + 1u;
-        } else {
-            *out_glyph = k_ui_font_ascii_5x7 + 31u * 5u; /* '?' */
-            *out_gw = 5u; *out_adv = 6u;
+#if UI_HAS_8X11
+        g = is8 ? (k_ui_font_ascii_8x11 + 31u * 11u) : (k_ui_font_ascii_5x7 + 31u * 5u);
+#else
+        g = k_ui_font_ascii_5x7 + 31u * 5u;
+#endif
+    emit:
+        {
+#if UI_HAS_8X11
+            u32 gw = is8 ? cv_8x11_tight_w(g, is_dig) : gw5;
+#else
+            (void)is_dig;
+            u32 gw = gw5;
+#endif
+            *out_glyph = g;
+            *out_gw = gw;
+            *out_adv = gw + 1u;
+            return s;
         }
-        return s;
     }
 }
 
@@ -329,7 +362,19 @@ void ui_cv_draw_glyph(CvCtx *ctx, i32 x, i32 y, const u8 *glyph5, u32 col) {
     }
 }
 
+#if UI_HAS_8X11
 static void ui_cv_draw_glyph_8x11(CvCtx *ctx, i32 x, i32 y, const u8 *glyph11, u32 col) {
+#if defined(UI_FIXED_MODE)
+    if (y + 11 <= (i32)ctx->by0 || y >= (i32)ctx->by1) return;
+    for (i32 r = 0; r < 11; r++) {
+        i32 py = y + r;
+        if (py < (i32)ctx->by0 || py >= (i32)ctx->by1) continue;
+        u8 bits = glyph11[r];
+        for (i32 c = 0; bits != 0u; c++, bits = (u8)(bits << 1)) {
+            if (bits & 0x80u) ui_cv_pset(ctx, x + c, py, col);
+        }
+    }
+#else
     u32 sc = ctx->scale ? ctx->scale : 1u;
     if (y + (i32)(11u * sc) <= (i32)ctx->by0 || y >= (i32)ctx->by1) return;
 
@@ -354,7 +399,9 @@ static void ui_cv_draw_glyph_8x11(CvCtx *ctx, i32 x, i32 y, const u8 *glyph11, u
             if (bits & 0x80u) ui_cv_fill_rect(ctx, x + c * isc, py, isc, isc, col);
         }
     }
+#endif
 }
+#endif
 
 i32 ui_cv_text_col(CvCtx *ctx, i32 x, i32 y, const char *s, u32 col) {
     if (!s) return x;
@@ -367,8 +414,12 @@ i32 ui_cv_text_col(CvCtx *ctx, i32 x, i32 y, const char *s, u32 col) {
         s = cv_next_glyph_ex(s, font, &g, &gw, &adv);
         if (!g) break;
         if (x + (i32)(gw * sc) > xmax) break;
+#if UI_HAS_8X11
         if (font == UI_FONT_8X11) ui_cv_draw_glyph_8x11(ctx, x, y, g, col);
         else                      ui_cv_draw_glyph(ctx, x, y, g, col);
+#else
+        ui_cv_draw_glyph(ctx, x, y, g, col);
+#endif
         x += (i32)(adv * sc);
     }
     return x;
@@ -394,8 +445,12 @@ i32 ui_cv_text_col_trunc(CvCtx *ctx, i32 x, i32 y, const char *s, u32 col) {
         s = cv_next_glyph_ex(s, st.font, &g, &gw, &adv);
         if (!g) break;
         if (x + (i32)(adv * sc) > lim) break;
+#if UI_HAS_8X11
         if (st.font == UI_FONT_8X11) ui_cv_draw_glyph_8x11(ctx, x, y, g, col);
         else                         ui_cv_draw_glyph(ctx, x, y, g, col);
+#else
+        ui_cv_draw_glyph(ctx, x, y, g, col);
+#endif
         x += (i32)(adv * sc);
     }
     return ui_cv_text_col(ctx, x, y, ell, col);
@@ -1140,13 +1195,15 @@ const char *ui_ota_info(u32 ota_state, u32 *done_out, u32 *total_out, const char
     const u8 *vp = (const u8 *)mc_weak_ptr((void *)g_ui_ota_ver);
     *ver_out = (vp && vp[0] != 0) ? (const char *)vp : "ommesh-fw";
 
-    switch (ota_state) {
-        case OTA_UI_RECEIVING: return "\xD0\x9F\xD1\x80\xD0\xB8\xD1\x91\xD0\xBC..."; /* Приём... */
-        case OTA_UI_VERIFYING: return "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBA\xD0\xB0..."; /* Проверка... */
-        case OTA_UI_READY:     return "\xD0\x9F\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA..."; /* Перезапуск... */
-        case OTA_UI_ERROR:     return "\xD0\x9E\xD1\x88\xD0\xB8\xD0\xB1\xD0\xBA\xD0\xB0 OTA"; /* Ошибка OTA */
-        default:               return "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9"; /* Нет обновлений */
-    }
+    static const char * const k_ota_st[6] = {
+        [OTA_UI_IDLE]      = "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9",
+        [OTA_UI_PROMPT]    = "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9",
+        [OTA_UI_RECEIVING] = "\xD0\x9F\xD1\x80\xD0\xB8\xD1\x91\xD0\xBC...",
+        [OTA_UI_VERIFYING] = "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBA\xD0\xB0...",
+        [OTA_UI_READY]     = "\xD0\x9F\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA...",
+        [OTA_UI_ERROR]     = "\xD0\x9E\xD1\x88\xD0\xB8\xD0\xB1\xD0\xBA\xD0\xB0 OTA",
+    };
+    return (ota_state < 6u) ? k_ota_st[ota_state] : k_ota_st[0];
 }
 
 u32 mc_ui_ota_page_action(void) {
@@ -1185,58 +1242,25 @@ u32 ui_ota_chk_info(const char **out_top, const char **out_left, const char **ou
         return UI_OTA_ACT_INSTALL;
     }
 
-    switch (chk) {
-        case OTA_CHK_CHECKING:
-            *out_top = "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBA\xD0\xB0...";
-            *out_left = "\xD0\x9A\xD0\xB0\xD0\xBD\xD0\xB0\xD0\xBB";
-            *out_right = src ? src : "LoRa";
-            return 0;
-        case OTA_CHK_NO_ROOT:
-            *out_top = "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB0";
-            *out_left = "\xD0\x9A\xD0\xBB\xD1\x8E\xD1\x87";
-            *out_right = "ota_root";
-            return 1;
-        case OTA_CHK_NO_RPTR:
-            *out_top = "\xD0\x9D\xD0\xB5\xD1\x82 \xD1\x80\xD0\xB5\xD0\xBF\xD0\xB8\xD1\x82\xD0\xB5\xD1\x80\xD0\xBE\xD0\xB2";
-            *out_left = "\xD0\xAD\xD1\x84\xD0\xB8\xD1\x80";
-            *out_right = "0 \xD1\x85\xD0\xBE\xD0\xBF\xD0\xBE\xD0\xB2";
-            return 1;
-        case OTA_CHK_UP_TO_DATE:
-            *out_top = "\xD0\x90\xD0\xBA\xD1\x82\xD1\x83\xD0\xB0\xD0\xBB\xD1\x8C\xD0\xBD\xD0\xBE";
-            *out_left = src ? "\xD0\xA3\xD0\xB7\xD0\xB5\xD0\xBB" : NULL;
-            *out_right = src;
-            return 1;
-        case OTA_CHK_NO_REPLY:
-            *out_top = "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xBE\xD1\x82\xD0\xB2\xD0\xB5\xD1\x82\xD0\xB0";
-            *out_left = "\xD0\xA3\xD0\xB7\xD0\xB5\xD0\xBB";
-            *out_right = src ? src : "--";
-            return 1;
-        case OTA_CHK_FETCHING:
-            *out_top = "\xD0\xA0\xD0\xB5\xD0\xBF\xD0\xB8\xD1\x82\xD0\xB5\xD1\x80 \xD0\xBA\xD0\xB0\xD1\x87\xD0\xB0\xD0\xB5\xD1\x82";
-            *out_left = "\xD0\x9F\xD0\xBE\xD0\xB2\xD1\x82\xD0\xBE\xD1\x80";
-            *out_right = "15 \xD1\x81\xD0\xB5\xD0\xBA";
-            return 1;
-        case OTA_CHK_UNAVAIL:
-            *out_top = "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xB4\xD0\xBE\xD1\x81\xD1\x82\xD1\x83\xD0\xBF\xD0\xB0";
-            *out_left = "\xD0\xA3\xD0\xB7\xD0\xB5\xD0\xBB";
-            *out_right = src ? src : "\xD0\xBD\xD0\xB5\xD1\x82 OTA";
-            return 1;
-        case OTA_CHK_TOO_LARGE:
-            *out_top = "\xD0\x92\xD0\xB5\xD0\xBB\xD0\xB8\xD0\xBA\xD0\xBE (LoRa)";
-            *out_left = "\xD0\x9A\xD0\xB0\xD0\xBD\xD0\xB0\xD0\xBB";
-            *out_right = "USB / BLE";
-            return 1;
-        case OTA_CHK_AVAILABLE:
-            *out_top = "\xD0\x94\xD0\xBE\xD1\x81\xD1\x82\xD1\x83\xD0\xBF\xD0\xBD\xD0\xBE OTA";
-            *out_left = "\xD0\x9D\xD0\xBE\xD0\xB2\xD0\xB0\xD1\x8F"; /* Новая */
-            *out_right = ver ? ver : "USB / BLE";
-            return 1;
-        default:
-            *out_top = "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9";
-            *out_left = NULL;
-            *out_right = NULL;
-            return 1;
-    }
+    static const struct { const char *top; const char *left; const char *right; u8 dyn; } k_chk[10] = {
+        /* 0 IDLE */       { "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9", NULL, NULL, 0u },
+        /* 1 CHECKING */   { "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBA\xD0\xB0...", "\xD0\x9A\xD0\xB0\xD0\xBD\xD0\xB0\xD0\xBB", "LoRa", 1u },
+        /* 2 NO_ROOT */    { "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87\xD0\xB0", "\xD0\x9A\xD0\xBB\xD1\x8E\xD1\x87", "ota_root", 0u },
+        /* 3 NO_RPTR */    { "\xD0\x9D\xD0\xB5\xD1\x82 \xD1\x80\xD0\xB5\xD0\xBF\xD0\xB8\xD1\x82\xD0\xB5\xD1\x80\xD0\xBE\xD0\xB2", "\xD0\xAD\xD1\x84\xD0\xB8\xD1\x80", "0 \xD1\x85\xD0\xBE\xD0\xBF\xD0\xBE\xD0\xB2", 0u },
+        /* 4 UP_TO_DATE */ { "\xD0\x90\xD0\xBA\xD1\x82\xD1\x83\xD0\xB0\xD0\xBB\xD1\x8C\xD0\xBD\xD0\xBE", "\xD0\xA3\xD0\xB7\xD0\xB5\xD0\xBB", NULL, 2u },
+        /* 5 NO_REPLY */   { "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xBE\xD1\x82\xD0\xB2\xD0\xB5\xD1\x82\xD0\xB0", "\xD0\xA3\xD0\xB7\xD0\xB5\xD0\xBB", "--", 1u },
+        /* 6 FETCHING */   { "\xD0\xA0\xD0\xB5\xD0\xBF\xD0\xB8\xD1\x82\xD0\xB5\xD1\x80 \xD0\xBA\xD0\xB0\xD1\x87\xD0\xB0\xD0\xB5\xD1\x82", "\xD0\x9F\xD0\xBE\xD0\xB2\xD1\x82\xD0\xBE\xD1\x80", "15 \xD1\x81\xD0\xB5\xD0\xBA", 0u },
+        /* 7 UNAVAIL */    { "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xB4\xD0\xBE\xD1\x81\xD1\x82\xD1\x83\xD0\xBF\xD0\xB0", "\xD0\xA3\xD0\xB7\xD0\xB5\xD0\xBB", "\xD0\xBD\xD0\xB5\xD1\x82 OTA", 1u },
+        /* 8 TOO_LARGE */  { "\xD0\x92\xD0\xB5\xD0\xBB\xD0\xB8\xD0\xBA\xD0\xBE (LoRa)", "\xD0\x9A\xD0\xB0\xD0\xBD\xD0\xB0\xD0\xBB", "USB / BLE", 0u },
+        /* 9 AVAILABLE */  { "\xD0\x94\xD0\xBE\xD1\x81\xD1\x82\xD1\x83\xD0\xBF\xD0\xBD\xD0\xBE OTA", "\xD0\x9D\xD0\xBE\xD0\xB2\xD0\xB0\xD1\x8F", "USB / BLE", 3u },
+    };
+    u32 idx = (chk < 10u) ? (u32)chk : 0u;
+    *out_top   = k_chk[idx].top;
+    *out_left  = (k_chk[idx].dyn == 2u && !src) ? NULL : k_chk[idx].left;
+    *out_right = (k_chk[idx].dyn == 1u || k_chk[idx].dyn == 2u) ? (src ? src : k_chk[idx].right)
+               : (k_chk[idx].dyn == 3u)                         ? (ver ? ver : k_chk[idx].right)
+                                                                : k_chk[idx].right;
+    return (chk == (u8)OTA_CHK_CHECKING) ? 0u : 1u;
 #else
     *out_top = "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9";
     *out_left = NULL;
@@ -1347,7 +1371,12 @@ void ui_cv_icon_ble(CvCtx *ctx, i32 x, i32 y, u32 big) {
         bg = COL_TFT_BLE;
         fg = COL_TFT_FG;
     }
+#if defined(UI_FIXED_MODE) && (UI_FIXED_MODE == 0u || UI_FIXED_MODE == 1u)
+    (void)big;
+    {
+#else
     if (!big) {
+#endif
         ui_cv_round_fill(ctx, x, y, 7, 9, bg);
         for (i32 c = 0; c < 5; c++) {
             u8 bits = k_ui_glyph_ble_5x7[c];
@@ -1355,6 +1384,7 @@ void ui_cv_icon_ble(CvCtx *ctx, i32 x, i32 y, u32 big) {
                 if ((bits >> r) & 1u) ui_cv_pset(ctx, x + 1 + c, y + 1 + r, fg);
             }
         }
+#if !(defined(UI_FIXED_MODE) && (UI_FIXED_MODE == 0u || UI_FIXED_MODE == 1u))
     } else {
         ui_cv_round_fill(ctx, x, y, 14, 16, bg);
         UiStyle saved = ui_cv_get_style(ctx);
@@ -1362,6 +1392,7 @@ void ui_cv_icon_ble(CvCtx *ctx, i32 x, i32 y, u32 big) {
         ctx->scale = 2;
         ui_cv_draw_glyph(ctx, x + 2, y + 1, k_ui_glyph_ble_5x7, fg);
         ui_cv_set_style(ctx, saved);
+#endif
     }
 }
 
@@ -1385,17 +1416,26 @@ void ui_cv_icon_env(CvCtx *ctx, i32 x, i32 y, i32 w, i32 h, u32 filled) {
     for (i32 i = 0; i <= span; i++) {
         i32 dy = (i32)mc_udiv32((u32)i * (u32)hh, (u32)span);
         ui_cv_pset(ctx, x + 2 + i, y + 2 + dy, flap_col);
-        if (hw >= 14) ui_cv_pset(ctx, x + 2 + i, y + 3 + dy, flap_col);
         ui_cv_pset(ctx, x + hw * 2 - 3 - i, y + 2 + dy, flap_col);
-        if (hw >= 14) ui_cv_pset(ctx, x + hw * 2 - 3 - i, y + 3 + dy, flap_col);
+#if !(defined(UI_FIXED_MODE) && (UI_FIXED_MODE == 0u || UI_FIXED_MODE == 1u))
+        if (hw >= 14) {
+            ui_cv_pset(ctx, x + 2 + i, y + 3 + dy, flap_col);
+            ui_cv_pset(ctx, x + hw * 2 - 3 - i, y + 3 + dy, flap_col);
+        }
+#endif
     }
 }
 
 void ui_cv_icon_beacon(CvCtx *ctx, i32 x, i32 y, i32 r, u32 flood) {
     u32 epd = cv_is_epd(ctx);
+#if defined(UI_FIXED_MODE) && (UI_FIXED_MODE == 0u || UI_FIXED_MODE == 1u)
+    i32 t = 1;
+    i32 dot = 3;
+#else
     i32 t = (r >= 14) ? 2 : 1;
-    ui_cv_fill_rect(ctx, x - (t >> 1), y, t, r + 1, ctx->acc);
     i32 dot = (r >= 14) ? 5 : 3;
+#endif
+    ui_cv_fill_rect(ctx, x - (t >> 1), y, t, r + 1, ctx->acc);
     ui_cv_fill_rect(ctx, x - (dot >> 1), y - (dot >> 1), dot, dot, ctx->acc);
     i32 bw = (i32)mc_udiv32((u32)r, 3u);
     if (bw < 3) bw = 3;
@@ -1419,25 +1459,9 @@ void ui_cv_icon_beacon(CvCtx *ctx, i32 x, i32 y, i32 r, u32 flood) {
     }
 }
 
-void ui_cv_sat(CvCtx *ctx, i32 x, i32 y, i32 sz) {
-    u32 epd = cv_is_epd(ctx);
-    i32 d = (sz >= 14) ? 4 : 3;
-    ui_cv_fill_rect(ctx, x + 1, y + sz - d - 1, d, d, ctx->acc);
-
-    i32 r1 = sz >> 1;
-    if (r1 < 4) r1 = 4;
-    for (i32 i = 0; i <= r1; i++) {
-        i32 o = (i32)ui_isqrt((u32)(r1 * r1 - i * i));
-        ui_cv_pset(ctx, x + 2 + i, y + sz - 3 - o, ctx->fg);
-        ui_cv_pset(ctx, x + 2 + o, y + sz - 3 - i, ctx->fg);
-        if (epd) {
-            ui_cv_pset(ctx, x + 2 + i, y + sz - 4 - o, ctx->fg);
-            ui_cv_pset(ctx, x + 3 + o, y + sz - 3 - i, ctx->fg);
-        }
-    }
-    i32 r2 = sz - 3;
-    for (i32 i = 0; i <= r2; i++) {
-        i32 o = (i32)ui_isqrt((u32)(r2 * r2 - i * i));
+static void ui_cv_sat_arc(CvCtx *ctx, i32 x, i32 y, i32 sz, i32 r, u32 epd) {
+    for (i32 i = 0; i <= r; i++) {
+        i32 o = (i32)ui_isqrt((u32)(r * r - i * i));
         ui_cv_pset(ctx, x + 2 + i, y + sz - 3 - o, ctx->fg);
         ui_cv_pset(ctx, x + 2 + o, y + sz - 3 - i, ctx->fg);
         if (epd) {
@@ -1447,10 +1471,29 @@ void ui_cv_sat(CvCtx *ctx, i32 x, i32 y, i32 sz) {
     }
 }
 
+void ui_cv_sat(CvCtx *ctx, i32 x, i32 y, i32 sz) {
+    u32 epd = cv_is_epd(ctx);
+#if defined(UI_FIXED_MODE) && (UI_FIXED_MODE == 0u || UI_FIXED_MODE == 1u)
+    i32 d = 3;
+#else
+    i32 d = (sz >= 14) ? 4 : 3;
+#endif
+    ui_cv_fill_rect(ctx, x + 1, y + sz - d - 1, d, d, ctx->acc);
+
+    i32 r1 = sz >> 1;
+    if (r1 < 4) r1 = 4;
+    ui_cv_sat_arc(ctx, x, y, sz, r1, epd);
+    ui_cv_sat_arc(ctx, x, y, sz, sz - 3, epd);
+}
+
 void ui_cv_hold_pill(CvCtx *ctx, i32 x, i32 y, i32 h, const char *label) {
     UiStyle st = ui_cv_get_style(ctx);
     u32 cap_h = ui_style_cap_h(st);
+#if defined(UI_FIXED_MODE) && (UI_FIXED_MODE == 0u || UI_FIXED_MODE == 1u)
+    u32 is_big = 0u;
+#else
     u32 is_big = (cap_h >= 12u) ? 1u : 0u;
+#endif
     i32 tw = (i32)ui_cv_utf8_width_st(label, st);
     i32 pad = is_big ? 6 : 4;
     i32 ring = is_big ? (h - 6) : (h - 4);

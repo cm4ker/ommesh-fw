@@ -10,6 +10,37 @@
 /* UI constants not in mc_consts.h */
 #define UI_DEFAULT_TIMEOUT_MS   15000u
 
+/* Compile-time single-surface specialization for concrete board firmware builds.
+ * Generic builds (QEMU test suites, ui_preview) leave UI_FIXED_MODE undefined
+ * so all 6 surfaces and both fonts remain compiled in. */
+#if defined(TARGET_BOARD_PROMICRO) || defined(TARGET_BOARD_HELTEC_V4) || \
+    defined(TARGET_BOARD_HELTEC_V4_R8) || defined(TARGET_BOARD_HELTEC_V3) || \
+    defined(TARGET_BOARD_T3S3)
+#define UI_FIXED_MODE   0u
+#elif defined(TARGET_BOARD_T096)
+#define UI_FIXED_MODE   1u
+#elif defined(TARGET_BOARD_T114)
+#define UI_FIXED_MODE   2u
+#elif defined(TARGET_BOARD_T_ECHO)
+#define UI_FIXED_MODE   3u
+#elif defined(TARGET_BOARD_MESH_POCKET) || defined(TARGET_BOARD_HELTEC_PAPER)
+#define UI_FIXED_MODE   4u
+#elif defined(TARGET_BOARD_M5STACK_E22)
+#define UI_FIXED_MODE   5u
+#endif
+
+#if defined(UI_FIXED_MODE)
+#define UI_HAS_OLED     (UI_FIXED_MODE == 0u)
+#define UI_HAS_RGB565   (UI_FIXED_MODE == 1u || UI_FIXED_MODE == 2u || UI_FIXED_MODE == 5u)
+#define UI_HAS_EPD      (UI_FIXED_MODE == 3u || UI_FIXED_MODE == 4u)
+#define UI_HAS_8X11     (UI_FIXED_MODE != 0u)
+#else
+#define UI_HAS_OLED     1
+#define UI_HAS_RGB565   1
+#define UI_HAS_EPD      1
+#define UI_HAS_8X11     1
+#endif
+
 #define UI_INTENT_NONE          0u
 #define UI_INTENT_NEXT          1u
 #define UI_INTENT_BACK          2u
@@ -87,15 +118,25 @@ typedef struct {
 
 static inline u32 ui_style_cap_h(UiStyle st) {
     u32 sc = st.scale ? (u32)st.scale : 1u;
+#if UI_HAS_8X11
     return ((st.font == UI_FONT_8X11) ? 9u : 7u) * sc;
+#else
+    return 7u * sc;
+#endif
 }
 static inline u32 ui_style_cell_h(UiStyle st) {
     u32 sc = st.scale ? (u32)st.scale : 1u;
+#if UI_HAS_8X11
     return ((st.font == UI_FONT_8X11) ? 11u : 7u) * sc;
+#else
+    return 7u * sc;
+#endif
 }
 static inline u32 ui_style_line_step(UiStyle st) {
     u32 sc = st.scale ? (u32)st.scale : 1u;
+#if UI_HAS_8X11
     if (st.font == UI_FONT_8X11) return 13u * sc;
+#endif
     return (sc == 1u) ? 10u : ((sc == 2u) ? 18u : (9u * sc));
 }
 static inline void ui_cv_set_style(CvCtx *ctx, UiStyle st) {
@@ -115,6 +156,7 @@ extern const u8 k_ui_glyph_ellipsis_5x7[5];
 extern const u8 k_ui_font_ascii_5x7[95 * 5];
 extern const u8 k_ui_font_cyr_5x7[33 * 5];
 extern const u8 k_ui_font_cyr_lo_5x7[33 * 5];
+#if UI_HAS_8X11
 extern const u8 k_ui_glyph_flame_8x11[11];
 extern const u8 k_ui_glyph_middot_8x11[11];
 extern const u8 k_ui_glyph_ellipsis_8x11[11];
@@ -122,6 +164,7 @@ extern const u8 k_ui_glyph_emdash_8x11[11];
 extern const u8 k_ui_font_ascii_8x11[95 * 11];
 extern const u8 k_ui_font_cyr_8x11[33 * 11];
 extern const u8 k_ui_font_cyr_lo_8x11[33 * 11];
+#endif
 extern const char * const k_ui_comp_titles[UI_COMP_PAGES];
 extern const char * const k_ui_rptr_titles[UI_RPTR_MAX_PAGES];
 

@@ -820,7 +820,40 @@ def nrf_max_app_size(board: str, role: str) -> int | None:
     """Largest image that does not overlap the OTA staging area in internal flash (None = external)."""
     if board == "t-echo":
         return None
+    if board not in BOARDS or BOARDS[board]["mcu"] != "nrf52840":
+        return None
     return (0x60000 if role == "repeater" else 0x57000) - 0x26000
+
+
+def nrf_stage_cap(board: str, role: str) -> int | None:
+    """In-place internal-flash OTA staging capacity in bytes (None = external QSPI / dual-slot)."""
+    if board == "t-echo":
+        return None
+    if board not in BOARDS or BOARDS[board]["mcu"] != "nrf52840":
+        return None
+    if role == "repeater":
+        return 0x38000 if board == "t096" else 0x78000
+    return 0x33000
+
+
+NRF_T096_LEGACY_STAGE_CAP = 0x31000  # T096 companion staging cap in releases <= r363
+
+
+def check_nrf_delta_fits(
+    board: str,
+    role: str,
+    new_bin_size: int,
+    patch_size: int,
+    stage_cap: int | None = None,
+) -> tuple[bool, int, int]:
+    """Verify exact in-place delta staging room: align4k(patch) + align4k(new_bin) <= cap."""
+    cap = nrf_stage_cap(board, role) if stage_cap is None else stage_cap
+    araw = (new_bin_size + 4095) & ~4095
+    asize = (patch_size + 4095) & ~4095
+    need = araw + asize
+    if cap is None:
+        return True, need, 0
+    return need <= cap, need, cap
 
 
 def check_nrf_staging_room(board: str, role: str, size: int) -> None:

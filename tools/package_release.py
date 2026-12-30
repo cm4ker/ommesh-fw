@@ -124,6 +124,22 @@ def _find_base_files(base_dirs: list[Path], ota_board: str, role: str) -> list[t
     return found
 
 
+def _mcfd_patch_info(mcfd_path: Path, base_path: Path) -> tuple[int, int, int | None]:
+    """Return (new_img_len, zpatch_len, base_counter_or_None) from signed .mcfd / base files."""
+    import ota_sign
+    raw = mcfd_path.read_bytes()
+    env, env_len = ota_sign.Envelope.parse(raw)
+    zpatch_len = max(0, len(raw) - (env_len + 36))
+    base_counter = None
+    if base_path.suffix.lower() == ".mcfw":
+        try:
+            benv, _ = ota_sign._open_mcfw(base_path)
+            base_counter = benv.manifest.counter
+        except Exception:
+            base_counter = None
+    return env.manifest.image_len, zpatch_len, base_counter
+
+
 def _build_one_delta(
     sign_cmd: list[str],
     base_lbl: str,
@@ -133,6 +149,8 @@ def _build_one_delta(
     root_fp: str,
     owner_fp: str,
     lora_limit: int,
+    board: str = "",
+    role: str = "",
 ) -> dict:
     subprocess.run(
         [*sign_cmd, "delta", str(base_path), str(mcfw_path), "-o", str(mcfd_path)],
@@ -143,12 +161,28 @@ def _build_one_delta(
         dvcmd += ["--owner", owner_fp]
     subprocess.run(dvcmd, capture_output=True, text=True, check=True)
     dsize = mcfd_path.stat().st_size
+    fits_staging = True
+    stage_need = 0
+    stage_cap = 0
+    if board in INPLACE_NRF_BOARDS:
+        new_img_len, zpatch_len, base_ctr = _mcfd_patch_info(mcfd_path, base_path)
+        cap_override = (
+            toolchain.NRF_T096_LEGACY_STAGE_CAP
+            if (board == "t096" and role == "companion" and base_ctr is not None and base_ctr <= 363)
+            else None
+        )
+        fits_staging, stage_need, stage_cap = toolchain.check_nrf_delta_fits(
+            board, role, new_img_len, zpatch_len, stage_cap=cap_override
+        )
     return {
         "base": base_lbl,
         "base_file": base_path.name,
         "file": mcfd_path.name,
         "size": dsize,
-        "fits_lora_auto": dsize <= lora_limit,
+        "fits_staging": fits_staging,
+        "stage_need": stage_need,
+        "stage_cap": stage_cap,
+        "fits_lora_auto": (dsize <= lora_limit) and fits_staging,
     }
 
 
@@ -187,7 +221,7 @@ def _stage_signed_ota(
     staged_ota.append(root_txt_path)
 
     rows: list[dict] = []
-    delta_jobs: list[tuple[int, str, Path, Path, Path, int]] = []
+    delta_jobs: list[tuple[int, str, Path, Path, Path, int, str, str]] = []
 
     for board, cfg in toolchain.BOARDS.items():
         ota_board = OTA_SIGN_BOARDS[board]
@@ -242,15 +276,16 @@ def _stage_signed_ota(
             for base_lbl, base_path in _find_base_files(base_dirs, ota_board, role):
                 mcfd_name = f"{ota_board}-{role}-{version}-r{counter}.from-{base_lbl}.mcfd"
                 mcfd_path = out_dir / mcfd_name
-                delta_jobs.append((row_idx, base_lbl, base_path, mcfw_path, mcfd_path, lora_limit))
+                delta_jobs.append((row_idx, base_lbl, base_path, mcfw_path, mcfd_path, lora_limit, board, role))
 
     if delta_jobs:
         with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
             futs = {
                 pool.submit(
-                    _build_one_delta, sign_cmd, base_lbl, base_path, mcfw_path, mcfd_path, root_fp, owner_fp, lora_limit
+                    _build_one_delta, sign_cmd, base_lbl, base_path, mcfw_path, mcfd_path,
+                    root_fp, owner_fp, lora_limit, board, role,
                 ): (row_idx, mcfd_path)
-                for (row_idx, base_lbl, base_path, mcfw_path, mcfd_path, lora_limit) in delta_jobs
+                for (row_idx, base_lbl, base_path, mcfw_path, mcfd_path, lora_limit, board, role) in delta_jobs
             }
             for fut in as_completed(futs):
                 row_idx, mcfd_path = futs[fut]
@@ -269,15 +304,23 @@ def _stage_signed_ota(
         "| Цель | `.mcfw` | Дельты `.mcfd` | Режим OTA |",
         "|---|---:|---|---|",
     ]
+    staging_failures: list[str] = []
     for r in rows:
         target = f"`{r['ota_board']}-{r['role']}`"
         mcfw_s = f"{r['mcfw_size'] / 1024:.1f} KiB"
         if r["deltas"]:
             dparts = []
             for d in r["deltas"]:
-                flag = "OK LoRa" if d["fits_lora_auto"] else "OVER LoRa limit"
+                if not d.get("fits_staging", True):
+                    flag = f"OVER staging ({d['stage_need'] // 1024}K/{d['stage_cap'] // 1024}K)"
+                elif d["fits_lora_auto"]:
+                    flag = "OK LoRa"
+                else:
+                    flag = "OVER LoRa limit"
                 dparts.append(f"`{d['base']}`: {d['size'] / 1024:.1f} KiB ({flag})")
             delta_s = "<br>".join(dparts)
+            if r["board"] in INPLACE_NRF_BOARDS and not any(d.get("fits_staging", True) for d in r["deltas"]):
+                staging_failures.append(f"{r['ota_board']}-{r['role']}: {delta_s}")
         else:
             delta_s = "—"
         delta_lines.append(f"| {target} | {mcfw_s} | {delta_s} | {r['ota_mode']} |")
@@ -285,6 +328,11 @@ def _stage_signed_ota(
     deltas_md = out_dir / "DELTAS.md"
     deltas_md.write_text("\n".join(delta_lines), encoding="utf-8", newline="\n")
     staged_ota.append(deltas_md)
+    if staging_failures:
+        raise RuntimeError(
+            "In-place nRF52840 OTA staging overflow — no published delta fits:\n  "
+            + "\n  ".join(staging_failures)
+        )
 
     return staged_ota, rows, root_fp, owner_fp
 

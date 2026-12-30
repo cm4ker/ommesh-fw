@@ -185,6 +185,19 @@ u32 mc_companion_ota_check_trigger(NodeState *node, void *ota_sess, Packet *out_
             memcpy(plain + 12u, tail + 0u,  12u);
             u32 cap = mc_rd_le32(info + 1u);
             if (cap != 0u && cap < max_file) max_file = cap;
+            u32 bid = node->board_id;
+            if (cap != 0u && (bid == BOARD_PROMICRO || bid == BOARD_T114 ||
+                              bid == BOARD_T096 || bid == BOARD_MESHPOCKET)) {
+                u32 cap23 = mc_udiv32(cap * 2u, 3u);
+                if (max_file > cap23) max_file = cap23;
+                u32 rlen = mc_rd_le32(tail + 0u);
+                if (rlen != 0u) {
+                    u32 arun = (rlen + 4095u) & ~4095u;
+                    u32 floor_img = (arun > 16384u) ? (arun - 16384u) : 0u;
+                    u32 room = (cap > floor_img) ? (cap - floor_img) : 0u;
+                    if (room != 0u && max_file > room) max_file = room;
+                }
+            }
             got_meta = 1u;
         }
     }

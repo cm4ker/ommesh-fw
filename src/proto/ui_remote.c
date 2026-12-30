@@ -13,56 +13,66 @@
 #include "mc_ui.h"
 #include "mc_board.h"
 
-static void put_s(u8 *out, u32 cap, u32 *pos, const char *s) {
+typedef struct {
+    u8 *out;
+    u32 cap;
+    u32 pos;
+} UiFmtBuf;
+
+static __attribute__((noinline)) void put_s(UiFmtBuf *f, const char *s) {
     if (!s) return;
-    while (*s && *pos < cap) out[(*pos)++] = (u8)*s++;
+    while (*s && f->pos < f->cap) f->out[f->pos++] = (u8)*s++;
 }
 
-static void put_u(u8 *out, u32 cap, u32 *pos, u32 v) {
+static __attribute__((noinline)) void put_u(UiFmtBuf *f, u32 v) {
     char tmp[12];
     ui_fmt_u32(tmp, v);
-    put_s(out, cap, pos, tmp);
+    put_s(f, tmp);
 }
 
 static const char *ota_err_name(u32 err) {
-    switch (err) {
-        case OTA_ERR_OK:                return "ok";
-        case OTA_ERR_NO_TARGET:         return "no_target";
-        case OTA_ERR_TOO_LARGE:         return "too_large";
-        case OTA_ERR_BAD_PARAMS:        return "bad_params";
-        case OTA_ERR_NO_SESSION:        return "no_session";
-        case OTA_ERR_FLASH_ERROR:       return "flash_err";
-        case OTA_ERR_INCOMPLETE:        return "incomplete";
-        case OTA_ERR_HASH_MISMATCH:     return "hash_mismatch";
-        case OTA_ERR_BAD_IMAGE:         return "bad_image";
-        case OTA_ERR_BASE_MISMATCH:     return "base_mismatch";
-        case OTA_ERR_UNSIGNED:          return "unsigned";
-        case OTA_ERR_UNTRUSTED:         return "untrusted";
-        case OTA_ERR_WRONG_TARGET:      return "wrong_target";
-        case OTA_ERR_DOWNGRADE:         return "downgrade";
-        case OTA_ERR_BAD_MANIFEST:      return "bad_manifest";
-        case OTA_ERR_NOT_OWNER:         return "not_owner";
-        case OTA_ERR_NO_ROLLBACK_SPACE: return "no_rb_space";
-        case OTA_ERR_NO_ROOT:           return "no_root";
-        case OTA_ERR_INSTALLED:         return "installed";
-        case OTA_ERR_BUSY:              return "busy";
-        default:                        return "err";
-    }
+    static const char * const k_names[20] = {
+        [OTA_ERR_OK]                = "ok",
+        [OTA_ERR_NO_TARGET]         = "no_target",
+        [OTA_ERR_TOO_LARGE]         = "too_large",
+        [OTA_ERR_BAD_PARAMS]        = "bad_params",
+        [OTA_ERR_NO_SESSION]        = "no_session",
+        [OTA_ERR_FLASH_ERROR]       = "flash_err",
+        [OTA_ERR_INCOMPLETE]        = "incomplete",
+        [OTA_ERR_HASH_MISMATCH]     = "hash_mismatch",
+        [OTA_ERR_BAD_IMAGE]         = "bad_image",
+        [OTA_ERR_BASE_MISMATCH]     = "base_mismatch",
+        [OTA_ERR_UNSIGNED]          = "unsigned",
+        [OTA_ERR_UNTRUSTED]         = "untrusted",
+        [OTA_ERR_WRONG_TARGET]      = "wrong_target",
+        [OTA_ERR_DOWNGRADE]         = "downgrade",
+        [OTA_ERR_BAD_MANIFEST]      = "bad_manifest",
+        [OTA_ERR_NOT_OWNER]         = "not_owner",
+        [OTA_ERR_NO_ROOT]           = "no_root",
+        [OTA_ERR_INSTALLED]         = "installed",
+        [OTA_ERR_NO_ROLLBACK_SPACE] = "no_rb_space",
+        [OTA_ERR_BUSY]              = "busy",
+    };
+    return (err < 20u && k_names[err]) ? k_names[err] : "err";
 }
 
 static const char *ota_state_name(u32 st) {
-    switch (st) {
-        case OTA_UI_IDLE:      return "idle";
-        case OTA_UI_RECEIVING: return "rx";
-        case OTA_UI_VERIFYING: return "verify";
-        case OTA_UI_READY:     return "ready";
-        case OTA_UI_ERROR:     return "ERR";
-        case OTA_UI_PROMPT:    return "prompt";
-        default:               return "?";
-    }
+    static const char * const k_states[6] = {
+        [OTA_UI_IDLE]      = "idle",
+        [OTA_UI_PROMPT]    = "prompt",
+        [OTA_UI_RECEIVING] = "rx",
+        [OTA_UI_VERIFYING] = "verify",
+        [OTA_UI_READY]     = "ready",
+        [OTA_UI_ERROR]     = "ERR",
+    };
+    return (st < 6u && k_states[st]) ? k_states[st] : "?";
 }
 
 static u8 resolve_native_surface(const NodeState *node) {
+#if defined(UI_FIXED_MODE)
+    (void)node;
+    return (u8)UI_FIXED_MODE;
+#else
     const McBoardDesc *bd = mc_board_desc();
     u8 bid = node ? node->board_id : 0u;
     if (bd && (bid == 0u || bid == bd->board_id)) {
@@ -82,9 +92,14 @@ static u8 resolve_native_surface(const NodeState *node) {
     if (bid == BOARD_MESHPOCKET || bid == BOARD_HELTEC_PAPER) return 4u; /* 250x122 1-bit EPD */
     if (bid == BOARD_M5STACK_E22) return 5u;                       /* 320x240 RGB565 */
     return 0u;                                                     /* 128x64 1-bit OLED */
+#endif
 }
 
 static void surface_geom(u8 mode, u16 *w, u16 *h, u16 *stride) {
+#if defined(UI_FIXED_MODE)
+    (void)mode;
+    mode = (u8)UI_FIXED_MODE;
+#endif
     switch (mode) {
         case 1u: *w = 160u; *h = 80u;  *stride = 320u; break;
         case 2u: *w = 240u; *h = 135u; *stride = 480u; break;
@@ -100,80 +115,80 @@ u32 mc_ui_format_state(const NodeState *node, u8 *out, u32 cap) {
     UiScreenSnapshot snap;
     mc_ui_get_snapshot(node, &snap);
 
-    u32 pos = 0u;
-    put_s(out, cap, &pos, "> screen=");
-    put_s(out, cap, &pos, snap.screen_on ? "ON" : "OFF");
+    UiFmtBuf f = { out, cap, 0u };
+    put_s(&f, "> screen=");
+    put_s(&f, snap.screen_on ? "ON" : "OFF");
 
-    put_s(out, cap, &pos, " page=");
+    put_s(&f, " page=");
     if (snap.page < UI_PAGE_OTA_STATUS) {
-        put_u(out, cap, &pos, snap.page);
-        put_s(out, cap, &pos, "/");
-        put_u(out, cap, &pos, snap.page_cnt);
+        put_u(&f, snap.page);
+        put_s(&f, "/");
+        put_u(&f, snap.page_cnt);
     } else if (snap.page == UI_PAGE_POWEROFF) {
-        put_s(out, cap, &pos, "POWEROFF");
+        put_s(&f, "POWEROFF");
     } else if (snap.page == UI_PAGE_CATCHUP) {
-        put_s(out, cap, &pos, "CATCHUP");
+        put_s(&f, "CATCHUP");
     } else if (snap.page == UI_PAGE_OTA_PROMPT) {
-        put_s(out, cap, &pos, "OTA_PROMPT");
+        put_s(&f, "OTA_PROMPT");
     } else if (snap.page == UI_PAGE_BLE_PIN) {
-        put_s(out, cap, &pos, "BLE_PIN");
+        put_s(&f, "BLE_PIN");
     } else {
-        put_s(out, cap, &pos, "OTA");
+        put_s(&f, "OTA");
     }
 
     if (node) {
         const char *title = ui_resolve_title(node, snap.is_comp, snap.page);
         if (title && title[0]) {
-            put_s(out, cap, &pos, " (");
-            put_s(out, cap, &pos, title);
-            put_s(out, cap, &pos, ")");
+            put_s(&f, " (");
+            put_s(&f, title);
+            put_s(&f, ")");
         }
     }
 
-    put_s(out, cap, &pos, " mode=");
-    put_s(out, cap, &pos, (snap.ui_mode == UI_MODE_OFF) ? "off"
-                        : (snap.ui_mode == UI_MODE_MANUAL) ? "man" : "auto");
+    put_s(&f, " mode=");
+    put_s(&f, (snap.ui_mode == UI_MODE_OFF) ? "off"
+            : (snap.ui_mode == UI_MODE_MANUAL) ? "man" : "auto");
 
-    put_s(out, cap, &pos, " ota=");
-    put_s(out, cap, &pos, ota_state_name(snap.ota_state));
+    put_s(&f, " ota=");
+    put_s(&f, ota_state_name(snap.ota_state));
     if (snap.ota_state == OTA_UI_ERROR || snap.ota_err != 0u) {
-        put_s(out, cap, &pos, "(");
-        put_u(out, cap, &pos, snap.ota_err);
-        put_s(out, cap, &pos, ":");
-        put_s(out, cap, &pos, ota_err_name(snap.ota_err));
-        put_s(out, cap, &pos, ")");
+        put_s(&f, "(");
+        put_u(&f, snap.ota_err);
+        put_s(&f, ":");
+        put_s(&f, ota_err_name(snap.ota_err));
+        put_s(&f, ")");
     }
     if (snap.ota_state != OTA_UI_IDLE) {
         const u8 *src = (const u8 *)mc_weak_ptr((void *)g_ui_ota_src);
         if (src && src[0]) {
-            put_s(out, cap, &pos, " src=");
-            put_s(out, cap, &pos, (const char *)src);
+            put_s(&f, " src=");
+            put_s(&f, (const char *)src);
         }
         if (snap.ota_total != 0u) {
-            put_s(out, cap, &pos, " ");
-            put_u(out, cap, &pos, snap.ota_done);
-            put_s(out, cap, &pos, "/");
-            put_u(out, cap, &pos, snap.ota_total);
+            put_s(&f, " ");
+            put_u(&f, snap.ota_done);
+            put_s(&f, "/");
+            put_u(&f, snap.ota_total);
         }
         const u8 *ver = (const u8 *)mc_weak_ptr((void *)g_ui_ota_ver);
         if (ver && ver[0]) {
-            put_s(out, cap, &pos, " ver=");
-            put_s(out, cap, &pos, (const char *)ver);
+            put_s(&f, " ver=");
+            put_s(&f, (const char *)ver);
         }
     }
 
-    if (snap.pin_act) put_s(out, cap, &pos, " pin=1");
+    if (snap.pin_act) put_s(&f, " pin=1");
     if (snap.is_comp && snap.unread) {
-        put_s(out, cap, &pos, " msg=");
-        put_u(out, cap, &pos, snap.unread);
+        put_s(&f, " msg=");
+        put_u(&f, snap.unread);
     }
     if (node && node->batt_mv != 0u) {
         char vb[16];
         ui_fmt_volts(vb, node->batt_mv, 0u);
-        put_s(out, cap, &pos, " batt=");
-        put_s(out, cap, &pos, vb);
+        put_s(&f, " batt=");
+        put_s(&f, vb);
     }
-    return pos;
+    return f.pos;
 }
 
 u32 mc_ui_cli_screen(const NodeState *node, const u8 *arg, u32 arg_len, u8 *out, u32 cap) {
@@ -262,7 +277,11 @@ u32 mc_ui_handle_screen_bin(const NodeState *node, const u8 *in, u32 in_len, u8 
     if (kind == 1u && in_len >= 9u) {
         u8 mode = in[3];
         if (mode == 0xFFu) mode = resolve_native_surface(node);
+#if defined(UI_FIXED_MODE)
+        if (mode != (u8)UI_FIXED_MODE) return 0u;
+#else
         if (mode > 5u) return 0u;
+#endif
 
         u16 sw = 128u, sh = 64u, stride = 128u;
         surface_geom(mode, &sw, &sh, &stride);

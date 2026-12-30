@@ -299,15 +299,27 @@ def cmd_delta_report(args: argparse.Namespace) -> int:
                 for tag in compare_tags:
                     matches = sorted(base_map[tag].glob(f"{ota_board}-{role}-*.mcfw"))
                     if matches:
-                        jobs_list.append((f"{ota_board}-{role}", tag, matches[0], new_bin, lora_limit))
+                        jobs_list.append((board, role, f"{ota_board}-{role}", tag, matches[0], new_bin, lora_limit))
 
-        def _calc(target: str, tag: str, base_mcfw: Path, new_bin: Path, lora_limit: int):
-            _, base_img = ota_sign._open_mcfw(base_mcfw)
+        def _calc(board: str, role: str, target: str, tag: str, base_mcfw: Path, new_bin: Path, lora_limit: int):
+            benv, base_img = ota_sign._open_mcfw(base_mcfw)
             new_img = new_bin.read_bytes()
             patch = ota_sign.bsdiff_diff(base_img, new_img)
             zpatch = ota_sign.compress_zlib(patch, use_zopfli=not args.fast)
             est_size = len(zpatch) + 220  # envelope + 36B base header
-            return target, tag, est_size, lora_limit
+            fits_stage = True
+            stage_need = 0
+            stage_cap = 0
+            if board in package_release.INPLACE_NRF_BOARDS:
+                cap_ovr = (
+                    toolchain.NRF_T096_LEGACY_STAGE_CAP
+                    if (board == "t096" and role == "companion" and benv.manifest.counter <= 363)
+                    else None
+                )
+                fits_stage, stage_need, stage_cap = toolchain.check_nrf_delta_fits(
+                    board, role, len(new_img), len(zpatch), stage_cap=cap_ovr
+                )
+            return target, tag, est_size, lora_limit, fits_stage, stage_need, stage_cap
 
         results = []
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
@@ -322,14 +334,21 @@ def cmd_delta_report(args: argparse.Namespace) -> int:
             "| Target | From Release | Est. `.mcfd` | LoRa Budget | Status |",
             "|---|---|---:|---:|---|",
         ]
-        for target, tag, est, lim in results:
-            ok = est <= lim
-            st = "OK" if ok else "OVER LORA LIMIT"
-            if not ok:
+        for target, tag, est, lim, fits_stage, stage_need, stage_cap in results:
+            if not fits_stage:
+                st = f"OVER STAGING ({stage_need // 1024}K/{stage_cap // 1024}K)"
+                print(
+                    f"::warning title=Delta over nRF staging::{target} from {tag} needs "
+                    f"{stage_need // 1024} KiB > {stage_cap // 1024} KiB staging"
+                )
+            elif est > lim:
+                st = "OVER LORA LIMIT"
                 print(
                     f"::warning title=Delta over LoRa limit::{target} from {tag} is {est / 1024:.1f} KiB "
                     f"(limit {lim / 1024:.1f} KiB)"
                 )
+            else:
+                st = "OK"
             lines.append(f"| `{target}` | `{tag}` | {est / 1024:.1f} KiB | {lim / 1024:.1f} KiB | {st} |")
         lines.append("")
         md = "\n".join(lines)
@@ -584,22 +603,24 @@ def cmd_promote(args: argparse.Namespace) -> int:
             if base_dir.exists():
                 base_dirs.append(base_dir)
 
+        board_by_ota = {ota: board for board, ota in package_release.OTA_SIGN_BOARDS.items()}
         delta_jobs = []
         delta_rows: dict[tuple[str, str], list[dict]] = {k: [] for k in promoted_map}
         for (bname, rname), out_mcfw in sorted(promoted_map.items()):
+            local_board = board_by_ota.get(bname, "")
             lora_limit = package_release.LORA_LIMIT_T096 if bname in ("heltec-t096", "heltec-mesh-pocket") else package_release.LORA_LIMIT_DEFAULT
             for base_lbl, base_path in package_release._find_base_files(base_dirs, bname, rname):
                 mcfd_path = out_dir / f"{bname}-{rname}-{stable_version}-r{counter}.from-{base_lbl}.mcfd"
-                delta_jobs.append(((bname, rname), base_lbl, base_path, out_mcfw, mcfd_path, lora_limit))
+                delta_jobs.append(((bname, rname), local_board, rname, base_lbl, base_path, out_mcfw, mcfd_path, lora_limit))
 
         if delta_jobs:
             with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
                 futs = {
                     pool.submit(
                         package_release._build_one_delta,
-                        sign_cmd, base_lbl, base_path, out_mcfw, mcfd_path, root_fp, "", lora_limit,
+                        sign_cmd, base_lbl, base_path, out_mcfw, mcfd_path, root_fp, "", lora_limit, local_board, rname,
                     ): (key, mcfd_path)
-                    for (key, base_lbl, base_path, out_mcfw, mcfd_path, lora_limit) in delta_jobs
+                    for (key, local_board, rname, base_lbl, base_path, out_mcfw, mcfd_path, lora_limit) in delta_jobs
                 }
                 for fut in as_completed(futs):
                     key, mcfd_path = futs[fut]
@@ -609,7 +630,6 @@ def cmd_promote(args: argparse.Namespace) -> int:
         # Build the stable manifest.json (same schema as package_release.py) for the promoted
         # asset set. The dev manifest cannot be reused as-is: it still names dev-version .mcfw
         # files with dev hashes and channel=dev.
-        board_by_ota = {ota: board for board, ota in package_release.OTA_SIGN_BOARDS.items()}
         manifest_targets = []
         for (bname, rname), out_mcfw in sorted(promoted_map.items()):
             local_board = board_by_ota.get(bname, "")

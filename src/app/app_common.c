@@ -33,10 +33,10 @@ FwState    g_fw_st    __attribute__((aligned(4)));
 #if defined(ROLE_COMPANION)
 /* Companion flash map (promicro/t114/t096/mesh-pocket):
  *   0x26000..0x56FFF (196 KiB) running app
- *   0x57000..0x89FFF (204 KiB std / 196 KiB t096) OTA staging (below BLE_BONDS @ 0x8A000) */
+ *   0x57000..0x89FFF (204 KiB) OTA staging (below BLE_BONDS @ 0x8A000) */
 #define OTA_NRF_STAGE_BASE      0x00057000u
 #define OTA_NRF_STAGE_CAP_STD   0x00033000u
-#define OTA_NRF_STAGE_CAP_T096  0x00031000u
+#define OTA_NRF_STAGE_CAP_T096  0x00033000u
 #else
 /* Repeater flash map (promicro/t114):
  *   0x26000..0x5FFFF (232 KiB) running app
@@ -246,11 +246,6 @@ u32 _app_ota_activate(void *ctx, u32 img_len, u32 allow_no_rollback) {
 #endif
     {
         if (img_len > OTA_NRF_MAX_APP_LEN) return OTA_ERR_TOO_LARGE;
-        if (g_nrf_sim_flash_ptr == 0u) {
-            mc_inplace_build_plan((const u8 *)(uintptr_t)SD_APP_VECTORS, OTA_SECTOR_SIZE,
-                                  (const u8 *)(uintptr_t)OTA_NRF_STAGE_BASE, OTA_SECTOR_SIZE,
-                                  OTA_SECTOR_SIZE, g_plan_buf, sizeof(g_plan_buf));
-        }
     }
 
     u32 trial_sec = arm_trial_sector(kind);
