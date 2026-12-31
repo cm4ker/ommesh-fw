@@ -194,7 +194,7 @@ u8  g_mcep_last_dgram[192];
 
 static const char k_mcep_ver[] = OMMESH_FW_VER;
 
-static u8 mcep_resolve_board(const NodeState *node) {
+u8 mc_mcep_resolve_board(const NodeState *node) {
     const McBoardDesc *bd = mc_board_desc();
     u8 bid = node ? node->board_id : 0u;
     if (bd && (bid == 0u || bid == bd->board_id)) {
@@ -346,7 +346,7 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         if (out_cap < base) {
             return 0;
         }
-        u8 wb = mcep_resolve_board(node);
+        u8 wb = mc_mcep_resolve_board(node);
         u8 wr = (node && node->role == MC_ADV_TYPE_CHAT) ? MCEP_ROLE_COMPANION : MCEP_ROLE_REPEATER;
         u32 max_feats = (out_cap - base) >> 1;
         if (max_feats > 64u) max_feats = 64u;

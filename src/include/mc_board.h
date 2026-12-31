@@ -119,7 +119,6 @@ _Static_assert(offsetof(McBoardDesc, comp_store_size) == BDESC_COMP_STORE_SIZE, 
 _Static_assert(offsetof(McBoardDesc, sync_word_lo)    == BDESC_SYNC_WORD_LO,    "sync_word_lo offset");
 _Static_assert(offsetof(McBoardDesc, ota_stage_kind)  == BDESC_OTA_STAGE_KIND,  "ota_stage_kind offset");
 _Static_assert(offsetof(McBoardDesc, flash_mb)        == BDESC_FLASH_MB,        "flash_mb offset");
-
 _Static_assert(offsetof(McBoardDesc, max_tx_dbm)      == BDESC_MAX_TX_DBM,      "max_tx_dbm offset");
 
 extern const McBoardDesc g_board_desc __attribute__((weak));

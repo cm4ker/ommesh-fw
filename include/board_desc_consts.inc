@@ -109,5 +109,5 @@
 .equ BDESC_SYNC_WORD_LO,        76
 .equ BDESC_OTA_STAGE_KIND,      77
 .equ BDESC_FLASH_MB,            78
-.equ BDESC_MAX_TX_DBM,           79
+.equ BDESC_MAX_TX_DBM,          79
 .equ BDESC_SIZE,                80

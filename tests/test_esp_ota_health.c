@@ -35,6 +35,14 @@ static void reset_ota_case(void) {
 }
 
 int test_main(void) {
+    const u32 size = 2u * FWSHARE_SLOT_SIZE + 0x80000u;
+    assert(esp_fwstore_slots(0x10000u, size, 0x7F000u) == 2u);
+    assert(esp_fwstore_slots(0x10000u, size, 0x7F001u) == 1u);
+    assert(esp_fwstore_slots(0x10000u, size, 0x7F001u + FWSHARE_SLOT_SIZE) == 0u);
+    assert(esp_fwstore_slots(0x10000u, size, 0u) == 0u);
+    assert(esp_fwstore_slots(0xFFFF0000u, size, 1u) == 0u);
+    t_pass("esp_fwstore_slot_guard");
+
     reset_ota_case();
     app_plat_ota_confirm(0u, 1u);
     app_plat_ota_deferred_confirm(60000u, 0u);

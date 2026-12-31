@@ -134,6 +134,7 @@ extern void mc_wifi_rt_set_node(void *node);
 /* Exercise the device query fallback without starting the MQTT poller. */
 NodeState g_node_state;
 extern u32 mc_companion_handle_tcp(NodeState *, const u8 *, u32, u8 *);
+extern u32 mc_companion_handle_frame(NodeState *, const u8 *, u32, u8 *, u32);
 extern u32 g_comp_ble_pin, g_comp_app_ver;
 extern u8 g_comp_active_link;
 extern void mc_wifi_rt_comp_bind(u32 (*handler)(const u8 *, u32, u8 *));
@@ -1591,7 +1592,13 @@ static void test_wifi_apps(void) {
                 static NodeState n;
                 memset(&n, 0, sizeof(n));
                 n.radio.tx_power = 10;
-                u8 resp[64];
+                u8 resp[128];
+                const u8 set[] = { COMP_FRAME_IN, 2u, 0u, CMD_SET_RADIO_TX_POWER, 11u };
+                const u8 start[] = { COMP_FRAME_IN, 1u, 0u, CMD_APP_START };
+                CHECK(mc_companion_handle_frame(&n, set, sizeof(set), resp, sizeof(resp)) >= 4u &&
+                      resp[3] == RESP_CODE_ERR && n.radio.tx_power == 10, "V4 rejects binary TX above limit");
+                CHECK(mc_companion_handle_frame(&n, start, sizeof(start), resp, sizeof(resp)) >= 7u &&
+                      resp[6] == 10u, "V4 self info advertises FEM limit");
                 CHECK(mc_cli_radio_prefs(&n, 1u, 0u, (const u8 *)"set tx 22", 9u, resp, sizeof(resp)) >= 5u &&
                       memcmp(resp, "Error", 5u) == 0 && n.radio.tx_power == 10, "V4 repeater rejects unsafe TX");
                 CHECK(mc_cli_radio_prefs(&n, 1u, 1u, (const u8 *)"set tx 22", 9u, resp, sizeof(resp)) >= 5u &&

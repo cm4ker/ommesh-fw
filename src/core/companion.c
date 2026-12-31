@@ -594,7 +594,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         cmp_put8(&w, RESP_CODE_SELF_INFO);
         cmp_put8(&w, node->role ? node->role : MC_ADV_TYPE_CHAT);
         cmp_put8(&w, (u8)node->radio.tx_power);
-        cmp_put8(&w, 22u);
+        cmp_put8(&w, (u8)mc_board_tx_limit(mc_board_desc()));
         cmp_put_bytes(&w, node->pub_key, MC_PUB_KEY_SIZE);
         cmp_put32(&w, (u32)node->lat_udeg);
         cmp_put32(&w, (u32)node->lon_udeg);

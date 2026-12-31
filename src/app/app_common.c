@@ -1068,21 +1068,20 @@ static u32 _esp_spool_fl_erase(void *ctx, u32 addr) {
 }
 #endif
 
-void app_plat_fwstore_mount(void) {
-    u32 len = mc_ota_running_image_length(&g_ota_sess);
-    u32 slots = 0u;
-    if (len && g_esp_run_base && (g_esp_run_base & 4095u) == 0u &&
-        (g_esp_run_size & 4095u) == 0u && g_esp_run_size <= 0xFFFFFFFFu - g_esp_run_base) {
-        for (u32 n = 2u; n != 0u; n--) {
-            u32 reserve = n * FWSHARE_SLOT_SIZE;
-            u32 floor = n == 2u ? 0x80000u : 0x60000u;
-            if (g_esp_run_size >= reserve + floor &&
-                len <= g_esp_run_size - reserve - 4096u) {
-                slots = n;
-                break;
-            }
-        }
+/* Leave an erase sector between the running ESP image and the cache. */
+static u32 esp_fwstore_slots(u32 base, u32 size, u32 len) {
+    if (!len || !base || ((base | size) & 4095u) || size > 0xFFFFFFFFu - base) return 0u;
+    for (u32 n = 2u; n != 0u; n--) {
+        u32 reserve = n * FWSHARE_SLOT_SIZE;
+        u32 floor = n == 2u ? 0x80000u : 0x60000u;
+        if (size >= reserve + floor && len <= size - reserve - 4096u) return n;
     }
+    return 0u;
+}
+
+void app_plat_fwstore_mount(void) {
+    u32 slots = esp_fwstore_slots(g_esp_run_base, g_esp_run_size,
+                                 mc_ota_running_image_length(&g_ota_sess));
     if (slots) {
         mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - slots * FWSHARE_SLOT_SIZE,
                         FWSHARE_SLOT_SIZE, slots);
