@@ -945,6 +945,7 @@ u32  mc_room_cli(McRoomState *r, u32 now_sec, const u8 *cmd, u32 cmd_len, u8 *re
 
 /* MCEP v4, ACK Table, ACL & Flood Guard (src/proto/mcep_ext.c) */
 void mc_ack_table_init(void *tbl);
+u8   mc_mcep_resolve_board(const NodeState *node);
 void mc_mcep_queue_reset(void);
 void mc_acl_clear(void);
 u32  mc_acl_add(const u8 *pub6, u8 perm);

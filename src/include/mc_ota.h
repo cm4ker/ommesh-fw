@@ -200,6 +200,7 @@ u8   mc_ota_get_board(const void *s);
 u32  mc_ota_slot_bootable(void);
 u32  mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 void mc_ota_prime_running_info(void *session);
+u32 mc_ota_running_image_length(const void *session);
 /* Channel (OTA_SRC_*) of the next mc_ota_handle_req call; consumed by that call */
 extern u8 g_ota_req_src;
 /* Is this release envelope signed by a pinned root? 1 also when no root is pinned */

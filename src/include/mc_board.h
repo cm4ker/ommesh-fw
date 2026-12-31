@@ -80,7 +80,7 @@ typedef struct McBoardDesc {
     u8          sync_word_lo;     /* +76 0x24 (SX1262) or 0x00 (LR2021) */
     u8          ota_stage_kind;   /* +77 OTA_STAGE_* (0..4) */
     u8          flash_mb;         /* +78 Flash size in MiB (1, 4, 8, 16) */
-    u8          _pad;             /* +79 Reserved = 0 */
+    u8          max_tx_dbm;       /* +79 SX1262 input-power cap; 0 = legacy 22 dBm */
 } McBoardDesc;
 
 _Static_assert(sizeof(McBoardDesc) == BDESC_SIZE, "McBoardDesc size must be 80 bytes");
@@ -119,12 +119,23 @@ _Static_assert(offsetof(McBoardDesc, comp_store_size) == BDESC_COMP_STORE_SIZE, 
 _Static_assert(offsetof(McBoardDesc, sync_word_lo)    == BDESC_SYNC_WORD_LO,    "sync_word_lo offset");
 _Static_assert(offsetof(McBoardDesc, ota_stage_kind)  == BDESC_OTA_STAGE_KIND,  "ota_stage_kind offset");
 _Static_assert(offsetof(McBoardDesc, flash_mb)        == BDESC_FLASH_MB,        "flash_mb offset");
+_Static_assert(offsetof(McBoardDesc, max_tx_dbm)      == BDESC_MAX_TX_DBM,      "max_tx_dbm offset");
 
 extern const McBoardDesc g_board_desc __attribute__((weak));
 extern u32 g_fem_kind __attribute__((weak));
 
 static inline const McBoardDesc *mc_board_desc(void) {
     return (const McBoardDesc *)mc_weak_ptr((void *)&g_board_desc);
+}
+
+/* A board may impose a conservative radio-drive ceiling below the chip limit. */
+static inline i32 mc_board_tx_limit(const McBoardDesc *bd) {
+    return (bd && bd->max_tx_dbm > 0u && bd->max_tx_dbm < 22u) ? (i32)bd->max_tx_dbm : 22;
+}
+
+static inline i8 mc_board_clamp_tx(const McBoardDesc *bd, i32 tx) {
+    i32 max = mc_board_tx_limit(bd);
+    return (i8)(tx < -9 ? -9 : tx > max ? max : tx);
 }
 
 /* GPIO2 identifies the FEM at boot. The user can switch the LNA off on V4.3. */

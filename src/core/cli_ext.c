@@ -2,6 +2,7 @@
  * MeshCore Core — Common Extended CLI Commands (Repeater + Companion)
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_board.h"
 
 extern u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
 extern u8  g_comp_led_en __attribute__((weak));
@@ -483,7 +484,7 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
     }
     if ((pfx = mc_str_starts(cmd, cmd_len, "set tx ")) != 0u) {
         i32 tx = 0;
-        if (!parse_i32_trim(cmd + pfx, cmd_len - pfx, &tx) || tx < -9 || tx > 22) {
+        if (!parse_i32_trim(cmd + pfx, cmd_len - pfx, &tx) || tx < -9 || tx > mc_board_tx_limit(mc_board_desc())) {
             mc_buf_puts(resp, resp_cap, &pos, "Err - out of range");
             return pos;
         }

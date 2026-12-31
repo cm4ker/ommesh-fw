@@ -702,6 +702,7 @@
 #define BDESC_SYNC_WORD_LO               (76)
 #define BDESC_OTA_STAGE_KIND             (77)
 #define BDESC_FLASH_MB                   (78)
+#define BDESC_MAX_TX_DBM                 (79)
 #define BDESC_SIZE                       (80)
 
 /* === From include/ui_consts.inc === */

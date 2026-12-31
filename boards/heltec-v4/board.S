@@ -89,7 +89,7 @@ g_board_desc:
     .byte 0x24                      /* +76 sync_word_lo */
     .byte OTA_STAGE_ESP_PART        /* +77 ota_stage_kind */
     .byte 16                        /* +78 flash_mb */
-    .byte 0                         /* +79 _reserved */
+    .byte 10                        /* +79 max_tx_dbm: conservative existing FEM drive */
     .size g_board_desc, . - g_board_desc
 
     .text

@@ -315,7 +315,7 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             if (cr >= 5u && cr <= 8u) node->radio.cr = (u8)cr;
         } else if ((v = match_pfx(p, "tx=")) != 0) {
             i32 tx = parse_i32(v);
-            if (tx >= -9 && tx <= 22) node->radio.tx_power = (i8)tx;
+            if (tx >= -9 && tx <= 22) node->radio.tx_power = mc_board_clamp_tx(mc_board_desc(), tx);
         } else if ((v = match_pfx(p, "rxgain=")) != 0) {
             u32 g = parse_scaled(v, 1u);
             cp->rx_boosted_gain = g ? 1u : 0u;

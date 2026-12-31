@@ -149,7 +149,7 @@
 | `get radio` / `set radio <f>,<bw>,<sf>,<cr>` | `r, m, c` | `f`: 150..2500 МГц; `bw`: SX1262 (7.8–500 кГц) / LR2021 (31.25–500 кГц), допуск ±250 Гц; `sf`: 5..12; `cr`: 5..8 | `869.618,62.5,8,5` | Нет | Отвечает `OK - reboot to apply` для совместимости, но применяет на лету через `NODE_FLAG_RADIO_DIRTY`; отменяет `tempradio` |
 | `tempradio <f>,<bw>,<sf>,<cr>,<mins>` | `r, m` | те же параметры радио; `mins`: 1..65535 | — | Нет | Временные радиопараметры на `<mins>` минут с автовозвратом |
 | `get freq` / `set freq <mhz>` | `r, m, c` | Repeater: 150..2500 МГц (**только Serial**); Companion: 150..960 МГц | `869.618` | Нет | `get freq` везде; `set freq` на репитере только по Serial (`NODE_FLAG_RADIO_DIRTY`) |
-| `get tx` / `set tx <dbm>` | `r, m, c` | `-9..22` дБм | `22` (`10` V4, `9` T096) | Нет | Применяется на лету через `NODE_FLAG_RADIO_DIRTY` |
+| `get tx` / `set tx <dbm>` | `r, m, c` | `-9..22` дБм (`-9..10` V4/V4R8, до FEM) | `22` (`10` V4/V4R8, `9` T096) | Нет | Применяется на лету через `NODE_FLAG_RADIO_DIRTY` |
 | `get af` / `set af <factor>` | `r, m, c` | `0..9` (до 3 знаков после точки) | `1` (50% duty) | Нет | Airtime factor (`duty = 100 / (1 + af)%`); общее поле с `dutycycle` |
 | `get dutycycle` / `set dutycycle <pct>` | `r, m, c` | `1..100` % (до 1 знака после точки) | `50.0%` | Нет | Пересчитывает `af` (округляет делитель вверх, не превышая лимит; `1%` задаёт `af=99`) |
 | `get int.thresh` / `set int.thresh <val>` | `r, m, c` | `0..255` (дБ над шумовой полкой) | `0` | Нет | Порог помехи при анализе канала |

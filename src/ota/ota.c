@@ -476,7 +476,7 @@ static u32 ota_hash_running(const OtaTargetVtable *vt, void *ctx, u32 len, u8 *o
     return ok;
 }
 
-static u32 ota_probe_running(const OtaTargetVtable *vt, void *ctx, u32 run_cap, u8 *out32) {
+static u32 ota_probe_running_len(const OtaTargetVtable *vt, void *ctx, u32 run_cap) {
     if (!vt->read_running || run_cap < 64u) return 0u;
     u32 chip_id = 0, load_addr = 0;
     u32 is_nrf = vt_is_nrf(vt, ctx, &chip_id, &load_addr);
@@ -501,22 +501,34 @@ static u32 ota_probe_running(const OtaTargetVtable *vt, void *ctx, u32 run_cap, 
         if (meta[0] != (u8)OTA_ESP_IMAGE_MAGIC) return 0u;
         u32 segs = meta[1];
         u32 hash_app = meta[23];
+        if (segs == 0u || segs > 16u || hash_app > 1u) return 0u;
         u32 off = 24u;
         for (u32 i = 0; i < segs; i++) {
-            if (off + 8u > run_cap) return 0u;
+            if (run_cap - off < 8u) return 0u;
             if (!vt->read_running(ctx, off, meta, 8u)) return 0u;
             u32 slen = mc_rd_le32(meta + 4u);
             off += 8u;
             if (slen > run_cap - off) return 0u;
             off += slen;
         }
-        off = ((off >> 4) + 1u) << 4;
-        if (hash_app == 1u) off += 32u;
-        if (off <= run_cap) img_len = off;
+        u32 tail = 16u - (off & 15u) + (hash_app ? 32u : 0u);
+        if (tail <= run_cap - off) img_len = off + tail;
     }
 
-    if (img_len == 0u) return 0u;
-    return ota_hash_running(vt, ctx, img_len, out32) ? img_len : 0u;
+    return img_len;
+}
+
+static u32 ota_probe_running(const OtaTargetVtable *vt, void *ctx, u32 run_cap, u8 *out32) {
+    u32 len = ota_probe_running_len(vt, ctx, run_cap);
+    return len && ota_hash_running(vt, ctx, len, out32) ? len : 0u;
+}
+
+/* Probe the actual ESP image extent without hashing the entire image. */
+u32 mc_ota_running_image_length(const void *session) {
+    const OtaSession *s = (const OtaSession *)session;
+    if (!s || !s->vt || !s->vt->running_capacity || !s->vt->read_running ||
+        s->vt->format_type != 0u) return 0u;
+    return ota_probe_running_len(s->vt, s->ctx, s->vt->running_capacity(s->ctx));
 }
 
 /* Cache OTA_INFO running-image metadata once at boot before BLE/Wi-Fi start

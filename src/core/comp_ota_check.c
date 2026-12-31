@@ -33,10 +33,6 @@ typedef struct {
 
 _Static_assert(sizeof(OtaChkCtx) == 64, "OtaChkCtx size");
 
-static const u8 k_mcrs_board_map[11] = {
-    5, 5, 4, 7, 9, 10, 3, 1, 2, 6, 8
-};
-
 static inline OtaChkCtx *ota_ctx(void) {
     return (OtaChkCtx *)g_ota_chk_ctx;
 }
@@ -202,8 +198,7 @@ u32 mc_companion_ota_check_trigger(NodeState *node, void *ota_sess, Packet *out_
         }
     }
     if (!got_meta) {
-        u32 bid = node->board_id;
-        plain[6] = (bid <= 10u) ? k_mcrs_board_map[bid] : 5u;
+        plain[6] = mc_mcep_resolve_board(node);
         plain[7] = MCEP_ROLE_COMPANION;
     }
 
