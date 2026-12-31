@@ -145,6 +145,7 @@ static u32 test_comp_dispatch(const u8 *in, u32 len, u8 *out) {
 const McBoardDesc g_board_desc = {
     .board_id = BOARD_HELTEC_V4, .mcep_board_id = MCEP_BOARD_HELTEC_V4,
     .name_ptr = "Heltec V4", .mfr_ptr = "ommesh-fw ESP32-S3",
+    .max_tx_dbm = 10u,
 };
 u32 g_fem_kind;
 extern i32  mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta);
@@ -1580,6 +1581,22 @@ static void test_wifi_apps(void) {
             static const McBoardDesc no_str = {
                 .board_id = BOARD_T3S3, .mcep_board_id = MCEP_BOARD_T3S3,
             };
+            static const McBoardDesc v4 = { .max_tx_dbm = 10u };
+            CHECK_EQ(mc_board_tx_limit(&v4), 10u, "FEM descriptor limit");
+            CHECK_EQ(mc_board_clamp_tx(&v4, 22), 10u, "FEM clamp old TX setting");
+            CHECK(mc_board_clamp_tx(&v4, -10) == -9, "FEM clamp minimum");
+            CHECK_EQ(mc_board_clamp_tx(&non_v4, 22), 22u, "Legacy board TX unchanged");
+            CHECK_EQ(mc_board_clamp_tx(NULL, 22), 22u, "Missing descriptor TX unchanged");
+            {
+                static NodeState n;
+                memset(&n, 0, sizeof(n));
+                n.radio.tx_power = 10;
+                u8 resp[64];
+                CHECK(mc_cli_radio_prefs(&n, 1u, 0u, (const u8 *)"set tx 22", 9u, resp, sizeof(resp)) >= 5u &&
+                      memcmp(resp, "Error", 5u) == 0 && n.radio.tx_power == 10, "V4 repeater rejects unsafe TX");
+                CHECK(mc_cli_radio_prefs(&n, 1u, 1u, (const u8 *)"set tx 22", 9u, resp, sizeof(resp)) >= 5u &&
+                      memcmp(resp, "Error", 5u) == 0 && n.radio.tx_power == 10, "V4 companion rejects unsafe TX");
+            }
             g_fem_kind = 1u; /* KCT8103L flag must not affect non-V4 targets */
             const char *m = mc_board_desc_model(&non_v4, false, "ommesh-fw");
             CHECK_MEM(m, "Heltec V3", sizeof("Heltec V3"), "non-V4 repeater/MQTT model uses name_ptr");

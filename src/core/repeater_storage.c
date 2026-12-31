@@ -255,7 +255,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 if (cr >= 5u && cr <= 8u) node->radio.cr = (u8)cr;
             } else if ((v = match_pfx(cur, "tx=")) != NULL) {
                 i32 tx = parse_i32(v);
-                if (tx >= -9 && tx <= 22) node->radio.tx_power = (i8)tx;
+                if (tx >= -9 && tx <= 22) node->radio.tx_power = mc_board_clamp_tx(mc_board_desc(), tx);
             } else if ((v = match_pfx(cur, "rxgain=")) != NULL) {
                 u32 rg = parse_scaled(v, 1u);
                 cp->rx_boosted_gain = rg ? 1u : 0u;

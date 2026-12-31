@@ -3,6 +3,7 @@
  * Replaces arch/{arm,xtensa}/radio/sx1262.S.
  * ============================================================================ */
 #include "mc_radio.h"
+#include "mc_board.h"
 
 extern void hal_ble_poll(u32 now_ms) __attribute__((weak));
 extern u32  hal_millis(void)         __attribute__((weak));
@@ -221,13 +222,16 @@ static u32 sx_calibrate_image(u32 f) {
     return sx_wait_busy() ? 2u : 0u;
 }
 
+#define SX1262_CAD_SYM_CODE 0x02u /* 4 symbols */
+
 u32 sx1262_cad_timeout_ms(const RadioParams *cfg) {
     u32 eff_bw = sx_select_bw(cfg->bw_hz, 0);
     u32 sf = cfg->sf;
     if (sf < 5u)  sf = 5u;
     if (sf > 12u) sf = 12u;
-    u32 num = 3000u << sf; /* max 12,288,000, fits u32 */
-    return mc_udiv32(num, eff_bw) + 20u;
+    /* CAD symbols plus one-symbol guard, rounded up, and 20 ms margin. */
+    u32 num = (1000u << sf) * ((1u << SX1262_CAD_SYM_CODE) + 1u);
+    return mc_udiv32(num + eff_bw - 1u, eff_bw) + 20u;
 }
 
 static __attribute__((noinline)) u32 sx_apply_tx_power(i8 tx_power) {
@@ -235,9 +239,7 @@ static __attribute__((noinline)) u32 sx_apply_tx_power(i8 tx_power) {
     u8 pa[4] = { 0x04u, 0x07u, 0x00u, 0x01u };
     if (sx_cmd(SX1262_CMD_SET_PA_CONFIG, pa, 4u) != 0u) return 2u;
 
-    i8 pwr = tx_power;
-    if (pwr < -9) pwr = -9;
-    if (pwr > 22) pwr = 22;
+    i8 pwr = mc_board_clamp_tx(mc_board_desc(), tx_power);
     u8 txp[2] = { (u8)pwr, 0x04u }; /* PA_RAMP_200U */
     if (sx_cmd(SX1262_CMD_SET_TX_PARAMS, txp, 2u) != 0u) return 2u;
 
@@ -262,6 +264,7 @@ static __attribute__((noinline)) u32 sx_set_rx_verified(void) {
 u32 sx1262_init(const RadioParams *cfg) {
     RadioParams want;
     memcpy(&want, cfg, sizeof(want));
+    want.tx_power = mc_board_clamp_tx(mc_board_desc(), want.tx_power);
     if (want.sync_word_hi == 0u && want.sync_word_lo == 0u) {
         want.sync_word_hi = 0x14u;
         want.sync_word_lo = 0x24u;
@@ -586,7 +589,7 @@ u32 sx1262_cad(void) {
     if (sf > 12u) sf = 12u;
     u8 det_peak = k_sx_cad_det_peak[sf - 5u];
     /* 4 symbols (0x02) + Semtech AN1200.48 detPeak + detMin=10, exit to STDBY_RC */
-    u8 cp[7] = { 0x02u, det_peak, 10u, 0u, 0u, 0u, 0u };
+    u8 cp[7] = { SX1262_CAD_SYM_CODE, det_peak, 10u, 0u, 0u, 0u, 0u };
     if (sx_cmd(SX1262_CMD_SET_CAD_PARAMS, cp, 7u) != 0u) return 1u;
     if (sx_set_irq(SX1262_IRQ_CAD_DONE | SX1262_IRQ_CAD_DETECTED,
                    SX1262_IRQ_CAD_DONE) != 0u) return 1u;

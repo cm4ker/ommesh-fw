@@ -1294,10 +1294,13 @@ static void test_8_companion_ota_check_engine(void) {
 
     /* 5. Second check -> NONE (status=2) -> OTA_CHK_UP_TO_DATE (4), and 8s timeout -> OTA_CHK_NO_REPLY (5) */
     wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 40000u);
+    t_node_a[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4_R8;
     CHECK_EQ(mc_companion_ota_check_trigger(t_node_a, 0, g_comp_tx_pkt), 1u, "t8_q2_sent");
     pay_len = rd_le16(g_comp_tx_pkt + PKT_OFF_PAYLOAD_LEN);
     mc_mac_then_decrypt(shared, plain, g_comp_tx_pkt + PKT_OFF_PAYLOAD + 33, pay_len - 33);
     wr_le32(reply_plain + 0, rd_le32(plain));
+    CHECK_EQ(plain[6], MCEP_BOARD_HELTEC_V4_R8, "t8_v4r8_board");
+    t_node_a[NODE_OFF_BOARD_ID] = BOARD_T114;
     reply_plain[4] = 2; /* status::NONE */
     enc_n = mc_encrypt_then_mac(shared, t_pkt2 + PKT_OFF_PAYLOAD + 2, reply_plain, 5);
     wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2));

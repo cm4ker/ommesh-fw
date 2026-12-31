@@ -579,7 +579,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
     }
     if ((pfx = mc_str_starts(cmd, len, "set tx ")) != 0u) {
         i32 tx = 0;
-        if (!mc_cli_parse_i32(cmd + pfx, len - pfx, &tx) || tx < -9 || tx > 22) {
+        if (!mc_cli_parse_i32(cmd + pfx, len - pfx, &tx) || tx < -9 || tx > mc_board_tx_limit(mc_board_desc())) {
             mc_buf_puts(resp, cap, &pos, "Error: out of range");
             return pos;
         }

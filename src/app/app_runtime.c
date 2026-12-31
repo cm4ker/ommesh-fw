@@ -553,7 +553,7 @@ static void app_rt_boot(void) {
     g_node_state.radio.bw_hz        = DEFAULT_BW_HZ;
     g_node_state.radio.sf           = DEFAULT_SF;
     g_node_state.radio.cr           = DEFAULT_CR;
-    g_node_state.radio.tx_power     = g_board_desc.default_tx_dbm;
+    g_node_state.radio.tx_power     = mc_board_clamp_tx(&g_board_desc, g_board_desc.default_tx_dbm);
     g_node_state.radio.flags        = g_board_desc.radio_flags;
     g_node_state.radio.preamble_len = 32u;
     g_node_state.radio.sync_word_hi = g_board_desc.sync_word_hi;

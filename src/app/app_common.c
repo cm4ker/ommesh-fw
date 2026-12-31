@@ -1069,12 +1069,25 @@ static u32 _esp_spool_fl_erase(void *ctx, u32 addr) {
 #endif
 
 void app_plat_fwstore_mount(void) {
-    if (g_esp_run_size >= (FWSHARE_SLOT_SIZE * 2u + 0x80000u)) {
-        mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - (FWSHARE_SLOT_SIZE * 2u),
-                        FWSHARE_SLOT_SIZE, 2u);
-    } else if (g_esp_run_size >= (FWSHARE_SLOT_SIZE + 0x60000u)) {
-        mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - FWSHARE_SLOT_SIZE,
-                        FWSHARE_SLOT_SIZE, 1u);
+    u32 len = mc_ota_running_image_length(&g_ota_sess);
+    u32 slots = 0u;
+    if (len && g_esp_run_base && (g_esp_run_base & 4095u) == 0u &&
+        (g_esp_run_size & 4095u) == 0u && g_esp_run_size <= 0xFFFFFFFFu - g_esp_run_base) {
+        for (u32 n = 2u; n != 0u; n--) {
+            u32 reserve = n * FWSHARE_SLOT_SIZE;
+            u32 floor = n == 2u ? 0x80000u : 0x60000u;
+            if (g_esp_run_size >= reserve + floor &&
+                len <= g_esp_run_size - reserve - 4096u) {
+                slots = n;
+                break;
+            }
+        }
+    }
+    if (slots) {
+        mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - slots * FWSHARE_SLOT_SIZE,
+                        FWSHARE_SLOT_SIZE, slots);
+    } else {
+        mc_fwstore_init(NULL, 0u, 0u, 0u);
     }
 #if defined(ROLE_REPEATER)
     if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size != 0u) {

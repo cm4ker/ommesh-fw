@@ -44,6 +44,7 @@ extern void mc_ota_init(void *s, const void *vt, void *ctx);
 extern void mc_ota_set_policy(void *s, const void *pol, u8 board, u8 role, u32 counter);
 extern u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 extern u32  mc_ota_slot_bootable(void);
+extern u32  mc_ota_running_image_length(const void *s);
 extern u32  mc_fwstate_boot_trial(void *st);
 extern void mc_fwstate_confirm(void *st);
 extern u32  mc_fwpull_next_backoff_ms(u32 retry_idx, u32 rtt_ms);
@@ -867,6 +868,13 @@ int test_main(void) {
 
         memset(g_ota_sess, 0, sizeof(g_ota_sess));
         mc_ota_init(g_ota_sess, &g_fwp_vt, 0);
+        CHECK_EQ(mc_ota_running_image_length(g_ota_sess), 128u, "running image extent");
+        g_fwp_running[1] = 0u;
+        CHECK_EQ(mc_ota_running_image_length(g_ota_sess), 0u, "running image no segments");
+        g_fwp_running[1] = 1u;
+        g_fwp_running[23] = 2u;
+        CHECK_EQ(mc_ota_running_image_length(g_ota_sess), 0u, "running image invalid hash flag");
+        g_fwp_running[23] = 1u;
         fwp_pol.roots = fpA; fwp_pol.roots_count = 1u;
         fwp_pol.owners = 0;  fwp_pol.owners_count = 0u;
         fwp_pol.board = 10u; fwp_pol.role = 1u; fwp_pol._pad = 0u; fwp_pol.min_counter = 300u;

@@ -864,7 +864,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     case CMD_SET_RADIO_TX_POWER: {
         if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         i8 tx = (i8)in[1];
-        if (tx < -9 || tx > 22) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        if (tx < -9 || tx > mc_board_tx_limit(mc_board_desc())) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         if (node->radio.tx_power != tx) {
             mc_cli_prefs_ensure_init();
             g_cli_prefs.prefs_dirty = 1u;

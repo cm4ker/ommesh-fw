@@ -1480,8 +1480,9 @@ u32 mc_fwpull_format_info(void *node_p, void *ota_sess, u32 serial, u32 is_comp,
     const CliPrefs *cp = &g_cli_prefs;
 
     /* Map board_id to readable slug */
-    static const u8 k_bmap[11] = { 5, 5, 4, 7, 9, 10, 3, 1, 2, 6, 8 };
-    u8 bid = (node && node->board_id <= 10u) ? k_bmap[node->board_id] : 5u;
+    static const u8 k_bmap[13] = { 5, 5, 4, 7, 9, 10, 3, 1, 2, 6, 8,
+                                   MCEP_BOARD_M5STACK_E22, MCEP_BOARD_HELTEC_V4_R8 };
+    u8 bid = (node && node->board_id < sizeof(k_bmap)) ? k_bmap[node->board_id] : 5u;
 
     mc_buf_puts(out, cap, &pos, "> ");
     mc_buf_puts(out, cap, &pos, mc_fwshare_board_name(bid));

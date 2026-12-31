@@ -92,6 +92,7 @@ extern u32  sx1262_tx_cr(const u8 *buf, u32 len, u8 cr);
 extern i32  sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
 extern i32 sx1262_idle_rssi(u32 now_ms);
 extern u32  sx1262_cad(void);
+extern u32  sx1262_cad_timeout_ms(const void *cfg);
 #endif
 
 static ALIGN4 u8 g_node[NODE_STRUCT_SIZE];
@@ -800,6 +801,15 @@ int test_main(void) {
     CHECK_EQ(sx1262_cad(), 0, "sx1262_cad_clear");
     mock_next_irq = SX1262_IRQ_CAD_DONE | SX1262_IRQ_CAD_DETECTED;
     CHECK_EQ(sx1262_cad(), 1, "sx1262_cad_busy");
+    {
+        ALIGN4 u8 slow[RCFG_STRUCT_SIZE];
+        memcpy(slow, g_node + NODE_OFF_RADIO, sizeof(slow));
+        slow[RCFG_OFF_SF] = 12u;
+        wr_le32(slow + RCFG_OFF_BW_HZ, 62500u);
+        CHECK_EQ(sx1262_cad_timeout_ms(slow), 348u, "sx1262_cad_sf12_bw62");
+        slow[RCFG_OFF_SF] = 8u;
+        CHECK_EQ(sx1262_cad_timeout_ms(slow), 41u, "sx1262_cad_sf8_bw62");
+    }
 
     /* 1. TX-power-only re-init updates PA/TX params without hardware reset */
     {
