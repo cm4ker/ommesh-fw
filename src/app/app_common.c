@@ -890,6 +890,89 @@ extern void hal_cpu_set_pll160(void);
 static u8   g_ble_ntf[260] __attribute__((aligned(4)));
 #else /* ARCH_XTENSA */
 u8 g_nvm_stage[ESP_SCRATCH_SIZE] __attribute__((aligned(4)));
+
+#if !defined(TARGET_BOARD_M5STACK_E22)
+/* ESP32-S3: the bootloader maps the first image page at DROM 0x3c000000.
+ * The ROM digest covers every 32-byte partition entry before the MD5 marker. */
+typedef struct {
+    u32 base[2], size[2], otadata, meshcore, companion, comp_size;
+} S3Layout;
+_Static_assert(sizeof(S3Layout) == 32u, "hal_esp_ota_init layout");
+
+extern void hal_s3_table_md5(const u8 *p, u32 len, u8 *out);
+
+static u32 s3_parse_table(const u8 *p, u32 cap, S3Layout *l,
+                          void (*md5)(const u8 *, u32, u8 *)) {
+    memset(l, 0, sizeof(*l));
+    for (u32 off = 0; off < 0xc00u; off += 32u) {
+        const u8 *e = p + off;
+        if (mc_rd_le16(e) == 0xebebu) {
+            u32 digest[4];
+            for (u32 i = 2; i < 16u; i++) if (e[i] != 0xffu) return 0u;
+            for (u32 i = off + 32u; i < 0x1000u; i++) if (p[i] != 0xffu) return 0u;
+            md5(p, off, (u8 *)digest);
+            return memcmp(e + 16, digest, 16u) == 0 && l->base[0] && l->base[1] &&
+                   l->otadata && l->meshcore && l->companion;
+        }
+        u32 base = mc_rd_le32(e + 4), size = mc_rd_le32(e + 8);
+        if (mc_rd_le16(e) != 0x50aau || base < 0x9000u || !size ||
+            ((base | size) & 4095u) || base >= cap || size > cap - base) return 0u;
+        for (u32 i = 0; i < off; i += 32u) {
+            u32 prev = mc_rd_le32(p + i + 4);
+            if (prev < base + size && base < prev + mc_rd_le32(p + i + 8)) return 0u;
+        }
+        u32 *dest;
+        if (e[2] == 0u) {
+            /* The sequence parity rule requires exactly two OTA apps. */
+            if ((e[3] != 0x10u && e[3] != 0x11u) || (base & 0xffffu)) return 0u;
+            u32 slot = e[3] & 1u;
+            dest = &l->base[slot];
+            l->size[slot] = size;
+        } else if (e[2] == 1u && e[3] == 0u) {
+            if (size != 0x2000u) return 0u;
+            dest = &l->otadata;
+        } else if (!memcmp(e + 12, "meshcore", 9u)) {
+            if (e[2] != 1u || e[3] != 6u || size < 0x10000u) return 0u;
+            dest = &l->meshcore;
+        } else if (!memcmp(e + 12, "companion", 10u)) {
+            if (e[2] != 1u || e[3] != 6u || size < 0x14000u) return 0u;
+            dest = &l->companion;
+            l->comp_size = size;
+        } else continue;
+        if (*dest || mc_rd_le32(e + 28)) return 0u;
+        *dest = base;
+    }
+    return 0u;
+}
+
+/* Return 1/2 for physical ota_0/ota_1, zero for an invalid/non-flash map. */
+static u32 s3_mapped_slot(const S3Layout *l, u32 entry) {
+    if (entry & 0xc000u) return 0u; /* invalid or external RAM */
+    u32 base = (entry & 0x3fffu) << 16;
+    return base == l->base[0] ? 1u : base == l->base[1] ? 2u : 0u;
+}
+
+u32 app_s3_read_layout(S3Layout *l, u32 entry) {
+    if (hal_flash_read(0x8000u, g_nvm_stage, ESP_SCRATCH_SIZE) ||
+        !s3_parse_table(g_nvm_stage, (u32)g_board_desc.flash_mb << 20, l, hal_s3_table_md5))
+        return 0u;
+    return s3_mapped_slot(l, entry);
+}
+
+/* The trial journal reserves bytes 3..6 for the failed release counter.
+ * Preserve it across the slot switch, including bootloader-initiated fallback. */
+u32 app_s3_trial_counter(void) {
+    return g_ota_sess.has_release ? g_ota_sess.manifest.counter : 0u;
+}
+
+u32 app_s3_save_trial(const FlashOps *fl, u32 a, u32 b, const u8 *blob, u32 len) {
+    u8 check[64];
+    return len <= sizeof(check) && mc_storage_save_pair_safe(fl, a, b, blob, len) &&
+           mc_storage_load_pair_safe(fl, a, b, check, sizeof(check)) == (i32)len &&
+           memcmp(check, blob, len) == 0;
+}
+#endif
+
 extern u32  g_s3_ble_running       __attribute__((weak));
 extern u32  g_s3_link_epoch        __attribute__((weak));
 extern u32  g_s3_supervision_ms    __attribute__((weak));
@@ -983,9 +1066,12 @@ u32 app_plat_trial_boot(u8 *log_buf, u32 log_cap) {
 }
 
 static void esp_confirm_running_slot(void) {
-    if (hal_esp_ota_confirm()) {
-        g_esp_ota_confirmed = 1u;
-        mc_fwstate_confirm(&g_fw_st);
+    for (u32 attempt = 0; attempt < 3u; attempt++) {
+        if (hal_esp_ota_confirm()) {
+            g_esp_ota_confirmed = 1u;
+            mc_fwstate_confirm(&g_fw_st);
+            break;
+        }
     }
 }
 

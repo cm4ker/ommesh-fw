@@ -43,7 +43,8 @@ typedef struct {
     u16 tc0;
     u16 tc1;
     u16 payload_len;
-    u16 _pad;
+    u8  fw_kind;  /* local TX metadata, never serialized */
+    u8  fw_token; /* nonzero for a queued pull request */
     u8  path[MC_MAX_PATH_SIZE];
     u8  payload[MC_MAX_PACKET_PAYLOAD];
 } Packet;
@@ -604,6 +605,7 @@ u32  mc_cli_sensor_ext(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 ca
 #define MC_TXQ_SHED_FREE         2u
 #define MC_TXQ_FB_ENTRIES        8u
 #define MC_TXQ_FB_MAX_MISSES     3u
+#define MC_TXQ_FLAG_FW           0x40u /* background firmware request/response */
 #define MC_TXQ_FLAG_FWD          0x01u
 #define MC_TXQ_FLAG_CHECK_DUTY   0x02u
 #define MC_TXQ_FLAG_CHECK_CAD    0x04u
@@ -634,8 +636,10 @@ typedef struct {
     McTxItem         items[MC_TXQ_CAP];
     McResendFeedback fb[MC_TXQ_FB_ENTRIES];
     u32            (*resend_busy)(void);
+    u32              fw_get_at_ms;
     u8               count;
-    u8               _pad[3];
+    u8               fw_cooling;
+    u8               _pad[2];
 } McTxQueue;
 
 _Static_assert(sizeof(McTxQueue) <= 2560u, "McTxQueue must fit 2560-byte test arenas");
@@ -689,6 +693,7 @@ u32  mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_
 #define MC_COMP_TX_KIND_NORMAL      0u
 #define MC_COMP_TX_KIND_TEXT        1u
 #define MC_COMP_TX_KIND_ACK         2u
+#define MC_COMP_TX_KIND_FW          3u
 #define MC_COMP_TX_UNKNOWN          0u
 #define MC_COMP_TX_WAITING          1u
 #define MC_COMP_TX_SENT             2u
@@ -728,6 +733,7 @@ u32  mc_comp_txq_tracked_ack_pending(const McCompTxQueue *q, u32 ack);
 void mc_comp_txq_bind_duty(McCompTxQueue *q, void *duty_st);
 u32  mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 now_ms);
 u32  mc_comp_txq_est_timeout_ms(const McCompTxQueue *q, const NodeState *node, const Packet *pkt);
+u32  mc_comp_txq_push_fw(McCompTxQueue *q, const Packet *pkt, u32 now_ms);
 u32  mc_comp_txq_push(McCompTxQueue *q, const Packet *pkt);
 u32  mc_comp_txq_push_delayed(McCompTxQueue *q, const Packet *pkt, u32 now_ms, u32 delay_ms);
 u32  mc_comp_txq_push_ack(McCompTxQueue *q, const Packet *pkt, u32 now_ms, u32 delay_ms, u8 multi_acks);

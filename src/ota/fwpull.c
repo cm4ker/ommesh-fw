@@ -50,7 +50,7 @@ extern u32 hal_ble_is_connected(void) __attribute__((weak));
 #define FWP_COMMIT_DELAY_MS   1500u
 #define FWP_PROMPT_TIMEOUT_MS 60000u
 #define FWP_MAX_RESUME_ROUNDS 24u
-#define FWP_ANSWER_WAIT_MS    8000u
+#define FWP_QUEUE_MARGIN_MS   5000u /* CAD backoff, peer dispatch and turnaround */
 #define FWP_MAX_BASE_WAIT_MS  30000u
 #define FWP_MAX_RETRY_WAIT_MS 60000u
 #define FWP_QUERY_TRIES_RPTR  2u
@@ -118,6 +118,8 @@ typedef struct {
     u32  wait_ms;
     u32  last_now_ms;
     u32  last_query_tx_ms;
+    u32  tx_tag;
+    u8   tx_token;
     u32  wait_wifi_end_ms;
     u32  prompt_until_ms;
     u32  nonce_ctr;
@@ -149,6 +151,11 @@ typedef struct {
 } FwPullState;
 
 static FwPullState g_fwp;
+static u32 s_skip_counter;
+
+void mc_fwpull_skip_release(u32 counter) {
+    s_skip_counter = counter;
+}
 #if MC_HAS_WIFI
 static u8 s_prev_fwstore_online;
 #endif
@@ -358,6 +365,7 @@ static void fwp_format_peer_label(const u8 pub32[32], char out[20]) {
 }
 
 static void fwp_tags_clear(void) {
+    g_fwp.tx_token = 0u;
     g_fwp.pending_len = 0u;
 }
 
@@ -386,26 +394,56 @@ static i32 fwp_tags_rtt(u32 tag, u32 now_ms) {
 }
 
 static u32 fwp_adapt_wait_ms(u32 current, u32 rtt_ms) {
-    u32 base = (current < FWP_ANSWER_WAIT_MS) ? FWP_ANSWER_WAIT_MS : current;
+    u32 base = current;
     u32 target = rtt_ms + 4000u;
-    if (target < FWP_ANSWER_WAIT_MS) target = FWP_ANSWER_WAIT_MS;
     if (target > FWP_MAX_BASE_WAIT_MS) target = FWP_MAX_BASE_WAIT_MS;
     if (target >= base) return target;
     u32 decayed = (base * 3u) >> 2;
     return (decayed > target) ? decayed : target;
 }
 
-static u32 fwp_retry_wait_ms(u32 base_ms, u32 attempt, u32 is_piece) {
-    if (!is_piece) return FWP_ANSWER_WAIT_MS;
-    u32 w = (base_ms < FWP_ANSWER_WAIT_MS) ? FWP_ANSWER_WAIT_MS : base_ms;
-    for (u32 i = 1u; i < attempt; i++) {
+/* Direct 0-hop, including header, addressing, MAC and AES block padding.
+ * QUERY: 4-byte tag + up to 46 bytes. GET: tag + 5 + 156 bytes. */
+u32 mc_fwpull_wait_ms(const void *radio, u32 req_len, u32 piece, u32 af_x1000) {
+    const RadioParams *cfg = (const RadioParams *)radio;
+    u32 req = mc_radio_airtime_ms(cfg, req_len);
+    u32 rsp = mc_radio_airtime_ms(cfg, piece ? 182u : 70u);
+    if (af_x1000 > 99000u) af_x1000 = 99000u;
+    /* Allow the peer to recover one response worth of duty credit. */
+    u32 rem;
+    u32 whole = mc_udivmod32(rsp, 1000u, &rem);
+    return FWP_QUEUE_MARGIN_MS + req + rsp + whole * af_x1000 +
+           mc_udiv32(rem * af_x1000 + 999u, 1000u);
+}
+
+static u32 fwp_retry_wait_ms(const NodeState *node, const Packet *pkt) {
+    u32 floor = mc_fwpull_wait_ms(&node->radio, pkt->payload_len + 2u,
+                                  g_fwp.step == FWP_STEP_GET, g_cli_prefs.af_x1000);
+    u32 w = g_fwp.wait_ms > floor ? g_fwp.wait_ms : floor;
+    for (u32 i = 1u; i < g_fwp.tries && w < FWP_MAX_RETRY_WAIT_MS; i++) {
         w = (w * 3u) >> 1;
-        if (w > FWP_MAX_RETRY_WAIT_MS) {
-            w = FWP_MAX_RETRY_WAIT_MS;
-            break;
-        }
+        if (w > FWP_MAX_RETRY_WAIT_MS) w = FWP_MAX_RETRY_WAIT_MS;
     }
     return w;
+}
+
+u32 mc_fwpull_tx_pending(const void *packet) {
+    const Packet *pkt = (const Packet *)packet;
+    return g_fwp.tx_token && pkt->fw_token == g_fwp.tx_token;
+}
+
+/* Enqueue failure, eviction and TX failure do not consume a radio attempt. */
+void mc_fwpull_tx_result(const void *node, const void *packet, u32 now_ms, u32 sent) {
+    if (!mc_fwpull_tx_pending(packet)) return;
+    g_fwp.tx_token = 0u;
+    if (!sent) {
+        g_fwp.at_ms = now_ms + 500u;
+        return;
+    }
+    fwp_tags_push(g_fwp.tx_tag, now_ms);
+    g_fwp.tries++;
+    if (g_fwp.step == FWP_STEP_QUERY) g_fwp.last_query_tx_ms = now_ms;
+    g_fwp.at_ms = now_ms + fwp_retry_wait_ms((const NodeState *)node, (const Packet *)packet);
 }
 
 static u32 fwp_next_tag(const NodeState *node, u32 now_ms) {
@@ -444,7 +482,10 @@ static u32 fwp_build_own_query(const NodeState *node, void *ota_sess, u32 for_lo
     memset(q, 0, sizeof(*q));
     q->board    = board;
     q->role     = role;
-    q->counter  = counter;
+    /* The trial journal survives reboot. Tell both HTTP and LoRa peers
+     * that a rolled-back counter is already known, before fetching a file. */
+    q->counter  = counter > s_skip_counter ? counter : s_skip_counter;
+    q->raw      = 1u;
     q->base_len = run_len;
     memcpy(q->base_sha8, tail + 4u, 8u);
     q->channel  = g_cli_prefs.fw_channel ? 1u : 0u;
@@ -534,6 +575,10 @@ static i32 fwp_loader_feed(void *ota_sess, u32 offset, const u8 *piece, u32 piec
             return -1;
         }
         const ReleaseManifest *m = &ld->hdr.manifest;
+        if (s_skip_counter && m->counter <= s_skip_counter) {
+            fwp_set_status("release rolled back");
+            return -1;
+        }
         u8 is_dev = (m->flags & 1u) ? 1u : 0u;
         if (is_dev && ld->channel == 0u) {
             fwp_set_status("dev release refused on stable");
@@ -565,7 +610,7 @@ static i32 fwp_loader_feed(void *ota_sess, u32 offset, const u8 *piece, u32 piec
          * Autonomous pull is already authorized by fw.auto / user trigger, so bypass push-OTA prompt. */
         u32 *dec_p = (u32 *)mc_weak_ptr(&g_ui_ota_decision);
         if (dec_p) *dec_p = OTA_DECISION_LOCAL;
-        u32 is_full_mcfw = (m->image_len > 64u && ld->file_len == env_len + m->image_len) ? 1u : 0u;
+        u32 is_full_mcfw = (m->image_len > 64u && ld->file_len >= env_len && ld->file_len - env_len == m->image_len) ? 1u : 0u;
         u32 patch_off;
         u32 rlen;
         if (is_full_mcfw) {
@@ -784,7 +829,11 @@ static u32 fwp_build_anon_pkt(const NodeState *node, u32 now_ms, u8 kind,
     if (elen == 0u) return 0u;
     out_pkt->payload_len = (u16)(33u + elen);
 
-    fwp_tags_push(tag, now_ms);
+    static u8 token;
+    if (++token == 0u) ++token;
+    out_pkt->fw_kind = kind;
+    out_pkt->fw_token = g_fwp.tx_token = token;
+    g_fwp.tx_tag = tag;
     return 1u;
 }
 
@@ -1013,7 +1062,6 @@ void mc_fwpull_init(u32 now_ms, u8 is_repeater) {
     g_fwp.is_repeater  = is_repeater ? 1u : 0u;
     g_fwp.step         = FWP_STEP_SLEEP;
     g_fwp.at_ms        = now_ms + FWP_FIRST_CHECK_MS;
-    g_fwp.wait_ms      = FWP_ANSWER_WAIT_MS;
     g_fwp.last_now_ms  = now_ms;
     g_fwp.boot_outcome = prev_boot;
     g_fwp.has_rollback = prev_rb;
@@ -1641,7 +1689,7 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
         return 0u;
     }
 
-    if ((i32)(now_ms - g_fwp.at_ms) < 0) return 0u;
+    if (g_fwp.tx_token || (i32)(now_ms - g_fwp.at_ms) < 0) return 0u;
 
 #if MC_HAS_WIFI
     u32 now_sec = mc_udiv32(now_ms, 1000u);
@@ -1832,15 +1880,12 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
             fwp_pause(ota_sess, now_ms, "no ota info");
             return 0u;
         }
-        u8 qbuf[31];
-        mc_fwshare_encode_query(&q, qbuf);
-        if (!fwp_build_anon_pkt(node, now_ms, (u8)ANON_REQ_TYPE_FW_QUERY, qbuf, 31u, out_pkt)) {
+        u8 qbuf[32];
+        u32 qlen = mc_fwshare_encode_query(&q, qbuf);
+        if (!fwp_build_anon_pkt(node, now_ms, (u8)ANON_REQ_TYPE_FW_QUERY, qbuf, qlen, out_pkt)) {
             fwp_pause(ota_sess, now_ms, "tx build err");
             return 0u;
         }
-        g_fwp.tries++;
-        g_fwp.last_query_tx_ms = now_ms;
-        g_fwp.at_ms = now_ms + fwp_retry_wait_ms(g_fwp.wait_ms, g_fwp.tries, 0u);
         {
             u32 pos = 0u;
             const u32 cap = sizeof(g_fwp.status_line) - 1u;
@@ -1848,7 +1893,7 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
             mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, "asking lora ");
             mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, g_fwp.peer_label[0] ? g_fwp.peer_label : "peer");
             mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, " (");
-            mc_buf_put_u32((u8 *)g_fwp.status_line, cap, &pos, g_fwp.tries);
+            mc_buf_put_u32((u8 *)g_fwp.status_line, cap, &pos, g_fwp.tries + 1u);
             mc_buf_putc((u8 *)g_fwp.status_line, cap, &pos, '/');
             mc_buf_put_u32((u8 *)g_fwp.status_line, cap, &pos, max_q);
             mc_buf_putc((u8 *)g_fwp.status_line, cap, &pos, ')');
@@ -1868,16 +1913,15 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
             fwp_on_download_done(node, ota_sess, now_ms);
             return 0u;
         }
-        u8 gbuf[9];
+        u8 gbuf[10];
         mc_wr_le32(gbuf + 0u, g_fwp.file_id);
         mc_wr_le32(gbuf + 4u, g_fwp.get_offset);
         gbuf[8] = (u8)want;
-        if (!fwp_build_anon_pkt(node, now_ms, (u8)ANON_REQ_TYPE_FW_GET, gbuf, 9u, out_pkt)) {
+        gbuf[9] = FWSHARE_CAP_RAW; /* raw capability, still one encrypted block */
+        if (!fwp_build_anon_pkt(node, now_ms, (u8)ANON_REQ_TYPE_FW_GET, gbuf, sizeof(gbuf), out_pkt)) {
             fwp_pause(ota_sess, now_ms, "tx build err");
             return 0u;
         }
-        g_fwp.tries++;
-        g_fwp.at_ms = now_ms + fwp_retry_wait_ms(g_fwp.wait_ms, g_fwp.tries, 1u);
         return 1u;
     }
 

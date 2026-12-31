@@ -51,6 +51,7 @@ extern u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8
 extern void mc_companion_note_advert(const void *node);
 extern u32  mc_companion_ota_check_trigger(void *node, void *ota_sess, void *out_pkt);
 extern u32  mc_companion_ota_check_poll(void *node);
+extern void mc_companion_ota_check_tx_result(u32 now_ms, u32 sent);
 extern u32  mc_companion_ota_check_rx(void *node, const void *pkt);
 extern void mc_powersave_init(u32 now_ms);
 extern void mc_powersave_note_activity(u32 now_ms, u32 grace_ms);
@@ -67,6 +68,13 @@ extern void mc_fwpull_init(u32 now_ms, u8 is_repeater);
 extern u32  mc_fwpull_trigger(void *node, void *ota_sess, u32 now_ms, u32 install_after);
 extern u32  mc_fwpull_ui_ota_press(void *node, void *ota_sess, u32 now_ms);
 extern u32  mc_fwpull_poll(void *node, void *ota_sess, u32 now_ms, void *out_tx_pkt);
+extern void mc_fwpull_tx_result(const void *, const void *, u32, u32);
+/* This suite delivers packets synchronously, with no dispatcher. */
+static u32 t_fwp_send(void *node, void *sess, u32 now_ms, void *pkt) {
+    if (!mc_fwpull_poll(node, sess, now_ms, pkt)) return 0u;
+    mc_fwpull_tx_result(node, pkt, now_ms, 1u);
+    return 1u;
+}
 extern u32  mc_fwpull_rx_response(void *node, void *ota_sess, const void *pkt, u32 now_ms);
 extern u32  mc_fwpull_format_status(u8 *out, u32 cap);
 extern u32  mc_fwpull_is_ready(void);
@@ -1245,6 +1253,7 @@ static void test_8_companion_ota_check_engine(void) {
     wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 30000u);
 
     CHECK_EQ(mc_companion_ota_check_trigger(t_node_a, 0, g_comp_tx_pkt), 1u, "t8_query_sent");
+    mc_companion_ota_check_tx_result(rd_le32(t_node_a + NODE_OFF_UPTIME_MS), 1u);
     CHECK_EQ(g_ui_ota_chk, OTA_CHK_CHECKING, "t8_query_checking");
     CHECK_MEM(g_ui_ota_src, "Rptr1", 6, "t8_src_contact_name");
     CHECK((rd_le16(t_node_a + NODE_OFF_FLAGS) & NODE_FLAG_TX_PENDING) != 0, "t8_tx_pending");
@@ -1295,6 +1304,7 @@ static void test_8_companion_ota_check_engine(void) {
     /* 5. Second check -> NONE (status=2) -> OTA_CHK_UP_TO_DATE (4), and 8s timeout -> OTA_CHK_NO_REPLY (5) */
     wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 40000u);
     CHECK_EQ(mc_companion_ota_check_trigger(t_node_a, 0, g_comp_tx_pkt), 1u, "t8_q2_sent");
+    mc_companion_ota_check_tx_result(rd_le32(t_node_a + NODE_OFF_UPTIME_MS), 1u);
     pay_len = rd_le16(g_comp_tx_pkt + PKT_OFF_PAYLOAD_LEN);
     mc_mac_then_decrypt(shared, plain, g_comp_tx_pkt + PKT_OFF_PAYLOAD + 33, pay_len - 33);
     wr_le32(reply_plain + 0, rd_le32(plain));
@@ -1306,7 +1316,10 @@ static void test_8_companion_ota_check_engine(void) {
 
     wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 50000u);
     CHECK_EQ(mc_companion_ota_check_trigger(t_node_a, 0, g_comp_tx_pkt), 1u, "t8_q3_sent");
-    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 58000u);
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 68000u);
+    CHECK_EQ(mc_companion_ota_check_poll(t_node_a), 0u, "t8_queued_no_timeout");
+    mc_companion_ota_check_tx_result(68000u, 1u);
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 168000u);
     CHECK_EQ(mc_companion_ota_check_poll(t_node_a), 1u, "t8_timeout_poll");
     CHECK_EQ(g_ui_ota_chk, OTA_CHK_NO_REPLY, "t8_chk_noreply");
 
@@ -2879,7 +2892,7 @@ static void t16_run_lora_pull(u8 *client_node, u8 is_rptr, u8 board, u8 role,
 
         /* Client polls offline (no local Wi-Fi store -> emits LoRa ANON_REQ 0x1C/0x1D) */
         mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
-        if (mc_fwpull_poll(client_node, t_ota_sess, now_ms, t_pkt1)) {
+        if (t_fwp_send(client_node, t_ota_sess, now_ms, t_pkt1)) {
             lora_pkts++;
             if (scenario == T16_RESUME && t16_stage_writes && pauses < 2u) {
                 paused = 0u;
@@ -3227,7 +3240,7 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
         mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
         mc_fwpull_init(now_ms, 0u);
         CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t16d_fastbtn_trig1");
-        CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t16d_fastbtn_tx1");
+        CHECK_EQ(t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t16d_fastbtn_tx1");
         /* Repeater replies FETCHING (retry 15s) */
         mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
         CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t16d_fastbtn_rptr_fetching");
@@ -3235,10 +3248,10 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
         CHECK_EQ(mc_fwpull_rx_response(t_node_a, t_ota_sess, t_pkt2, now_ms + 200u), 1u, "t16d_fastbtn_rx_fetching");
         /* At +3s (well before 15s auto-retry), without button press poll returns 0 */
         now_ms += 3000u;
-        CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t16d_fastbtn_waiting");
+        CHECK_EQ(t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t16d_fastbtn_waiting");
         /* Holding OTA button re-arms immediately -> next poll emits FW_QUERY right away! */
         CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t16d_fastbtn_trig2");
-        CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t16d_fastbtn_tx2_now");
+        CHECK_EQ(t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t16d_fastbtn_tx2_now");
 
         /* Issue #34: Auto-source LoRa OTA failover when 1st repeater answers NONE or TOO_LARGE */
         {
@@ -3296,7 +3309,7 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
                 CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t34_trig");
 
                 /* 1st poll MUST query node_r1 (higher SNR) */
-                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t34_tx_r1");
+                CHECK_EQ(t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t34_tx_r1");
                 CHECK_EQ(t_pkt1[PKT_OFF_PAYLOAD], node_r1[NODE_OFF_PUB_KEY], "t34_dst_is_r1");
 
                 /* node_r1 decrypts tag and replies FWSHARE_ST_NONE (or TOO_LARGE) */
@@ -3319,7 +3332,7 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
 
                 /* Failover: next poll after 500ms MUST query 2nd repeater t_node_r and download delta! */
                 now_ms += 700u;
-                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t34_tx_r2");
+                CHECK_EQ(t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t34_tx_r2");
                 CHECK_EQ(t_pkt1[PKT_OFF_PAYLOAD], t_node_r[NODE_OFF_PUB_KEY], "t34_dst_is_r2");
 
                 u32 fetched34 = 0u;
@@ -3340,7 +3353,7 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
                     if (sl >= 11u && memcmp(stbuf, "ready: D306", 11u) == 0) break;
                     now_ms += 2000u;
                     mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
-                    if (!mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1)) {
+                    if (!t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1)) {
                         memset(t_pkt1, 0, PKT_OFF_PAYLOAD_LEN + 2u);
                     }
                 }
@@ -3363,7 +3376,7 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
                 mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
                 mc_fwpull_init(now_ms, 0u);
                 CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t34_explicit_trig");
-                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t34_explicit_tx_r1");
+                CHECK_EQ(t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t34_explicit_tx_r1");
                 CHECK_EQ(t_pkt1[PKT_OFF_PAYLOAD], node_r1[NODE_OFF_PUB_KEY], "t34_explicit_dst_r1");
 
                 u8 sec1[32], rplain[128], ans[8];
@@ -3380,7 +3393,7 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
                 wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + elen));
                 CHECK_EQ(mc_fwpull_rx_response(t_node_a, t_ota_sess, t_pkt2, now_ms + 150u), 1u, "t34_explicit_rx_none");
                 now_ms += 1000u;
-                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t34_explicit_no_r2");
+                CHECK_EQ(t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t34_explicit_no_r2");
                 sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
                 CHECK(sl >= 10u && memcmp(stbuf, "up to date", 10u) == 0, "t34_explicit_up_to_date");
 
@@ -3405,13 +3418,13 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
                 mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
                 mc_fwpull_init(now_ms, 1u);
                 CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t69a_trig");
-                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t69a_wifi_q");
+                CHECK_EQ(t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t69a_wifi_q");
                 T16FwFetchJob j69;
                 CHECK_EQ(mc_fwstore_take_pending_fetch(&j69), 1u, "t69a_wifi_take");
                 mc_fwstore_record_fail(&j69, t_udivmod(now_ms, 1000u, 0), "timeout");
                 now_ms += 2000u;
                 /* Poll through all LoRa retries with no reply */
-                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t69a_lora_try1");
+                CHECK_EQ(t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t69a_lora_try1");
                 /* #72: during STEP_QUERY, status says `asking lora`, not `downloading ... from` */
                 sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
                 CHECK(t_strfind((const char *)stbuf, sl, "asking lora ") >= 0, "t72_asking_not_downloading");
@@ -3419,7 +3432,7 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
                 u32 q_exhausted = 0u;
                 for (u32 qt = 0u; qt < 12u; qt++) {
                     now_ms += 60000u;
-                    if (mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1) == 0u) {
+                    if (t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1) == 0u) {
                         q_exhausted = 1u;
                         break;
                     }
@@ -3435,11 +3448,11 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
                 mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
                 mc_fwpull_init(now_ms, 1u);
                 CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t69b_trig");
-                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t69b_wifi_q");
+                CHECK_EQ(t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t69b_wifi_q");
                 CHECK_EQ(mc_fwstore_take_pending_fetch(&j69), 1u, "t69b_wifi_take");
                 mc_fwstore_record_fail(&j69, t_udivmod(now_ms, 1000u, 0), "timeout");
                 now_ms += 2000u;
-                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t69b_lora_try1");
+                CHECK_EQ(t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t69b_lora_try1");
                 {
                     u8 sec1[32], rplain[128], ans[8];
                     mc_ed25519_key_exchange(node_r1 + NODE_OFF_PRV_KEY, t_node_a + NODE_OFF_PUB_KEY, sec1);
@@ -3463,7 +3476,7 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
                 /* Advance past 1-hour automatic retry interval (NO manual trigger!): must re-query Wi-Fi! */
                 now_ms += 3605000u;
                 mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
-                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t69b_auto_tries_wifi_not_lora");
+                CHECK_EQ(t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t69b_auto_tries_wifi_not_lora");
                 CHECK_EQ(mc_fwstore_take_pending_fetch(&j69), 1u, "t69b_auto_requeued_wifi_fetch");
 
                 /* 69c: Pinned LoRa source (no Wi-Fi): BAD_REQUEST vs UNAVAILABLE produce distinct statuses */
@@ -3483,7 +3496,7 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
                     mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
                     mc_fwpull_init(now_ms, 1u);
                     CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t69c_trig");
-                    CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t69c_tx");
+                    CHECK_EQ(t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t69c_tx");
                     u8 sec1[32], rplain[128], ans[8];
                     mc_ed25519_key_exchange(node_r1 + NODE_OFF_PRV_KEY, t_node_a + NODE_OFF_PUB_KEY, sec1);
                     u16 qplen = rd_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN);
@@ -3512,7 +3525,7 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
                 mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
                 mc_fwpull_init(now_ms, 0u);
                 CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t72_lora_trig");
-                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t72_lora_q1");
+                CHECK_EQ(t_fwp_send(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t72_lora_q1");
                 /* Pre-populate t_node_r's cache via one FETCHING cycle -> READY */
                 mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
                 CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t72_rptr_fetching");

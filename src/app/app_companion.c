@@ -1200,7 +1200,8 @@ void role_tick_loop(u32 now_ms, u32 *active_net) {
     if ((g_node_state.flags & NODE_FLAG_TX_PENDING) == 0u &&
         !mc_comp_txq_non_ack_full(&g_comp_txq)) {
         if (mc_fwpull_poll(&g_node_state, &g_ota_sess, now_ms, &g_comp_tx_pkt) != 0u) {
-            g_node_state.flags |= NODE_FLAG_TX_PENDING;
+            if (!mc_comp_txq_push_fw(&g_comp_txq, &g_comp_tx_pkt, now_ms))
+                mc_fwpull_tx_result(&g_node_state, &g_comp_tx_pkt, hal_millis(), 0u);
         } else if (mc_timesync_poll(&g_node_state, &g_comp_tx_pkt) != 0u) {
             g_node_state.flags |= NODE_FLAG_TX_PENDING;
         }

@@ -27,7 +27,7 @@ typedef struct {
     u8  board;
     u8  role;
     u8  channel;
-    u8  _pad;
+    u8  raw;
     u32 base_len;
     u8  base_sha8[8];
     u8  owner8[8];
@@ -140,20 +140,26 @@ u32 mc_fwshare_parse_query(const u8 *data, u32 len, FwQuery *out) {
     if (len >= 31u) {
         mf = mc_rd_le32(data + 27u);
     }
+    /* Old queries end at byte 30, followed by zero padding inside ANON_REQ. */
+    out->raw = len >= 32u && (data[31] & FWSHARE_CAP_RAW);
     out->max_file = (mf != 0u) ? mf : FWSHARE_MAX_LORA_FILE;
     return 1u;
 }
 
-u32 mc_fwshare_encode_query(const FwQuery *q, u8 *out31) {
-    if (!q || !out31) return 0u;
-    out31[0] = q->board;
-    out31[1] = q->role;
-    mc_wr_le32(out31 + 2u, q->counter);
-    mc_wr_le32(out31 + 6u, q->base_len);
-    memcpy(out31 + 10u, q->base_sha8, 8u);
-    out31[18] = (u8)((q->channel ? 1u : 0u) | (q->fresh ? FWS_FRESH_BIT : 0u));
-    memcpy(out31 + 19u, q->owner8, 8u);
-    mc_wr_le32(out31 + 27u, q->max_file ? q->max_file : FWSHARE_MAX_LORA_FILE);
+u32 mc_fwshare_encode_query(const FwQuery *q, u8 *out32) {
+    if (!q || !out32) return 0u;
+    out32[0] = q->board;
+    out32[1] = q->role;
+    mc_wr_le32(out32 + 2u, q->counter);
+    mc_wr_le32(out32 + 6u, q->base_len);
+    memcpy(out32 + 10u, q->base_sha8, 8u);
+    out32[18] = (u8)((q->channel ? 1u : 0u) | (q->fresh ? FWS_FRESH_BIT : 0u));
+    memcpy(out32 + 19u, q->owner8, 8u);
+    mc_wr_le32(out32 + 27u, q->max_file ? q->max_file : FWSHARE_MAX_LORA_FILE);
+    if (q->raw) {
+        out32[31] = FWSHARE_CAP_RAW;
+        return 32u;
+    }
     return 31u;
 }
 
@@ -212,17 +218,26 @@ static void key_from_query(const FwQuery *q, FwKey *k) {
     k->board    = q->board;
     k->role     = q->role;
     k->channel  = q->channel;
-    k->_pad     = 0u;
+    k->raw      = q->raw;
     k->base_len = q->base_len;
     memcpy(k->base_sha8, q->base_sha8, 8u);
     memcpy(k->owner8, q->owner8, 8u);
 }
 
-static u32 key_eq(const FwKey *a, const FwKey *b) {
+static u32 key_same_base(const FwKey *a, const FwKey *b) {
     return (a->board == b->board && a->role == b->role &&
             a->channel == b->channel && a->base_len == b->base_len &&
             memcmp(a->base_sha8, b->base_sha8, 8u) == 0 &&
             memcmp(a->owner8, b->owner8, 8u) == 0) ? 1u : 0u;
+}
+
+static u32 key_eq(const FwKey *a, const FwKey *b) {
+    return a->raw == b->raw && key_same_base(a, b);
+}
+
+/* Jobs and misses distinguish capabilities. Cached deltas work for both. */
+static u32 slot_matches(const FwSlot *slot, const FwKey *k) {
+    return slot->used_flag && (!slot->key.raw || k->raw) && key_same_base(&slot->key, k);
 }
 
 static void fws_set_status_fmt(const char *pfx, u8 board, u8 role,
@@ -357,7 +372,7 @@ void mc_fwstore_refresh(const FwQuery *q, u32 now_sec) {
         }
     }
     for (u32 i = 0u; i < g_fwstore.num_slots; i++) {
-        if (g_fwstore.slots[i].used_flag && key_eq(&g_fwstore.slots[i].key, &k)) {
+        if (slot_matches(&g_fwstore.slots[i], &k)) {
             g_fwstore.slots[i].fresh_until_sec = 0u;
         }
     }
@@ -396,7 +411,7 @@ void mc_fwstore_offer_ex(const FwQuery *q, u32 now_sec, u32 is_self, FwOffer *ou
     /* 1. Check cached slots */
     for (u32 i = 0u; i < g_fwstore.num_slots; i++) {
         FwSlot *sl = &g_fwstore.slots[i];
-        if (!sl->used_flag || !key_eq(&sl->key, &k)) continue;
+        if (!slot_matches(sl, &k)) continue;
         u32 stale = (now_sec >= sl->fresh_until_sec &&
                      now_sec >= sl->used_sec + FWSHARE_STORE_IDLE_SECS) ? 1u : 0u;
         if (!(stale && online && !g_fwstore.fetching)) {
@@ -516,18 +531,20 @@ u32 mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec) 
     u32 is_delta = 0u;
 
     if (mc_fwshare_parse_delta_header(head, hlen, &dh) &&
+        dh.envelope_len <= file_len && file_len - dh.envelope_len > 36u &&
         dh.base_len == job->query.base_len &&
+        file_len - dh.envelope_len != dh.manifest.image_len &&
         memcmp(dh.base_sha256, job->query.base_sha8, 8u) == 0) {
         m       = &dh.manifest;
         env_len = dh.envelope_len;
         is_delta = 1u;
-    } else if (mc_release_parse_manifest(head, hlen, &full_m)) {
+    } else if (job->query.raw && mc_release_parse_manifest(head, hlen, &full_m)) {
         u32 mlen = full_m.manifest_wire_len;
         if (mlen < hlen) {
             u32 nsig = head[mlen];
             u32 el = mlen + 1u + nsig * 96u;
             if (nsig <= (u32)MCFW_MAX_SIGNATURES && el <= (u32)OTA_MAX_ENVELOPE &&
-                el <= hlen && full_m.image_len > 64u && file_len == el + full_m.image_len) {
+                el <= hlen && el <= file_len && full_m.image_len > 64u && full_m.image_len == file_len - el) {
                 m       = &full_m;
                 env_len = el;
             }
@@ -567,6 +584,7 @@ u32 mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec) 
     memset(sl, 0, sizeof(*sl));
     sl->used_flag       = 1u;
     key_from_query(&job->query, &sl->key);
+    sl->key.raw = !is_delta;
     sl->len             = file_len;
     sl->id              = mc_rd_le32(m->image_sha256) ^ file_len;
     if (sl->id == 0u) sl->id = 1u;
@@ -646,11 +664,11 @@ void mc_fwstore_record_fail(const FwFetchJob *job, u32 now_sec, const char *err)
     (void)job;
 }
 
-i32 mc_fwstore_read(u32 id, u32 offset, u8 *buf, u32 want, u32 now_sec) {
+static i32 fws_read(u32 id, u32 offset, u8 *buf, u32 want, u32 now_sec, u32 allow_raw) {
     if (!buf || !g_fwstore.fl || id == 0u) return -1;
     for (u32 i = 0u; i < g_fwstore.num_slots; i++) {
         FwSlot *sl = &g_fwstore.slots[i];
-        if (!sl->used_flag || sl->id != id) continue;
+        if (!sl->used_flag || sl->id != id || (sl->key.raw && !allow_raw)) continue;
         sl->used_sec = now_sec;
         if (offset >= sl->len) return 0;
         u32 rem = sl->len - offset;
@@ -663,9 +681,13 @@ i32 mc_fwstore_read(u32 id, u32 offset, u8 *buf, u32 want, u32 now_sec) {
     return -1;
 }
 
+i32 mc_fwstore_read(u32 id, u32 offset, u8 *buf, u32 want, u32 now_sec) {
+    return fws_read(id, offset, buf, want, now_sec, 1u);
+}
+
 /* ============================================================================
  * ANON_REQ Server: 0x1C (FW_QUERY) & 0x1D (FW_GET)
- * Exact wire parity with crates/meshcore/src/fwshare.rs::answer()
+ * Legacy meshcore-rs prefixes plus optional raw capability in the padding.
  * ============================================================================ */
 u32 mc_fwshare_answer(u8 kind, const u8 *data, u32 data_len, u32 now_sec,
                       u8 *reply_out, u32 reply_cap) {
@@ -724,7 +746,9 @@ u32 mc_fwshare_answer(u8 kind, const u8 *data, u32 data_len, u32 now_sec,
         u32 want   = data[8];
         if (want > FWSHARE_PIECE_LEN) want = FWSHARE_PIECE_LEN;
         if (reply_cap < 5u + want) return 0u;
-        i32 got = mc_fwstore_read(id, offset, reply_out + 5u, want, now_sec);
+        /* Stateless reads must also be safe when a client reuses a file ID. */
+        u32 raw = data_len >= 10u && (data[9] & FWSHARE_CAP_RAW);
+        i32 got = fws_read(id, offset, reply_out + 5u, want, now_sec, raw);
         if (got < 0) {
             reply_out[0] = FWSHARE_ST_CHANGED;
             return 1u;

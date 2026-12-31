@@ -22,6 +22,7 @@ u32 g_rptr_txq_len;
 #define MC_TXQ_CAD_MIN_WAIT_MS     3000u
 #define MC_TXQ_CAD_MAX_WAIT_MS     6000u
 #define MC_TXQ_BUSY_MAX_MS         4000u
+#define MC_FW_GET_COOLDOWN_MS      1000u
 #define MC_TXQ_RESEND_BUSY_MAX_MS  4000u
 #define MC_TXQ_RESEND_FIXED_MS     1500u
 #define MC_TXQ_RESEND_MARGIN_MS    40u
@@ -400,6 +401,30 @@ u32 mc_txq_calc_delay_ms(const NodeState *node, const Packet *pkt, u32 route_act
     return 1u + mc_umod32(txq_rand_u32(mix), max_d);
 }
 
+/* Some host suites link the dispatcher without a puller or hardware clock. */
+extern u32 hal_millis(void) __attribute__((weak));
+extern void mc_fwpull_tx_result(const void *, const void *, u32, u32) __attribute__((weak));
+extern u32 mc_fwpull_tx_pending(const void *) __attribute__((weak));
+extern void mc_companion_ota_check_tx_result(u32, u32) __attribute__((weak));
+
+static u32 txq_tx_end(u32 now_ms) {
+    u32 (*clock_ms)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_millis);
+    return clock_ms ? clock_ms() : now_ms;
+}
+
+static u32 txq_fw_stale(const Packet *pkt) {
+    return pkt->fw_token && mc_fwpull_tx_pending && !mc_fwpull_tx_pending(pkt);
+}
+
+static void txq_fw_result(NodeState *node, const Packet *pkt, u32 now_ms, u32 sent) {
+    if (pkt->fw_token && mc_fwpull_tx_result)
+        mc_fwpull_tx_result(node, pkt, txq_tx_end(now_ms), sent);
+}
+
+static u32 txq_priority(const McTxItem *it) {
+    return (it->flags & MC_TXQ_FLAG_FW) ? 2u : (it->sending_attempts != 0u);
+}
+
 static void txq_sync_len(const McTxQueue *q) {
     g_rptr_txq_len = q ? (u32)q->count : 0u;
 }
@@ -417,6 +442,8 @@ static void txq_release_item(McTxQueue *q, McTxItem *it) {
 static void txq_drop_item(McTxQueue *q, NodeState *node, McTxItem *it,
                           void (*log_write)(const u8 *buf, u32 len),
                           const char *reason, u32 detail, u32 is_skip) {
+    if (it->flags & MC_TXQ_FLAG_FW)
+        txq_fw_result(node, &it->pkt, node ? node->uptime_ms : 0u, 0u);
     if (it->sending_attempts == 0u) {
         mc_stats_note_err_event();
         if ((it->flags & MC_TXQ_FLAG_FWD) != 0u && node) {
@@ -440,11 +467,25 @@ u32 mc_txq_enqueue(McTxQueue *q, NodeState *node, const Packet *pkt,
                    void (*log_write)(const u8 *buf, u32 len)) {
     if (!q || !pkt) return 0u;
     mc_cli_prefs_ensure_init();
+    if (flags & MC_TXQ_FLAG_FW) {
+        if (q->count >= MC_TXQ_CAP - MC_TXQ_SHED_FREE) return 0u;
+        flags |= MC_TXQ_FLAG_NO_RETRY | MC_TXQ_FLAG_CHECK_CAD | MC_TXQ_FLAG_CHECK_DUTY;
+    }
     McTxItem *slot = NULL;
     for (u32 i = 0u; i < MC_TXQ_CAP; i++) {
         if (!q->items[i].active) {
             slot = &q->items[i];
             break;
+        }
+    }
+    /* A full queue must still admit ordinary mesh traffic ahead of OTA. */
+    if (!slot && !(flags & MC_TXQ_FLAG_FW)) {
+        for (u32 i = 0u; i < MC_TXQ_CAP; i++) {
+            if (q->items[i].flags & MC_TXQ_FLAG_FW) {
+                slot = &q->items[i];
+                txq_drop_item(q, node, slot, log_write, "fw_shed", 0u, 1u);
+                break;
+            }
         }
     }
     if (!slot) {
@@ -639,19 +680,25 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
     if (!q || !node || !ops || !ops->radio_tx || q->count == 0u) return 0u;
     if ((node->flags & NODE_FLAG_RADIO_DIRTY) != 0u) return 0u;
 
-    /* Select highest-priority ready item: primary sends (sending_attempts==0)
-     * strictly ahead of queued resends (sending_attempts>0), then earliest send_at_ms. */
+    /* Ready mesh sends, then mesh resends, then firmware. Only long GET
+     * replies share the FEM cooldown. Queries remain eligible immediately. */
+    if (q->fw_cooling && (i32)(now_ms - q->fw_get_at_ms) >= 0) q->fw_cooling = 0u;
     McTxItem *best = NULL;
     for (u32 i = 0u; i < MC_TXQ_CAP; i++) {
         McTxItem *it = &q->items[i];
         if (!it->active) continue;
+        if (it->flags & MC_TXQ_FLAG_FW) {
+            if (txq_fw_stale(&it->pkt)) { txq_release_item(q, it); continue; }
+            if (q->fw_cooling && it->pkt.fw_kind == ANON_REQ_TYPE_FW_GET &&
+                it->pkt.payload_len >= 128u) continue;
+        }
         if ((i32)(now_ms - it->send_at_ms) < 0) continue;
         if (!best) {
             best = it;
             continue;
         }
-        u32 it_pri   = (it->sending_attempts > 0u) ? 1u : 0u;
-        u32 best_pri = (best->sending_attempts > 0u) ? 1u : 0u;
+        u32 it_pri   = txq_priority(it);
+        u32 best_pri = txq_priority(best);
         if (it_pri < best_pri ||
             (it_pri == best_pri && (i32)(it->send_at_ms - best->send_at_ms) < 0)) {
             best = it;
@@ -672,11 +719,12 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
     u32 air = mc_radio_airtime_ms(&eff_cfg, len);
 
     mc_cli_prefs_ensure_init();
+    u32 is_fw = best->flags & MC_TXQ_FLAG_FW;
     u32 is_resend = (best->sending_attempts > 0u) ? 1u : 0u;
     u32 do_duty = ((best->flags & MC_TXQ_FLAG_CHECK_DUTY) != 0u &&
                    ops->duty_allow != NULL && duty_st != NULL) ? 1u : 0u;
     u32 do_cad  = ((best->flags & MC_TXQ_FLAG_CHECK_CAD) != 0u &&
-                   g_cli_prefs.cad_enabled != 0u && ops->radio_cad != NULL) ? 1u : 0u;
+                   (is_fw || g_cli_prefs.cad_enabled != 0u) && ops->radio_cad != NULL) ? 1u : 0u;
     u32 af_x1000 = do_duty ? mc_rptr_get_af_x1000() : 0u;
 
     if (is_resend) {
@@ -733,7 +781,7 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
         if (do_duty && check_lbt) {
             u32 wait_ms = ops->duty_allow(duty_st, now_ms, 0u, af_x1000);
             if (wait_ms != 0u) {
-                if ((i32)(now_ms + wait_ms - best->deadline_ms) <= 0) {
+                if (is_fw || (i32)(now_ms + wait_ms - best->deadline_ms) <= 0) {
                     best->send_at_ms = now_ms + wait_ms;
                     mc_rptr_log_tx_skip(ops->log_write, "duty", wait_ms);
                     return 0u;
@@ -762,6 +810,10 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                     mc_rptr_log_tx_skip(ops->log_write, "cad_busy", backoff);
                     return 0u;
                 }
+                if (is_fw) {
+                    txq_drop_item(q, node, best, ops->log_write, "fw_busy", 0u, 1u);
+                    return 0u;
+                }
                 /* Reached 4 s busy timeout: record error flag and force TX. */
                 mc_stats_note_err_event();
                 best->flags = (u8)(best->flags & (u8)~MC_TXQ_FLAG_BUSY_WAIT);
@@ -776,7 +828,7 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
         if (do_duty) {
             u32 wait_ms = ops->duty_allow(duty_st, now_ms, air, af_x1000);
             if (wait_ms != 0u) {
-                if ((i32)(now_ms + wait_ms - best->deadline_ms) <= 0) {
+                if (is_fw || (i32)(now_ms + wait_ms - best->deadline_ms) <= 0) {
                     best->send_at_ms = now_ms + wait_ms;
                     mc_rptr_log_tx_skip(ops->log_write, "duty", wait_ms);
                     return 0u;
@@ -795,6 +847,13 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
     if (ops->led_set) ops->led_set(0u);
 
     if (rc == 0u) {
+        if (is_fw) {
+            txq_fw_result(node, &best->pkt, now_ms, 1u);
+            if (best->pkt.fw_kind == ANON_REQ_TYPE_FW_GET && len >= 130u) {
+                q->fw_get_at_ms = txq_tx_end(now_ms) + MC_FW_GET_COOLDOWN_MS;
+                q->fw_cooling = 1u;
+            }
+        }
         u32 is_fwd = (!is_resend && (best->flags & MC_TXQ_FLAG_FWD) != 0u) ? 1u : 0u;
         node->tx_count++;
         if (is_fwd) {
@@ -845,7 +904,7 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
  * Internal result: 0 = TX OK, 1 = duty wait, 2 = encode/radio error, 3 = CAD wait.
  * ============================================================================ */
 static u32 comp_tx_attempt(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_st,
-                           u32 af_x1000, const McTxOps *ops, u32 bypass_lbt, u32 *out_wait_ms) {
+                           u32 af_x1000, const McTxOps *ops, u32 bypass_lbt, u32 fw, u32 *out_wait_ms) {
     if (out_wait_ms) *out_wait_ms = 0u;
     if (!node || !pkt || !ops || !ops->radio_tx) return 2u;
 
@@ -867,7 +926,7 @@ static u32 comp_tx_attempt(NodeState *node, const Packet *pkt, u32 now_ms, void 
 
     mc_cli_prefs_ensure_init();
     u32 do_duty = (ops->duty_allow != NULL && duty_st != NULL) ? 1u : 0u;
-    u32 do_cad  = (!bypass_lbt && ops->radio_cad != NULL && g_cli_prefs.cad_enabled != 0u) ? 1u : 0u;
+    u32 do_cad  = (!bypass_lbt && ops->radio_cad != NULL && (fw || g_cli_prefs.cad_enabled != 0u)) ? 1u : 0u;
     u32 do_lbt  = (!bypass_lbt && (s_txq_rx_busy_cb != NULL || do_cad ||
                                    (g_cli_prefs.int_thresh != 0u && s_txq_rssi_cb != NULL))) ? 1u : 0u;
 
@@ -912,7 +971,7 @@ static u32 comp_tx_attempt(NodeState *node, const Packet *pkt, u32 now_ms, void 
 
 u32 mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_st,
                     u32 af_x1000, const McTxOps *ops, u32 *out_wait_ms) {
-    u32 st = comp_tx_attempt(node, pkt, now_ms, duty_st, af_x1000, ops, 0u, out_wait_ms);
+    u32 st = comp_tx_attempt(node, pkt, now_ms, duty_st, af_x1000, ops, 0u, 0u, out_wait_ms);
     return st == COMP_TX_WAIT_CAD ? 1u : st;
 }
 
@@ -1060,6 +1119,10 @@ void mc_comp_txq_cancel_periodic(McCompTxQueue *q, u32 kinds) {
     q->duty_retries = q->cad_pending = 0u;
 }
 
+u32 mc_comp_txq_push_fw(McCompTxQueue *q, const Packet *pkt, u32 now_ms) {
+    return comp_txq_push_ex(q, pkt, 0u, 0u, MC_COMP_TX_KIND_FW, now_ms, 0u);
+}
+
 u32 mc_comp_txq_push(McCompTxQueue *q, const Packet *pkt) {
     return comp_txq_push_ex(q, pkt, 0u, 0u, MC_COMP_TX_KIND_NORMAL, 0u, 0u);
 }
@@ -1128,6 +1191,13 @@ u32 mc_comp_txq_capture_pending(McCompTxQueue *q, NodeState *node, const Packet 
     q->staged_ack = 0u;
     q->staged_token = 0u;
     q->staged_kind = MC_COMP_TX_KIND_NORMAL;
+    if (staged_pkt->fw_kind == ANON_REQ_TYPE_FW_QUERY &&
+        staged_pkt->header == ((MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT)) {
+        u32 ok = mc_comp_txq_push_fw(q, staged_pkt, node->uptime_ms);
+        if (!ok && mc_companion_ota_check_tx_result)
+            mc_companion_ota_check_tx_result(node->uptime_ms, 0u);
+        return ok;
+    }
     return comp_txq_push_ex(q, staged_pkt, ack, 0u, kind, node->uptime_ms, token);
 }
 
@@ -1179,7 +1249,7 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
     if (!ops || !ops->radio_tx || !q->count) return 0u;
 
     const u32 mask = MC_COMP_TXQ_CAP - 1u;
-    u32 first = MC_COMP_TXQ_CAP, ack_ready = MC_COMP_TXQ_CAP;
+    u32 first = MC_COMP_TXQ_CAP, ack_ready = MC_COMP_TXQ_CAP, fw = MC_COMP_TXQ_CAP;
     for (u32 i = 0u; i < q->count; ) {
         u32 slot = (q->head + i) & mask;
         u8 kind = q->kind[slot];
@@ -1194,7 +1264,13 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
             mc_stats_note_err_event();
             continue;
         }
-        if (kind == MC_COMP_TX_KIND_ACK) {
+        if (kind == MC_COMP_TX_KIND_FW) {
+            if (txq_fw_stale(&q->items[slot])) {
+                comp_txq_remove(q, i, MC_COMP_TX_EXPIRED);
+                continue;
+            }
+            if (!q->send_at_ms[slot] || (i32)(now_ms - q->send_at_ms[slot]) >= 0) fw = i;
+        } else if (kind == MC_COMP_TX_KIND_ACK) {
             if (ack_ready == MC_COMP_TXQ_CAP &&
                 (!q->send_at_ms[slot] || (i32)(now_ms - q->send_at_ms[slot]) >= 0)) ack_ready = i;
         } else if (first == MC_COMP_TXQ_CAP) {
@@ -1205,15 +1281,17 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
 
     /* A ready ACK can pass the deferred data head, never another data frame. */
     u32 rel = ack_ready != MC_COMP_TXQ_CAP ? ack_ready : first;
+    if (rel == MC_COMP_TXQ_CAP) rel = fw;
     if (rel == MC_COMP_TXQ_CAP) return 0u;
     u32 slot = (q->head + rel) & mask;
     u8 kind = q->kind[slot];
-    if (kind != MC_COMP_TX_KIND_ACK && (q->duty_retries || q->cad_pending) &&
+    if (kind != MC_COMP_TX_KIND_ACK && kind != MC_COMP_TX_KIND_FW && (q->duty_retries || q->cad_pending) &&
         (i32)(now_ms - q->retry_at_ms) < 0) return 0u;
 
     u32 wait_ms = 0u;
-    u32 st = comp_tx_attempt(node, &q->items[slot], now_ms, duty_st, mc_rptr_get_af_x1000(), ops, 0u, &wait_ms);
-    if (kind == MC_COMP_TX_KIND_ACK && (st == COMP_TX_WAIT_CAD || st == 1u)) {
+    u32 st = comp_tx_attempt(node, &q->items[slot], now_ms, duty_st, mc_rptr_get_af_x1000(), ops, 0u, kind == MC_COMP_TX_KIND_FW, &wait_ms);
+    if ((kind == MC_COMP_TX_KIND_ACK || kind == MC_COMP_TX_KIND_FW) &&
+        (st == COMP_TX_WAIT_CAD || st == 1u)) {
         u32 at = now_ms + wait_ms;
         q->send_at_ms[slot] = at ? at : 1u;
         return 0u;
@@ -1237,7 +1315,7 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
         /* Reached 4 s LBT/CAD deadline for non-text: note error and force TX. */
         mc_stats_note_err_event();
         q->cad_pending = 0u;
-        st = comp_tx_attempt(node, &q->items[slot], now_ms, duty_st, mc_rptr_get_af_x1000(), ops, 1u, &wait_ms);
+        st = comp_tx_attempt(node, &q->items[slot], now_ms, duty_st, mc_rptr_get_af_x1000(), ops, 1u, 0u, &wait_ms);
     }
     if (st == 1u && (kind == MC_COMP_TX_KIND_TEXT || q->duty_retries < MC_COMP_DUTY_RETRIES)) {
         if (q->duty_retries < MC_COMP_DUTY_RETRIES) ++q->duty_retries;
@@ -1251,6 +1329,11 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
         if (touch_fn) (void)touch_fn(0, q->ack_crc[slot], now_ms);
     } else if (st == 1u) {
         mc_stats_note_err_event();
+    }
+    if (kind == MC_COMP_TX_KIND_FW) {
+        if (!q->items[slot].fw_token && mc_companion_ota_check_tx_result)
+            mc_companion_ota_check_tx_result(txq_tx_end(now_ms), st == 0u);
+        else txq_fw_result(node, &q->items[slot], now_ms, st == 0u);
     }
     comp_txq_remove(q, rel, st == 0u ? MC_COMP_TX_SENT : MC_COMP_TX_FAILED);
     if (kind != MC_COMP_TX_KIND_ACK) q->duty_retries = q->cad_pending = 0u;

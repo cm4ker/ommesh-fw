@@ -219,6 +219,7 @@ u32  mc_fwpull_next_backoff_ms(u32 retry_idx, u32 rtt_ms);
  * 100% wire-compatible with meshcore-rs fwshare.rs / fwpull.rs / autoupdate.rs
  * ============================================================================ */
 #define FWSHARE_PIECE_LEN        156u
+#define FWSHARE_CAP_RAW          0x01u /* optional FW_QUERY[31] and FW_GET[9] */
 #define FWSHARE_MAX_LORA_FILE    (160u * 1024u)
 #define FWSHARE_STORE_SLOTS      2u
 #define FWSHARE_SLOT_SIZE        (384u * 1024u)
@@ -236,7 +237,8 @@ typedef struct {
     u8  board;
     u8  role;
     u8  channel;      /* 0=stable, 1=dev */
-    u8  fresh;        /* 1 if bit 7 set (manual check) */
+    u8  fresh : 1;    /* bit 7 of the channel byte */
+    u8  raw : 1;      /* optional byte 31, bit 0: accepts full .mcfw */
     u32 counter;
     u32 base_len;
     u8  base_sha8[8];
@@ -274,7 +276,7 @@ const char *mc_fwshare_board_name(u8 board);
 const char *mc_fwshare_role_name(u8 role);
 const char *mc_fwshare_channel_name(u8 ch);
 u32  mc_fwshare_parse_query(const u8 *data, u32 len, FwQuery *out);
-u32  mc_fwshare_encode_query(const FwQuery *q, u8 *out31);
+u32  mc_fwshare_encode_query(const FwQuery *q, u8 *out32);
 i32  mc_fwshare_delta_header_size(const u8 *head, u32 len); /* >0=known, 0=need more, -1=not delta */
 u32  mc_fwshare_parse_delta_header(const u8 *head, u32 len, FwDeltaHeader *out);
 u32  mc_fwshare_envelope_has_owner8(const u8 *env, u32 env_len, const u8 owner8[8]);
@@ -319,6 +321,10 @@ u32  mc_fwpull_install_now(void *node, void *ota_sess, u8 *resp, u32 cap);
 u32  mc_fwpull_cancel(void *ota_sess, u8 *resp, u32 cap);
 void mc_fwpull_abort_if_off(void *ota_sess);
 u32  mc_fwpull_poll(void *node, void *ota_sess, u32 now_ms, void *out_tx_pkt);
+u32  mc_fwpull_wait_ms(const void *radio, u32 req_len, u32 piece, u32 af_x1000);
+void mc_fwpull_tx_result(const void *node, const void *pkt, u32 now_ms, u32 sent);
+u32  mc_fwpull_tx_pending(const void *pkt);
+void mc_fwpull_skip_release(u32 counter);
 u32  mc_fwpull_rx_response(void *node, void *ota_sess, const void *pkt, u32 now_ms);
 u32  mc_fwpull_format_status(u8 *out, u32 cap);
 u32  mc_fwpull_format_info(void *node, void *ota_sess, u32 serial, u32 is_comp,
