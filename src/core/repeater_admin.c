@@ -349,6 +349,7 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
         send_encrypted_pkt(node, secret, pkt->payload[1],
                            (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT),
                            reply, rlen, out_reply_pkt);
+        out_reply_pkt->fw_kind = is_fw ? kind : 0u;
         out_reply_pkt->path_len = rpath_len;
         if (rpath_bytes > 0u) {
             memcpy(out_reply_pkt->path, &plain[6], rpath_bytes);

@@ -3,6 +3,7 @@
  * Replaces arch/{arm,rv32,xtensa}/core/companion/comp_ota_check.inc.
  * ============================================================================ */
 #include "mc_comp.h"
+#include "mc_ota.h"
 
 /* g_ota_chk_ctx (64 bytes):
  *   +0  u32 start_ms
@@ -10,7 +11,7 @@
  *   +8  u32 tag
  *   +12 u32 nonce_ctr
  *   +16 u32 adv_start_ms
- *   +20 u8  active       (0=idle, 1=local timer, 2=awaiting LoRa reply)
+ *   +20 u8  active       (0=idle, 1=local timer, 2=awaiting LoRa reply, 3=queued)
  *   +21 u8  pending_res
  *   +22 u8  rptr_pub0
  *   +23 u8  adv_armed
@@ -68,7 +69,7 @@ u32 mc_companion_ota_check_poll(NodeState *node) {
     }
 
     /* 2. Check pending OTA check timer */
-    if (ctx->active != 0u && (now - ctx->start_ms) >= ctx->wait_ms) {
+    if ((ctx->active == 1u || ctx->active == 2u) && (now - ctx->start_ms) >= ctx->wait_ms) {
         ctx->active = 0u;
         g_ui_ota_chk = ctx->pending_res;
         changed = 1u;
@@ -212,9 +213,10 @@ u32 mc_companion_ota_check_trigger(NodeState *node, void *ota_sess, Packet *out_
         memcpy(plain + 25u, g_comp_ota_policy.owners, 8u);
     }
     mc_wr_le32(plain + 33u, max_file);
+    plain[37] = FWSHARE_CAP_RAW; /* FW_QUERY raw capability */
 
     memset(out_pkt, 0, 12u);
-    u32 enc_len = mc_encrypt_then_mac(ctx->secret32, out_pkt->payload + 33u, plain, 37u);
+    u32 enc_len = mc_encrypt_then_mac(ctx->secret32, out_pkt->payload + 33u, plain, 38u);
     if (enc_len == 0u) {
         arm_local_result(node, ctx, OTA_CHK_NO_RPTR);
         return 0u;
@@ -229,11 +231,19 @@ u32 mc_companion_ota_check_trigger(NodeState *node, void *ota_sess, Packet *out_
     cmp_mark_own_pkt(node, out_pkt);
     node->flags |= NODE_FLAG_TX_PENDING;
 
-    ctx->start_ms    = node->uptime_ms;
-    ctx->wait_ms     = 8000u;
+    out_pkt->fw_kind = ANON_REQ_TYPE_FW_QUERY;
+    ctx->wait_ms = mc_fwpull_wait_ms(&node->radio, out_pkt->payload_len + 2u, 0u, g_cli_prefs.af_x1000);
     ctx->pending_res = OTA_CHK_NO_REPLY;
-    ctx->active      = 2u;
+    ctx->active = 3u;
     return 1u;
+}
+
+void mc_companion_ota_check_tx_result(u32 now_ms, u32 sent) {
+    OtaChkCtx *ctx = ota_ctx();
+    if (ctx->active != 3u) return;
+    ctx->start_ms = now_ms;
+    ctx->active = sent ? 2u : 1u;
+    if (!sent) ctx->wait_ms = 0u;
 }
 
 u32 mc_companion_ota_check_rx(NodeState *node, const Packet *pkt) {

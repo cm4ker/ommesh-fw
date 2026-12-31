@@ -3189,7 +3189,8 @@ static u32 wrt_fwfetch_poll(u32 now_ms) {
             if (g_fwf_job.query.max_file != 0u && g_fwf_job.query.max_file < max_bytes) {
                 max_bytes = g_fwf_job.query.max_file;
             }
-            p = fwf_put_str(p, "&full=1&max=");
+            if (g_fwf_job.query.raw) p = fwf_put_str(p, "&full=1");
+            p = fwf_put_str(p, "&max=");
             p = fwf_put_u32(p, max_bytes);
         }
         p = fwf_put_str(p, " HTTP/1.1\r\nHost: ");

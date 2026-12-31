@@ -42,32 +42,7 @@
 .equ ROM_CACHE_SUSPEND_DCACHE,  0x400018B4
 .equ ROM_CACHE_RESUME_DCACHE,   0x400018C0
 
-.equ DEF_OTADATA_BASE,          0x00E000
-/* Runtime flash-size fallback layouts selected via g_board_desc[BDESC_FLASH_MB] */
-.equ DEF16_OTA0_BASE,           0x010000
-.equ DEF16_OTA0_SIZE,           0x3F0000
-.equ DEF16_OTA1_BASE,           0x410000
-.equ DEF16_OTA1_SIZE,           0x3F0000
-.equ DEF16_MC_BASE,             0x400000
-.equ DEF16_COMP_BASE,           0x800000
-.equ DEF16_COMP_SIZE,           0x100000
-
-.equ DEF8_OTA0_BASE,            0x010000
-.equ DEF8_OTA0_SIZE,            0x370000
-.equ DEF8_OTA1_BASE,            0x390000
-.equ DEF8_OTA1_SIZE,            0x370000
-.equ DEF8_MC_BASE,              0x380000
-.equ DEF8_COMP_BASE,            0x700000
-.equ DEF8_COMP_SIZE,            0x100000
-
-.equ DEF4_OTA0_BASE,            0x010000
-.equ DEF4_OTA0_SIZE,            0x1C0000
-.equ DEF4_OTA1_BASE,            0x1D0000
-.equ DEF4_OTA1_SIZE,            0x1C0000
-.equ DEF4_MC_BASE,              0x390000
-.equ DEF4_COMP_BASE,            0x3A0000
-.equ DEF4_COMP_SIZE,            0x060000
-
+.equ S3_MMU_TABLE,              0x600C5000
 .equ ESP_OTA_STATE_NEW,         0
 .equ ESP_OTA_STATE_PENDING,     1
 .equ ESP_OTA_STATE_VALID,       2
@@ -1463,6 +1438,27 @@ hal_esp_ota_crc32:
     retw.n
     .size hal_esp_ota_crc32, .-hal_esp_ota_crc32
 
+/* The ROM lies beyond call8 range. MD5_CTX is 22 words on ESP32-S3. */
+    .align 4
+    .global hal_s3_table_md5
+    .type hal_s3_table_md5, @function
+hal_s3_table_md5:
+    entry   sp, 128
+    mov     a10, sp
+    movi    a8, 0x40001c5C          /* MD5Init(ctx) */
+    callx8  a8
+    mov     a10, sp
+    mov     a11, a2
+    mov     a12, a3
+    movi    a8, 0x40001c68          /* MD5Update(ctx, data, len) */
+    callx8  a8
+    mov     a10, a4
+    mov     a11, sp
+    movi    a8, 0x40001c74          /* MD5Final(digest, ctx) */
+    callx8  a8
+    retw.n
+    .size hal_s3_table_md5, .-hal_s3_table_md5
+
 /* Internal: u32 _esp_parse_entry(const u8 *buf32=a2) -> seq (>0) or 0 */
     .align 4
     .type _esp_parse_entry, @function
@@ -1495,139 +1491,61 @@ _esp_parse_entry:
     .global hal_esp_ota_init
     .type hal_esp_ota_init, @function
 hal_esp_ota_init:
-    entry   sp, 96
-    /* sp+0..31: e0 / pt entry, sp+32..63: e1 */
-    movi    a8, DEF_OTADATA_BASE
-    movi    a9, g_esp_otadata_base
+    entry   sp, 128
+    /* Fail closed. A zero capacity also prevents fwstore mounting on failure. */
+    movi    a8, 1
+    movi    a9, g_esp_ota_write_locked
     s32i    a8, a9, 0
+    movi    a8, -1
+    movi    a9, g_esp_booted_slot
+    s32i    a8, a9, 0
+    movi    a8, 0
+    movi    a9, g_esp_ota_reboot_req; s32i a8, a9, 0
+    movi    a9, g_esp_run_base;       s32i a8, a9, 0
+    movi    a9, g_esp_run_size;       s32i a8, a9, 0
+    movi    a9, g_esp_tgt_base;       s32i a8, a9, 0
+    movi    a9, g_esp_tgt_size;       s32i a8, a9, 0
+    movi    a9, g_esp_mc_base;        s32i a8, a9, 0
+    movi    a9, g_esp_comp_base;      s32i a8, a9, 0
+    movi    a9, g_esp_comp_size;      s32i a8, a9, 0
+    movi    a9, g_esp_otadata_base;   s32i a8, a9, 0
 
-    /* Select default fallback partition map from g_board_desc[BDESC_FLASH_MB] (4/8/16 MB) */
-    movi    a8, g_board_desc
-    l8ui    a8, a8, BDESC_FLASH_MB
-    beqi    a8, 16, .Lxeoi_def16
-    beqi    a8, 4, .Lxeoi_def4
-    /* Default: 8 MB (Heltec V3 / Paper) */
-    movi    a2, DEF8_OTA0_BASE
-    movi    a3, DEF8_OTA0_SIZE
-    movi    a4, DEF8_OTA1_BASE
-    movi    a5, DEF8_OTA1_SIZE
-    movi    a8, DEF8_MC_BASE
+    /* DROM starts at 0x3c000020 on these S3 images: MMU entry 0 maps
+     * the first 64 KiB of the image actually selected by the bootloader. */
+    movi    a8, g_esp_sim_flash_ptr
+    l32i    a8, a8, 0
+    bnez    a8, .Lxeoi_locked
+    movi    a8, S3_MMU_TABLE
+    l32i    a11, a8, 0
+    addi    a10, sp, 64             /* S3Layout, 32 bytes */
+    call8   app_s3_read_layout
+    beqz    a10, .Lxeoi_locked
+    addi    a8, a10, -1
+    movi    a9, g_esp_booted_slot
+    s32i    a8, a9, 0
+    l32i    a2, sp, 64              /* base[0], size[0], base[1], size[1] */
+    l32i    a3, sp, 72
+    l32i    a4, sp, 68
+    l32i    a5, sp, 76
+    l32i    a6, sp, 80
+    l32i    a8, sp, 84
     movi    a9, g_esp_mc_base;   s32i a8, a9, 0
-    movi    a8, DEF8_COMP_BASE
+    l32i    a8, sp, 88
     movi    a9, g_esp_comp_base; s32i a8, a9, 0
-    movi    a8, DEF8_COMP_SIZE
+    l32i    a8, sp, 92
     movi    a9, g_esp_comp_size; s32i a8, a9, 0
-    j       .Lxeoi_scan_pt
-.Lxeoi_def16:
-    movi    a2, DEF16_OTA0_BASE
-    movi    a3, DEF16_OTA0_SIZE
-    movi    a4, DEF16_OTA1_BASE
-    movi    a5, DEF16_OTA1_SIZE
-    movi    a8, DEF16_MC_BASE
-    movi    a9, g_esp_mc_base;   s32i a8, a9, 0
-    movi    a8, DEF16_COMP_BASE
-    movi    a9, g_esp_comp_base; s32i a8, a9, 0
-    movi    a8, DEF16_COMP_SIZE
-    movi    a9, g_esp_comp_size; s32i a8, a9, 0
-    j       .Lxeoi_scan_pt
-.Lxeoi_def4:
-    movi    a2, DEF4_OTA0_BASE
-    movi    a3, DEF4_OTA0_SIZE
-    movi    a4, DEF4_OTA1_BASE
-    movi    a5, DEF4_OTA1_SIZE
-    movi    a8, DEF4_MC_BASE
-    movi    a9, g_esp_mc_base;   s32i a8, a9, 0
-    movi    a8, DEF4_COMP_BASE
-    movi    a9, g_esp_comp_base; s32i a8, a9, 0
-    movi    a8, DEF4_COMP_SIZE
-    movi    a9, g_esp_comp_size; s32i a8, a9, 0
-.Lxeoi_scan_pt:
 
-    movi    a6, 0x8000              /* pt_addr */
-    movi    a7, 16                  /* max entries */
-.Lxeoi_pt:
-    beqz    a7, .Lxeoi_pt_done
     mov     a10, a6
     mov     a11, sp
     movi    a12, 32
     call8   hal_flash_read
-    bnez    a10, .Lxeoi_pt_done
-
-    l8ui    a8, sp, 0
-    movi    a9, 0xAA
-    bne     a8, a9, .Lxeoi_pt_done
-    l8ui    a8, sp, 1
-    movi    a9, 0x50
-    bne     a8, a9, .Lxeoi_pt_done
-
-    l8ui    a8, sp, 2               /* type */
-    l8ui    a9, sp, 3               /* subtype */
-    l32i    a10, sp, 4              /* offset */
-    l32i    a11, sp, 8              /* size */
-    bnez    a8, .Lxeoi_data
-
-    movi    a12, 0x10
-    bne     a9, a12, 1f
-    mov     a2, a10
-    mov     a3, a11
-    j       .Lxeoi_next
-1:  movi    a12, 0x11
-    bne     a9, a12, .Lxeoi_next
-    mov     a4, a10
-    mov     a5, a11
-    j       .Lxeoi_next
-
-.Lxeoi_data:
-    bnei    a8, 1, .Lxeoi_next
-    bnez    a9, 2f
-    movi    a12, g_esp_otadata_base
-    s32i    a10, a12, 0
-    j       .Lxeoi_next
-2:
-    l32i    a12, sp, 12
-    l32i    a13, sp, 16
-    movi    a14, 0x6873656D         /* "mesh" */
-    bne     a12, a14, 3f
-    movi    a14, 0x65726F63         /* "core" */
-    bne     a13, a14, 3f
-    l8ui    a14, sp, 20
-    bnez    a14, 3f
-    movi    a14, g_esp_mc_base
-    s32i    a10, a14, 0
-    j       .Lxeoi_next
-3:
-    movi    a14, 0x706D6F63         /* "comp" */
-    bne     a12, a14, .Lxeoi_next
-    movi    a14, 0x6F696E61         /* "anio" */
-    bne     a13, a14, .Lxeoi_next
-    l8ui    a14, sp, 20
-    movi    a15, 0x6E               /* 'n' */
-    bne     a14, a15, .Lxeoi_next
-    l8ui    a14, sp, 21
-    bnez    a14, .Lxeoi_next
-    movi    a14, g_esp_comp_base
-    s32i    a10, a14, 0
-    movi    a14, g_esp_comp_size
-    s32i    a11, a14, 0
-
-.Lxeoi_next:
-    addi    a6, a6, 32
-    addi    a7, a7, -1
-    j       .Lxeoi_pt
-
-.Lxeoi_pt_done:
-    movi    a8, g_esp_otadata_base
-    l32i    a6, a8, 0
-    mov     a10, a6
-    mov     a11, sp
-    movi    a12, 32
-    call8   hal_flash_read
-
+    bnez    a10, .Lxeoi_locked
     movi    a8, 0x1000
     add     a10, a6, a8
     addi    a11, sp, 32
     movi    a12, 32
     call8   hal_flash_read
+    bnez    a10, .Lxeoi_locked
 
     mov     a10, sp
     call8   _esp_parse_entry
@@ -1639,6 +1557,15 @@ hal_esp_ota_init:
 
     bnez    a6, .Lxeoi_has_seq
     bnez    a7, .Lxeoi_has_seq
+    /* Only genuinely erased otadata denotes a factory ota_0 boot. */
+    movi    a8, -1
+    movi    a9, 16
+    mov     a10, sp
+1:  l32i    a11, a10, 0
+    bne     a11, a8, .Lxeoi_locked
+    addi    a10, a10, 4
+    addi    a9, a9, -1
+    bnez    a9, 1b
     movi    a8, 0                   /* active_seq = 0 */
     movi    a9, 0xFF                /* active_dslot = 0xFF */
     movi    a10, -1                 /* active_state */
@@ -1660,20 +1587,27 @@ hal_esp_ota_init:
     l32i    a10, sp, 56
     addi    a11, a7, -1
     extui   a11, a11, 0, 1
+    j       .Lxeoi_set
+
+.Lxeoi_locked:
+    movi    a2, -1
+    retw.n
 
 .Lxeoi_set:
+    movi    a12, g_esp_booted_slot
+    l32i    a12, a12, 0
+    bne     a11, a12, .Lxeoi_locked
+    l32i    a12, sp, 80
+    movi    a13, g_esp_otadata_base
+    s32i    a12, a13, 0
     movi    a12, g_esp_active_seq
     s32i    a8, a12, 0
     movi    a12, g_esp_active_dslot
     s32i    a9, a12, 0
     movi    a12, g_esp_active_state
     s32i    a10, a12, 0
-    movi    a12, g_esp_booted_slot
-    s32i    a11, a12, 0
     movi    a8, 0
     movi    a12, g_esp_ota_write_locked
-    s32i    a8, a12, 0
-    movi    a12, g_esp_ota_reboot_req
     s32i    a8, a12, 0
 
     bnez    a11, .Lxeoi_b1
@@ -1707,7 +1641,13 @@ hal_esp_ota_init:
     .global hal_esp_ota_select_slot
     .type hal_esp_ota_select_slot, @function
 hal_esp_ota_select_slot:
-    entry   sp, 64
+    entry   sp, 96
+    movi    a8, g_esp_ota_write_locked
+    l32i    a8, a8, 0
+    bnez    a8, .Lxess_err
+    movi    a8, g_esp_otadata_base
+    l32i    a8, a8, 0
+    beqz    a8, .Lxess_err
     extui   a2, a2, 0, 1            /* slot (0/1) */
 
     movi    a8, g_esp_active_dslot
@@ -1761,6 +1701,17 @@ hal_esp_ota_select_slot:
     movi    a12, 32
     call8   hal_flash_write
     bnez    a10, .Lxess_err
+    /* Publish the new sequence/state only after exact readback. */
+    mov     a10, a6
+    addi    a11, sp, 32
+    movi    a12, 32
+    call8   hal_flash_read
+    bnez    a10, .Lxess_err
+    mov     a10, sp
+    addi    a11, sp, 32
+    movi    a12, 32
+    call8   memcmp
+    bnez    a10, .Lxess_err
 
     movi    a8, g_esp_active_seq
     s32i    a5, a8, 0
@@ -1783,6 +1734,9 @@ hal_esp_ota_select_slot:
     .type hal_esp_ota_boot_trial, @function
 hal_esp_ota_boot_trial:
     entry   sp, 96
+    movi    a8, g_esp_ota_write_locked
+    l32i    a8, a8, 0
+    bnez    a8, .Lxebt_norm
     movi    a8, g_esp_mc_base
     l32i    a2, a8, 0
     movi    a8, 0x8000
@@ -1796,8 +1750,9 @@ hal_esp_ota_boot_trial:
     mov     a13, sp
     movi    a14, 64
     call8   mc_storage_load_pair_safe
+    beqi    a10, -1, .Lxebt_norm
     movi    a8, 3
-    blt     a10, a8, .Lxebt_norm
+    blt     a10, a8, .Lxebt_lock
 
     mov     a4, a10                 /* save_len */
     movi    a8, 7
@@ -1809,8 +1764,18 @@ hal_esp_ota_boot_trial:
     s8i     a9, sp, 6
     movi    a4, 7
 1:
+    /* Bytes 3..6 survive the reboot into the previous slot. */
     l8ui    a6, sp, 0               /* trial_slot */
-    movi    a8, 0xFF
+    movi    a8, g_esp_booted_slot
+    l32i    a8, a8, 0
+    beq     a6, a8, 2f
+    l32i    a8, sp, 0
+    l32i    a9, sp, 4
+    srli    a8, a8, 24
+    slli    a9, a9, 8
+    or      a10, a8, a9
+    call8   mc_fwpull_skip_release
+2:  movi    a8, 0xFF
     beq     a6, a8, .Lxebt_norm
 
     movi    a8, g_esp_booted_slot
@@ -1830,7 +1795,8 @@ hal_esp_ota_boot_trial:
     mov     a12, a3
     mov     a13, sp
     mov     a14, a4
-    call8   mc_storage_save_pair_safe
+    call8   app_s3_save_trial
+    beqz    a10, .Lxebt_lock
     movi    a2, 1
     retw.n
 
@@ -1845,8 +1811,16 @@ hal_esp_ota_boot_trial:
     mov     a12, a3
     mov     a13, sp
     mov     a14, a4
-    call8   mc_storage_save_pair_safe
+    call8   app_s3_save_trial
+    beqz    a10, .Lxebt_lock
     movi    a2, 0
+    retw.n
+
+.Lxebt_lock:
+    movi    a8, 1
+    movi    a9, g_esp_ota_write_locked
+    s32i    a8, a9, 0
+    movi    a2, 1
     retw.n
 
 .Lxebt_rb:
@@ -1861,12 +1835,13 @@ hal_esp_ota_boot_trial:
     mov     a12, a3
     mov     a13, sp
     mov     a14, a4
-    call8   mc_storage_save_pair_safe
+    call8   app_s3_save_trial
+    beqz    a10, .Lxebt_lock
 
     mov     a10, a6
     movi    a11, ESP_OTA_STATE_VALID
     call8   hal_esp_ota_select_slot
-    beqz    a10, .Lxebt_rb_out
+    beqz    a10, .Lxebt_lock
 
     movi    a8, 0xFE
     s8i     a8, sp, 2
@@ -1875,9 +1850,8 @@ hal_esp_ota_boot_trial:
     mov     a12, a3
     mov     a13, sp
     mov     a14, a4
-    call8   mc_storage_save_pair_safe
+    call8   app_s3_save_trial
 
-.Lxebt_rb_out:
     movi    a8, 1
     movi    a9, g_esp_ota_write_locked
     s32i    a8, a9, 0
@@ -1900,6 +1874,9 @@ hal_esp_ota_boot_trial:
     .type hal_esp_ota_confirm, @function
 hal_esp_ota_confirm:
     entry   sp, 96
+    movi    a8, g_esp_ota_write_locked
+    l32i    a8, a8, 0
+    bnez    a8, .Lxec_fail
     movi    a8, g_esp_mc_base
     l32i    a2, a8, 0
     movi    a8, 0x8000
@@ -1913,57 +1890,55 @@ hal_esp_ota_confirm:
     mov     a13, sp
     movi    a14, 64
     call8   mc_storage_load_pair_safe
+    movi    a4, 0
+    beqi    a10, -1, .Lxec_ota        /* empty, not a read error */
     movi    a8, 3
-    blt     a10, a8, .Lxec_ota
-
-    mov     a4, a10
+    blt     a10, a8, .Lxec_fail
     l8ui    a6, sp, 0
     movi    a8, 0xFF
     beq     a6, a8, .Lxec_ota
+    movi    a8, g_esp_booted_slot
+    l32i    a8, a8, 0
+    bne     a6, a8, .Lxec_fail
     l8ui    a7, sp, 2
-    beq     a7, a8, .Lxec_fail
-    movi    a8, 0xFE
-    beq     a7, a8, .Lxec_fail
-
-    movi    a8, 7
-    bge     a4, a8, 1f
-    movi    a9, 0
-    s8i     a9, sp, 3
-    s8i     a9, sp, 4
-    s8i     a9, sp, 5
-    s8i     a9, sp, 6
-    movi    a4, 7
-1:
-    movi    a8, 0xFF
-    s8i     a8, sp, 0
-    movi    a8, 0
-    s8i     a8, sp, 1
-    s8i     a8, sp, 2
-    movi    a10, g_esp_flash_ops
-    mov     a11, a2
-    mov     a12, a3
-    mov     a13, sp
-    mov     a14, a4
-    call8   mc_storage_save_pair_safe
-    beqz    a10, .Lxec_fail
+    bgeui   a7, 4, .Lxec_fail
+    mov     a4, a10
 
 .Lxec_ota:
+    /* Keep the trial journal until otadata VALID is durable. */
     movi    a8, g_esp_active_dslot
     l32i    a8, a8, 0
     movi    a9, 0xFF
-    beq     a8, a9, .Lxec_ok
+    beq     a8, a9, .Lxec_clear
     movi    a8, g_esp_active_state
     l32i    a8, a8, 0
-    bnei    a8, ESP_OTA_STATE_VALID, .Lxec_wr_val
-.Lxec_ok:
-    movi    a2, 1
-    retw.n
-.Lxec_wr_val:
+    beqi    a8, ESP_OTA_STATE_VALID, .Lxec_clear
     movi    a8, g_esp_booted_slot
     l32i    a10, a8, 0
     movi    a11, ESP_OTA_STATE_VALID
     call8   hal_esp_ota_select_slot
-    mov     a2, a10
+    beqz    a10, .Lxec_fail
+
+.Lxec_clear:
+    beqz    a4, .Lxec_ok
+    movi    a8, 0xFF
+    s32i    a8, sp, 0
+    movi    a8, 0
+    s8i     a8, sp, 4
+    s8i     a8, sp, 5
+    s8i     a8, sp, 6
+    movi    a8, 7
+    bge     a4, a8, 1f
+    movi    a4, 7
+1:  movi    a10, g_esp_flash_ops
+    mov     a11, a2
+    mov     a12, a3
+    mov     a13, sp
+    mov     a14, a4
+    call8   app_s3_save_trial
+    beqz    a10, .Lxec_fail
+.Lxec_ok:
+    movi    a2, 1
     retw.n
 .Lxec_fail:
     movi    a2, 0
@@ -2115,26 +2090,8 @@ esp_vt_activate:
     movi    a8, 0x1000
     add     a6, a5, a8              /* addr1 */
 
-    movi    a7, 0                   /* skip = 0 */
-    movi    a10, g_esp_flash_ops
-    mov     a11, a5
-    mov     a12, a6
-    mov     a13, sp
-    movi    a14, 64
-    call8   mc_storage_load_pair_safe
-    movi    a8, 7
-    blt     a10, a8, 1f
-    l8ui    a7, sp, 3
-    l8ui    a8, sp, 4
-    l8ui    a9, sp, 5
-    l8ui    a10, sp, 6
-    slli    a8, a8, 8
-    slli    a9, a9, 16
-    slli    a10, a10, 24
-    or      a7, a7, a8
-    or      a7, a7, a9
-    or      a7, a7, a10
-1:
+    call8   app_s3_trial_counter
+    mov     a7, a10
     movi    a8, g_esp_booted_slot
     l32i    a4, a8, 0               /* booted */
     movi    a8, 1
@@ -2166,7 +2123,7 @@ esp_vt_activate:
     mov     a12, a6
     mov     a13, sp
     movi    a14, (7 + ESP_LBL_VER_LEN)
-    call8   mc_storage_save_pair_safe
+    call8   app_s3_save_trial
     beqz    a10, .Lxvta_err
 
     movi    a8, 1

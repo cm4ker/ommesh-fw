@@ -49,6 +49,9 @@ extern void mc_fwstate_confirm(void *st);
 extern u32  mc_fwpull_next_backoff_ms(u32 retry_idx, u32 rtt_ms);
 extern void mc_fwpull_init(u32 now_ms, u8 is_repeater);
 extern u32  mc_fwpull_trigger(void *node, void *ota_sess, u32 now_ms, u32 install_after);
+extern u32 mc_fwpull_wait_ms(const void *, u32, u32, u32);
+extern void mc_fwpull_tx_result(const void *, const void *, u32, u32);
+extern void mc_fwpull_skip_release(u32);
 extern u32  mc_fwpull_poll(void *node, void *ota_sess, u32 now_ms, void *out_tx_pkt);
 extern u32  mc_fwpull_rx_response(void *node, void *ota_sess, const void *pkt, u32 now_ms);
 extern u32  mc_fwpull_format_status(u8 *out, u32 cap);
@@ -61,7 +64,7 @@ typedef struct {
 } TestFlashOps;
 
 typedef struct {
-    u8  board; u8 role; u8 channel; u8 fresh;
+    u8  board; u8 role; u8 channel; u8 fresh : 1; u8 raw : 1;
     u32 counter; u32 base_len;
     u8  base_sha8[8]; u8 owner8[8];
     u32 max_file;
@@ -710,6 +713,10 @@ int test_main(void) {
         CHECK_EQ(rsp[13], 8u, "fws_ready_vlen");
         CHECK_MEM(rsp + 14u, "1-rs-301", 8u, "fws_ready_ver");
 
+        qwire[31] = 1u;
+        rl = mc_fwshare_answer(0x1Cu, qwire, 32u, 14u, rsp, sizeof(rsp));
+        CHECK(rl >= 14u && rsp[0] == 0u && rd_le32(rsp + 5u) == fid, "fws_raw_can_use_delta");
+
         /* 0x1D piece reads match mcfd byte-for-byte */
         u32 got_off = 0u;
         while (got_off < mcfd_len) {
@@ -754,17 +761,35 @@ int test_main(void) {
             mc_fwstore_clear_cache();
             qin.counter = 300u;
             qin.base_sha8[0] ^= 0xFFu; /* unknown running SHA -> no delta, full .mcfw fallback */
-            mc_fwshare_encode_query(&qin, qwire);
-            rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 100u, rsp, sizeof(rsp));
+            qin.raw = 1u;
+            CHECK_EQ(mc_fwshare_encode_query(&qin, qwire), 32u, "fws_query_raw_len");
+            CHECK_EQ(mc_fwshare_parse_query(qwire, 31u, &qout), 1u, "fws_query_legacy");
+            CHECK(!qout.raw && qout.base_len, "fws_base_len_is_not_raw");
+            rl = mc_fwshare_answer(0x1Cu, qwire, 32u, 100u, rsp, sizeof(rsp));
             CHECK(rl >= 3u && rsp[0] == 1u /* FETCHING */, "fws_full_fetching");
             CHECK_EQ(mc_fwstore_take_pending_fetch(&job), 1u, "fws_full_take_job");
             memcpy(g_fwcache_ram + job.flash_addr, full_mcfw, full_len);
             CHECK_EQ(mc_fwstore_complete_fetch(&job, full_len, 101u), 1u, "fws_full_mcfw_complete_ok");
 
-            rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 102u, rsp, sizeof(rsp));
+            rl = mc_fwshare_answer(0x1Cu, qwire, 32u, 102u, rsp, sizeof(rsp));
             CHECK(rl >= 14u && rsp[0] == 0u /* READY */, "fws_full_mcfw_ready");
             CHECK_EQ(rd_le32(rsp + 1u), full_len, "fws_full_mcfw_len");
             CHECK_EQ(rd_le32(rsp + 9u), 305u, "fws_full_mcfw_ctr");
+            u8 get[10] = {0};
+            wr_le32(get, rd_le32(rsp + 5u));
+            get[8] = 156u;
+            rl = mc_fwshare_answer(0x1Du, get, sizeof(get), 102u, rsp, sizeof(rsp));
+            CHECK(rl == 1u && rsp[0] == 4u, "fws_legacy_get_raw_blocked");
+            get[9] = 1u;
+            rl = mc_fwshare_answer(0x1Du, get, sizeof(get), 102u, rsp, sizeof(rsp));
+            CHECK(rl == 161u && rsp[0] == 0u, "fws_raw_get");
+            qwire[31] = 0u;
+            rl = mc_fwshare_answer(0x1Cu, qwire, 32u, 103u, rsp, sizeof(rsp));
+            CHECK(rl && rsp[0] != 0u, "fws_legacy_no_raw_cache_hit");
+            CHECK_EQ(mc_fwstore_take_pending_fetch(&job), 1u, "fws_legacy_fetch_delta");
+            memcpy(g_fwcache_ram + job.flash_addr, full_mcfw, full_len);
+            CHECK_EQ(mc_fwstore_complete_fetch(&job, full_len, 104u), 0u, "fws_legacy_reject_full");
+            qin.raw = 0u;
         }
 
         /* Transient vs permanent fail cooldowns + mc_fwstore_clear_cache() */
@@ -872,6 +897,23 @@ int test_main(void) {
         fwp_pol.board = 10u; fwp_pol.role = 1u; fwp_pol._pad = 0u; fwp_pol.min_counter = 300u;
         mc_ota_set_policy(g_ota_sess, &fwp_pol, 10u, 1u, 300u);
 
+        RadioParams cfg = {0};
+        cfg.bw_hz = 62500u;
+        for (u32 sf = 7u; sf <= 12u; sf += 5u) {
+            cfg.sf = (u8)sf;
+            cfg.cr = 5u;
+            u32 fast = mc_fwpull_wait_ms(&cfg, 53u, 1u, 1000u);
+            cfg.cr = 8u;
+            u32 query = mc_fwpull_wait_ms(&cfg, 85u, 0u, 1000u);
+            u32 get = mc_fwpull_wait_ms(&cfg, 53u, 1u, 1000u);
+            CHECK(query >= mc_radio_airtime_ms(&cfg, 85u) + mc_radio_airtime_ms(&cfg, 70u) + 4000u, "query_air");
+            CHECK(get >= mc_radio_airtime_ms(&cfg, 53u) + mc_radio_airtime_ms(&cfg, 182u) + 4000u, "get_air");
+            CHECK(get > fast && get > query, "get_cr_and_size");
+            CHECK(get < mc_fwpull_wait_ms(&cfg, 53u, 1u, 2000u), "get_duty");
+            CHECK(sf == 7u ? query < 8000u : query > 8000u, "query_dynamic_timeout");
+        }
+        t_pass("fwp_airtime_sf7_sf12_bw62500");
+
         /* 9A: Wi-Fi comes online DURING FWP_STEP_QUERY -> must still wake upon entering FWP_STEP_SLEEP */
         memset(g_fwcache_ram, 0xFF, sizeof(g_fwcache_ram));
         mc_fwstore_init(&g_tfl_ops, 0u, 4096u, 2u);
@@ -879,6 +921,8 @@ int test_main(void) {
         mc_fwpull_init(10000u, 1u);
         CHECK_EQ(mc_fwpull_trigger(&fwp_node, g_ota_sess, 10000u, 0u), 1u, "fwp9a_trig");
         CHECK_EQ(mc_fwpull_poll(&fwp_node, g_ota_sess, 10000u, &fwp_tx), 1u, "fwp9a_lora_query_tx");
+
+        mc_fwpull_tx_result(&fwp_node, &fwp_tx, 10500u, 1u);
 
         /* Wi-Fi comes online while fwpull is still in FWP_STEP_QUERY */
         mc_fwstore_sync(1u, "nw.ommesh.ru", 11u);
@@ -923,14 +967,18 @@ int test_main(void) {
         memcpy(g_cli_prefs.fw_source, pubB, 4u);
         mc_fwstore_init(&g_tfl_ops, 0u, 4096u, 2u);
         mc_fwstore_sync(0u, "nw.ommesh.ru", 30u);
+        mc_fwpull_skip_release(305u);
         mc_fwpull_init(30000u, 1u);
         CHECK_EQ(mc_fwpull_trigger(&fwp_node, g_ota_sess, 30000u, 0u), 1u, "fwp9c_trig");
         CHECK_EQ(mc_fwpull_poll(&fwp_node, g_ota_sess, 30000u, &fwp_tx), 1u, "fwp9c_lora_query_tx");
+        mc_fwpull_tx_result(&fwp_node, &fwp_tx, 30050u, 1u);
         {
             u8 sec[32], qplain[128], ans[9];
             CHECK_EQ(mc_ed25519_key_exchange(prvB, pubA, sec), 1u, "fwp9c_ecdh");
             i32 qdl = mc_mac_then_decrypt(sec, qplain, fwp_tx.payload + 33u, (u32)(fwp_tx.payload_len - 33u));
-            CHECK(qdl >= 6, "fwp9c_dec_query");
+            CHECK(qdl >= 38 && qplain[37] == 1u, "fwp9c_dec_query");
+            CHECK_EQ(rd_le32(qplain + 8u), 305u, "fwp_rollback_counter_floor");
+            mc_fwpull_skip_release(0u);
             memcpy(ans, qplain, 4u);
             ans[4] = 6u; /* FWSHARE_ST_TOO_LARGE */
             wr_le32(ans + 5u, 200000u);
@@ -945,8 +993,38 @@ int test_main(void) {
         mc_fwstore_sync(1u, "nw.ommesh.ru", 32u);
         CHECK_EQ(mc_fwpull_poll(&fwp_node, g_ota_sess, 32000u, &fwp_tx), 0u, "fwp9c_pinned_no_spurious_lora");
         CHECK_EQ(mc_fwstore_take_pending_fetch(&wjob), 0u, "fwp9c_pinned_no_spurious_wifi");
-        g_cli_prefs.fw_source_len = 0u;
         t_pass("fwpull_wifi_online_wake_and_pinned_source_guard");
+
+        /* A busy queue must not time out a request, or accept an unsent tag. */
+        fwp_node.radio = cfg;
+        mc_fwstore_sync(0u, NULL, 40u);
+        mc_fwpull_skip_release(305u);
+        mc_fwpull_init(40000u, 1u);
+        CHECK(mc_fwpull_trigger(&fwp_node, g_ota_sess, 40000u, 0u), "fwp_tx_start");
+        CHECK(mc_fwpull_poll(&fwp_node, g_ota_sess, 40000u, &fwp_tx), "fwp_tx_pending");
+        CHECK(!mc_fwpull_poll(&fwp_node, g_ota_sess, 100000u, &fwp_tx), "fwp_no_timeout_in_queue");
+        mc_fwpull_tx_result(&fwp_node, &fwp_tx, 100000u, 0u);
+        CHECK(mc_fwpull_poll(&fwp_node, g_ota_sess, 100500u, &fwp_tx), "fwp_requeue");
+        mc_fwpull_tx_result(&fwp_node, &fwp_tx, 120000u, 1u);
+        u32 due = 120000u + mc_fwpull_wait_ms(&cfg, fwp_tx.payload_len + 2u, 0u, g_cli_prefs.af_x1000);
+        CHECK(!mc_fwpull_poll(&fwp_node, g_ota_sess, due - 1u, &fwp_tx), "fwp_wait_from_tx_done");
+        CHECK(mc_fwpull_poll(&fwp_node, g_ota_sess, due, &fwp_tx), "fwp_timeout_retry");
+        mc_fwpull_tx_result(&fwp_node, &fwp_tx, due + 100u, 1u);
+        t_pass("fwp_deadline_after_tx_done");
+
+        u8 secret[32], decoded[64], offer[18] = {0};
+        CHECK(mc_ed25519_key_exchange(prvB, pubA, secret), "skip_ecdh");
+        CHECK(mc_mac_then_decrypt(secret, decoded, fwp_tx.payload + 33u, fwp_tx.payload_len - 33u) >= 38, "skip_query");
+        memcpy(offer, decoded, 4u);
+        wr_le32(offer + 5u, 1024u);
+        wr_le32(offer + 9u, 1u);
+        wr_le32(offer + 13u, 305u);
+        fwp_rx.payload_len = (u16)(2u + mc_encrypt_then_mac(secret, fwp_rx.payload + 2u, offer, sizeof(offer)));
+        CHECK(mc_fwpull_rx_response(&fwp_node, g_ota_sess, &fwp_rx, due + 200u), "skip_offer");
+        CHECK(!mc_fwpull_poll(&fwp_node, g_ota_sess, due + 5000u, &fwp_tx), "skip_no_get");
+        mc_fwpull_skip_release(0u);
+        g_cli_prefs.fw_source_len = 0u;
+        t_pass("fwp_skip_rolled_back_offer");
     }
 
     t_puts("=== ALL OTA TESTS PASSED ===\n");

@@ -754,6 +754,7 @@ static void rep_process_rx(u32 raw_len, u32 now_ms, bool counted) {
 
     /* 3. Over-the-Air Admin Login, CLI, Status/Telemetry/MCRS REQ & Node Discover */
     g_reply_pkt.payload_len = 0u;
+    g_reply_pkt.fw_kind = 0u;
     g_ack_pkt.payload_len   = 0u;
     u32 admin_handled = mc_repeater_rx_admin_pkt(&g_node_state, &g_pkt, &g_reply_pkt, &g_ack_pkt);
     if (admin_handled != 0u) {
@@ -776,7 +777,12 @@ static void rep_process_rx(u32 raw_len, u32 now_ms, bool counted) {
 #else
             u32 is_spool_rep = 0u;
 #endif
-            if (is_spool_rep != 0u && !app_plat_is_sim()) {
+            if (g_reply_pkt.fw_kind) {
+                /* A rejected reply is recovered by the peer's request retry. */
+                if (!mc_txq_enqueue(&g_txq, &g_node_state, &g_reply_pkt, NULL, now_ms,
+                                    300u, MC_TXQ_FLAG_FW, app_rt_serial_log_cb))
+                    mc_rptr_log_tx_skip(app_rt_serial_log_cb, "fw_full", 0u);
+            } else if (is_spool_rep != 0u && !app_plat_is_sim()) {
                 u8 rh8[8];
                 mc_packet_hash(&g_reply_pkt, rh8);
                 u32 seen_cap = g_node_state.seen_size;
@@ -912,8 +918,10 @@ void role_tick_loop(u32 now_ms, u32 *active_net) {
     }
 #endif
 
-    if (mc_fwpull_poll(&g_node_state, &g_ota_sess, now_ms, &g_reply_pkt) != 0u) {
-        rep_tx_packet_raw(&g_reply_pkt, 1u, 1u);
+    if (mc_fwpull_poll(&g_node_state, &g_ota_sess, now_ms, &g_reply_pkt) &&
+        !mc_txq_enqueue(&g_txq, &g_node_state, &g_reply_pkt, NULL, now_ms,
+                        0u, MC_TXQ_FLAG_FW, app_rt_serial_log_cb)) {
+        mc_fwpull_tx_result(&g_node_state, &g_reply_pkt, hal_millis(), 0u);
     }
 
     /* Threshold telemetry push subscriber poll (E1): reserve TXQ slot before advancing prev_telem */

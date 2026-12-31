@@ -21,6 +21,7 @@ extern u32  mc_repeater_cli(void *node, const u8 *cmd, u32 cmd_len, u8 *resp, u3
 extern u32  mc_companion_handle_frame(void *node, const u8 *in_frame, u32 in_len, u8 *out_frame, u32 out_cap);
 
 /* Queue flags mirror mc_core.h for this raw-buffer ABI suite. */
+#define MC_TXQ_FLAG_FW         0x40u
 #define MC_TXQ_FLAG_FWD        0x01u
 #define MC_TXQ_FLAG_CHECK_DUTY 0x02u
 #define MC_TXQ_FLAG_CHECK_CAD  0x04u
@@ -84,7 +85,7 @@ extern u32  mock_pkt_rssi, mock_pkt_snr, mock_reg_rx_crc;
 extern u8   mock_tx_buf[256], mock_rx_buf[256], mock_reg_sw[4];
 extern u8   mock_last_mod[4], mock_tx_mod[4], mock_last_txp[2], mock_status_byte;
 extern u32  mock_mod_writes, mock_pa_writes, mock_txp_writes, mock_status_left;
-extern u32  mock_tx_count, mock_set_rx_count;
+extern u32  mock_tx_count, mock_set_rx_count, mock_millis;
 extern u32  sx1262_init(const void *cfg);
 extern u32  sx1262_set_rx(void);
 extern u32  sx1262_tx(const u8 *buf, u32 len);
@@ -419,6 +420,44 @@ static void test_repeater_dyncr_tx_queue(void) {
     CHECK_EQ(g_node[NODE_OFF_RADIO + RCFG_OFF_CR], 6u, "dyncr_err_cfg_unchanged");
     t_dyn_tx_fail = 0u;
     t_pass("dyncr_error_restores_base_profile_and_rx");
+
+    mc_txq_init(t_dyn_txq);
+    t_dyn_cad_busy = 1u;
+    t_dyn_duty_wait = 0u;
+    t_dyn_cad_calls = 0u;
+    CHECK(mc_txq_enqueue(t_dyn_txq, g_node, pkt1, NULL, 0u, 0u, MC_TXQ_FLAG_FW, NULL), "fw_enq");
+    CHECK(mc_txq_enqueue(t_dyn_txq, g_node, pkt1, NULL, 100u, 0u, MC_TXQ_FLAG_FWD, NULL), "mesh_enq");
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 100u, dummy_duty, &t_dyn_ops), 1u, "mesh_first");
+    CHECK_EQ(t_dyn_cad_calls, 0u, "fw_still_pending");
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 200u, dummy_duty, &t_dyn_ops), 0u, "fw_cad_busy");
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 4500u, dummy_duty, &t_dyn_ops), 0u, "fw_never_force");
+    CHECK_EQ(g_rptr_txq_len, 0u, "fw_busy_dropped");
+    t_dyn_cad_busy = 0u;
+    t_pass("mesh_preempts_fw_and_busy_never_forces_tx");
+
+    t_dyn_build_pkt(pkt1, f_hdr, 0u, -20, 0x90u);
+    pkt1[10] = ANON_REQ_TYPE_FW_GET; /* local fw_kind field */
+    wr_le16(pkt1 + PKT_OFF_PAYLOAD_LEN, 180u);
+    CHECK(mc_txq_enqueue(t_dyn_txq, g_node, pkt1, NULL, 6000u, 0u, MC_TXQ_FLAG_FW, NULL), "get_1");
+    CHECK(mc_txq_enqueue(t_dyn_txq, g_node, pkt1, NULL, 6000u, 0u, MC_TXQ_FLAG_FW, NULL), "get_2");
+    mock_millis = 6500u; /* the radio finishes well after dispatch */
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 6000u, dummy_duty, &t_dyn_ops), 1u, "get_tx");
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 6600u, dummy_duty, &t_dyn_ops), 0u, "get_cooldown");
+    pkt1[10] = ANON_REQ_TYPE_FW_QUERY;
+    wr_le16(pkt1 + PKT_OFF_PAYLOAD_LEN, 68u);
+    CHECK(mc_txq_enqueue(t_dyn_txq, g_node, pkt1, NULL, 6700u, 0u, MC_TXQ_FLAG_FW, NULL), "query_enq");
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 6700u, dummy_duty, &t_dyn_ops), 1u, "query_no_cooldown");
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 7100u, dummy_duty, &t_dyn_ops), 0u, "get_cooling_from_done");
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 7600u, dummy_duty, &t_dyn_ops), 1u, "get_resumed");
+    t_pass("fw_get_cooling_does_not_delay_query");
+
+    t_dyn_duty_wait = 12000u;
+    CHECK(mc_txq_enqueue(t_dyn_txq, g_node, pkt1, NULL, 8000u, 0u, MC_TXQ_FLAG_FW, NULL), "fw_duty");
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 8000u, dummy_duty, &t_dyn_ops), 0u, "fw_wait_duty");
+    t_dyn_duty_wait = 0u;
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 19999u, dummy_duty, &t_dyn_ops), 0u, "fw_duty_early");
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 20000u, dummy_duty, &t_dyn_ops), 1u, "fw_duty_ok");
+    t_pass("fw_waits_for_duty_credit");
 
     mc_txq_set_tx_cr_cb(0);
     mc_txq_set_rx_busy_cb(0);
