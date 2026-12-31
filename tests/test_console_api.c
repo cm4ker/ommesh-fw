@@ -1488,7 +1488,7 @@ static void test_sec14_fw_ota(void) {
     n = rptr_cmd("get fw.root");
     expect_pfx("rptr: get fw.root", t_resp, n, "> ");
     extern u32 mock_trust_save_ok;
-    n = rptr_cmd_remote(1770005991u, "set fw.root off");
+    n = rptr_cmd_remote(1770005991u, "set fw.root aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     expect_pfx("rptr: unpinned root remote write denied", t_resp, n, "Error:");
     /* owner before root must fail */
     n = rptr_cmd("set fw.owner 1111111111111111111111111111111111111111111111111111111111111111");
@@ -1504,7 +1504,7 @@ static void test_sec14_fw_ota(void) {
     n = rptr_cmd("get fw.root");
     expect_cond("rptr: failed root save restores RAM", n >= 66u && memcmp(t_resp + 2, "none", 4u) != 0, "root remains pinned");
     mock_trust_save_ok = 1u;
-    n = rptr_cmd_remote(1770006001u, "set fw.owner off");
+    n = rptr_cmd_remote(1770006001u, "set fw.owner bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
     expect_pfx("rptr: unpinned owner remote write denied", t_resp, n, "Error:");
 
     n = rptr_cmd("set fw.owner bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
@@ -1803,6 +1803,13 @@ static void test_sec16_companion_cli(void) {
     expect_pfx("comp: get fw.root", t_resp, n, "> ");
     n = comp_cmd("get fw.owner");
     expect_pfx("comp: get fw.owner", t_resp, n, "> ");
+    extern u8 g_comp_cli_non_serial;
+    g_comp_cli_non_serial = 1u;
+    n = comp_cmd("set fw.root aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    expect_pfx("comp: BLE root pin denied", t_resp, n, "Error:");
+    n = comp_cmd("set fw.owner bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    expect_pfx("comp: BLE owner pin denied", t_resp, n, "Error:");
+    g_comp_cli_non_serial = 0u;
     n = comp_cmd("get fw.auto");
     expect_pfx("comp: get fw.auto", t_resp, n, "> ");
     n = comp_cmd("get fw.channel");

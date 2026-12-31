@@ -2278,13 +2278,11 @@ static u32 wrt_ap_ota_feed(const u8 *chunk, u32 len, u32 content_len, u32 is_don
             }
 
             /* Distinguish full signed .mcfw vs .mcfd delta */
-            u32 is_full = 0u;
-            if (m.image_len > 64u && g_apota_total == env_len + m.image_len) {
-                is_full = 1u;
-            } else if (m.image_len > 64u && g_apota_hdr[env_len] == (u8)OTA_ESP_IMAGE_MAGIC &&
-                       g_apota_hdr[env_len + 1u] <= 16u) {
-                is_full = 1u;
+            if (g_apota_total <= env_len || m.image_len <= 64u) {
+                g_apota_st = 3u;
+                return 0u;
             }
+            u32 is_full = (m.image_len == g_apota_total - env_len);
 
             u32 *dec_p = (u32 *)mc_weak_ptr(&g_ui_ota_decision);
             if (dec_p) *dec_p = OTA_DECISION_LOCAL;
@@ -2744,22 +2742,12 @@ static void wrt_fwfetch_feed_body(const u8 *data, u32 len, u32 now_ms) {
     else               wrt_fwfetch_feed_raw(data, len, now_ms);
 }
 
-static u32 fwf_hdr_line_eq_ci(const u8 *hdr, u32 pos, u32 hlen, const char *key_lower, u32 klen) {
-    if (pos + klen > hlen) return 0u;
-    for (u32 k = 0u; k < klen; k++) {
-        u8 c = hdr[pos + k];
-        if (c >= (u8)'A' && c <= (u8)'Z') c = (u8)(c + 32u);
-        if (c != (u8)key_lower[k]) return 0u;
-    }
-    return 1u;
-}
-
 static u32 fwf_parse_http_hdr(const u8 *hdr, u32 hlen, u32 *status_out, u32 *clen_out,
                               u32 *has_clen_out, u32 *chunked_out,
                               char *loc_out, u32 loc_cap) {
     /* Only a complete HTTP/1.x header, with unambiguous response framing. */
     if (hlen < 14u || memcmp(hdr, "HTTP/1.", 7u) != 0 ||
-        hdr[7] < (u8)'0' || hdr[7] > (u8)'9' || hdr[8] != (u8)' ') return 0u;
+        hdr[7] < (u8)'0' || hdr[7] > (u8)'1' || hdr[8] != (u8)' ') return 0u;
     u32 i = 9u, st = 0u;
     for (u32 k = 0u; k < 3u; k++) {
         if (hdr[i] < (u8)'0' || hdr[i] > (u8)'9') return 0u;
@@ -2770,49 +2758,8 @@ static u32 fwf_parse_http_hdr(const u8 *hdr, u32 hlen, u32 *status_out, u32 *cle
     if (i + 1u >= hlen || hdr[i] != (u8)'\r' || hdr[i+1u] != (u8)'\n') return 0u;
     i += 2u;
     *status_out   = st;
-    *clen_out     = 0u;
-    *has_clen_out = 0u;
-    *chunked_out  = 0u;
-    if (loc_out && loc_cap > 0u) loc_out[0] = '\0';
-    while (i < hlen) {
-        u32 e = i;
-        while (e < hlen && hdr[e] != (u8)'\r' && hdr[e] != (u8)'\n') e++;
-        if (e + 1u >= hlen || hdr[e] != (u8)'\r' || hdr[e+1u] != (u8)'\n') return 0u;
-        if (e == i) return (e + 2u == hlen && !(*has_clen_out && *chunked_out)) ? 1u : 0u;
-        /* Reject folded headers and whitespace/control in the field name. */
-        u32 j = i;
-        while (j < e && hdr[j] != (u8)':') {
-            if (hdr[j] <= 32u || hdr[j] >= 127u) return 0u;
-            j++;
-        }
-        if (j == i || j == e) return 0u;
-        j++;
-        while (j < e && (hdr[j] == (u8)' ' || hdr[j] == (u8)'\t')) j++;
-        u32 tail = e;
-        while (tail > j && (hdr[tail-1u] == (u8)' ' || hdr[tail-1u] == (u8)'\t')) tail--;
-        if (fwf_hdr_line_eq_ci(hdr, i, e, "content-length:", 15u)) {
-            if (j == tail || *has_clen_out) return 0u;
-            u32 cl = 0u;
-            while (j < tail) {
-                u8 c = hdr[j++];
-                if (c < (u8)'0' || c > (u8)'9') return 0u;
-                u32 d = (u32)(c - (u8)'0');
-                if (cl > 429496729u || (cl == 429496729u && d > 5u)) return 0u;
-                cl = cl * 10u + d;
-            }
-            *clen_out = cl; *has_clen_out = 1u;
-        } else if (fwf_hdr_line_eq_ci(hdr, i, e, "transfer-encoding:", 18u)) {
-            if (*chunked_out || tail - j != 7u || !fwf_hdr_line_eq_ci(hdr, j, tail, "chunked", 7u)) return 0u;
-            *chunked_out = 1u;
-        } else if (loc_out && loc_cap > 1u && fwf_hdr_line_eq_ci(hdr, i, e, "location:", 9u)) {
-            if (tail - j >= loc_cap) return 0u;
-            for (u32 k = j; k < tail; k++) if (hdr[k] < 32u || hdr[k] == 127u) return 0u;
-            memcpy(loc_out, hdr + j, tail - j);
-            loc_out[tail - j] = '\0';
-        }
-        i = e + 2u;
-    }
-    return 0u;
+    return mc_wapp_ota_http_fields(hdr + i, hlen - i, clen_out, has_clen_out,
+                                   chunked_out, loc_out, loc_cap);
 }
 
 static void wrt_fwfetch_start_target(u32 now_ms) {

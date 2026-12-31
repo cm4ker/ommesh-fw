@@ -499,11 +499,27 @@ int test_main(void) {
     mc_sha256(raw_fw, 128, fw_sha);
 
     /* OTA_REQ_BEGIN: size(4) sha256(32) chunk_size(2) flags(1) */
-    u8 req_begin[40];
+    u8 req_begin[43] = {0};
     wr_le32(req_begin + 0, 128u);
     memcpy(req_begin + 4, fw_sha, 32);
     wr_le16(req_begin + 36, 64u);
+    static const u8 bad_flags[] = { 0x80u, OTA_FLAG_DELTA, OTA_FLAG_ZLIB };
+    for (u32 i = 0u; i < sizeof(bad_flags); i++) {
+        req_begin[38] = bad_flags[i];
+        mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_BEGIN, req_begin, 39u, ota_rsp, sizeof(ota_rsp));
+        CHECK_EQ(ota_rsp[0], OTA_ERR_BAD_PARAMS, "ota_begin_flags_or_truncated");
+    }
     req_begin[38] = OTA_FLAG_CRC32;
+    mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_BEGIN, req_begin, 43u, ota_rsp, sizeof(ota_rsp));
+    CHECK_EQ(ota_rsp[0], OTA_ERR_BAD_PARAMS, "ota_begin_excess_bytes");
+    extern u8 g_ota_req_src;
+    extern void mc_ota_invalidate_active_trust(void);
+    extern u32 mc_ota_get_state(const void *sess);
+    g_ota_req_src = OTA_SRC_LORA;
+    mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_BEGIN, req_begin, 43u, ota_rsp, sizeof(ota_rsp));
+    CHECK_EQ(ota_rsp[0], OTA_ERR_OK, "ota_begin_zero_padding_lora");
+    mc_ota_invalidate_active_trust();
+    CHECK_EQ(mc_ota_get_state(g_ota_sess), 0u, "ota_trust_change_aborts_transfer");
     orlen = mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_BEGIN, req_begin, 39, ota_rsp, sizeof(ota_rsp));
     CHECK(orlen >= 3 && ota_rsp[0] == OTA_ERR_OK && rd_le16(ota_rsp + 1) == 2, "ota_begin_ok");
 
@@ -705,6 +721,7 @@ int test_main(void) {
         memset(&qin, 0, sizeof(qin));
         qin.board = 10; qin.role = 2; qin.channel = 0; qin.fresh = 1;
         qin.counter = 300; qin.base_len = 4096;
+        memcpy(qin.owner8, fpA, 8u);
         memcpy(qin.base_sha8, base_sha, 8u);
         qin.max_file = 65536;
         u8 qwire[32];
@@ -781,6 +798,16 @@ int test_main(void) {
         mc_fwshare_encode_query(&qin, qwire);
         rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 17u, rsp, sizeof(rsp));
         CHECK(rl >= 1u && rsp[0] == 2u /* NONE */, "fws_up_to_date");
+
+        /* A matching fingerprint alone cannot keep a corrupted entry eligible. */
+        g_fwcache_ram[job.flash_addr + d_env_len - 1u] ^= 1u;
+        mc_fwstore_sync(0u, NULL, 18u);
+        qin.counter = 300u;
+        mc_fwshare_encode_query(&qin, qwire);
+        rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 18u, rsp, sizeof(rsp));
+        CHECK(rl >= 1u && rsp[0] == 3u, "fws_corrupt_owner_no_offer");
+        memset(qin.owner8, 0, 8u);
+        mc_fwstore_sync(1u, NULL, 18u);
 
         /* Full signed .mcfw fallback acceptance (unknown base_sha8, file_len == env_len + image_len) */
         {

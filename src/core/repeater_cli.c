@@ -825,6 +825,10 @@ static void mark_cli_dirty_if_mutated(const u8 *cmd, u32 cmd_len, const u8 *resp
     if (mc_str_starts(cmd, cmd_len, "set prv.key ")) {
         return; /* handled by identity_dirty */
     }
+    if (mc_str_starts(cmd, cmd_len, "set fw.root ") ||
+        mc_str_starts(cmd, cmd_len, "set fw.owner ")) {
+        return; /* saved synchronously */
+    }
     if (mc_str_starts(cmd, cmd_len, "set ") ||
         mc_str_starts(cmd, cmd_len, "password ") ||
         mc_str_starts(cmd, cmd_len, "gps ") ||

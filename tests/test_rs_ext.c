@@ -13,8 +13,6 @@
 #include "test_harness.h"
 #include "mc_noise_floor.h"
 
-u32 role_save_trust_prefs(void *node) { (void)node; return 1u; }
-
 /* ---------- Core & Crypto prototypes (identical across all 3 ISAs) ---------- */
 extern void mc_sha256(const u8 *data, u32 len, u8 *out32);
 extern void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
@@ -245,6 +243,12 @@ typedef struct {
     void *ctx;
 } SimFlashOps;
 static const SimFlashOps g_flops = { sim_fl_read, sim_fl_write, sim_fl_erase, 0 };
+static ALIGN4 u8 scratch4k[4096];
+
+u32 role_save_trust_prefs(void *node) {
+    extern u32 mc_repeater_save_prefs(void *, const void *, u32, u8 *);
+    return mc_repeater_save_prefs(node, &g_flops, 0u, scratch4k);
+}
 
 static const u8 SEED_A[32] = {
     0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xAA,0xBB,0xCC,0xDD,0xEE,0xFF,0x01,
@@ -984,7 +988,6 @@ int test_main(void) {
         extern u8   g_rptr_ota_roots[128];
         extern u8   g_rptr_ota_owners[128];
 
-        static ALIGN4 u8 scratch4k[4096];
         static ALIGN4 u8 retry_st[8];
         const void *fl = &g_flops;
         sim_fl_reset();
@@ -1343,8 +1346,17 @@ int test_main(void) {
         /* F. Verify `set fw.root off` persists root_cnt == 0 (never resurrects default root),
          *    `set time.key default` clears runtime custom key immediately (Bugs #4 & #11),
          *    and `set bridge.enabled off` + `powersaving on` round-trips cleanly */
+        g_fl_rerr_lo = 0x2000u;
+        g_fl_rerr_hi = 0x4000u;
+        n = run_cli("set fw.root aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        CHECK(n >= 3u && memcmp(g_out, "Err", 3) == 0, "rt_fw_root_save_failed");
+        CHECK_EQ(g_rptr_ota_roots[0], 0x11u, "rt_fw_root_rollback");
+        g_fl_rerr_lo = g_fl_rerr_hi = 0u;
         n = run_cli("set fw.root off");
         CHECK(n >= 2u && memcmp(g_out, "OK", 2) == 0, "rt_fw_root_off");
+        i32 saved = mc_storage_load_pair_safe(fl, 0x2000u, 0x3000u, scratch4k, sizeof(scratch4k));
+        CHECK(saved > 0 && t_memfind(scratch4k, (u32)saved, "ota_root=unpinned\n", 18) >= 0,
+              "rt_fw_root_saved_before_flush");
         n = run_cli("set time.key default");
         CHECK(n >= 2u && memcmp(g_out, "OK", 2) == 0, "rt_time_key_def");
         CHECK_EQ(g_ts_ctx[18], 0u, "rt_time_key_rt_cleared");

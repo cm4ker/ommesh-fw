@@ -1019,6 +1019,20 @@ static void test_wifi_apps(void) {
         mc_wapp_ota_check_code(app, (const u8 *)bad_req, (u32)strlen(bad_req)); /* #3 -> locked! */
         CHECK_EQ(rd_le32(app + WAPP_OFF_OTA_CODE), 0u, "OTA locked after 3 bad codes");
 
+        static const char *const invalid[] = {
+            "POST /update?code=123456 HTTP/1.1\r\nContent-Length: 4294967300\r\n\r\nABCD",
+            "POST /update?code=123456 HTTP/1.1\r\nContent-Length: 4x\r\n\r\nABCD",
+            "POST /update?code=123456 HTTP/1.1\r\nContent-Length: 4\r\ncontent-length: 4\r\n\r\nABCD",
+            "POST /update?code=123456 HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\nABCD",
+            "POST /update?code=123456 HTTP/1.1\r\nContent-Length: 3\r\n\r\nABCD",
+        };
+        for (u32 i = 0; i < sizeof(invalid)/sizeof(invalid[0]); i++) {
+            mc_wapp_ota_start(app, 123456u, 5000u);
+            rc = mc_wapp_ota_handle_http(app, (const u8 *)invalid[i], (u32)strlen(invalid[i]),
+                                         5100u, rsp, &rsp_len, chunk, &chunk_len);
+            CHECK(rc == -1 && chunk_len == 0u, "OTA malformed framing rejected");
+        }
+
         /* Restart with new code, stream 2 chunks (Content-Length: 10) */
         mc_wapp_ota_start(app, 123456u, 5000u);
         const char *post1 = "POST /update?code=123456 HTTP/1.0\r\nContent-Length: 10\r\n\r\nMCFW12";

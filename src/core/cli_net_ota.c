@@ -697,46 +697,47 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
  * ============================================================================ */
 /* Persist trust before acknowledging or changing the active OTA session. */
 static bool save_trust(NodeState *node, u32 is_comp, u32 is_owner, const u8 *fp, u8 cnt) {
-    OtaPolicy *pol[2] = {NULL, NULL};
-    u8 *keys[2] = {NULL, NULL};
+    OtaPolicy *pol = NULL;
+    u8 *keys = NULL;
 #if !defined(ROLE_COMPANION)
-    pol[0] = &g_rptr_ota_policy;
-    keys[0] = is_owner ? g_rptr_ota_owners : g_rptr_ota_roots;
+    if (!is_comp) {
+        pol = &g_rptr_ota_policy;
+        keys = is_owner ? g_rptr_ota_owners : g_rptr_ota_roots;
+    }
 #endif
 #if !defined(ROLE_REPEATER)
-    pol[1] = (OtaPolicy *)mc_weak_ptr((void *)&g_comp_ota_policy);
-    keys[1] = (u8 *)mc_weak_ptr(is_owner ? (void *)g_comp_ota_owners : (void *)g_comp_ota_roots);
-#endif
-    u32 which = is_comp ? 1u : 0u;
-    u32 (*save)(NodeState *) = (u32 (*)(NodeState *))mc_weak_ptr((void *)role_save_trust_prefs);
-    if (!save || !pol[which] || !keys[which]) return false;
-    OtaPolicy old[2];
-    u8 oldkeys[2][128];
-    u8 old_root = g_cli_prefs.fw_root_cnt, old_off = g_cli_prefs.fw_root_off;
-    u8 old_owner = g_cli_prefs.fw_owner_cnt;
-    for (u32 i = 0u; i < 2u; i++) {
-        if (!pol[i] || !keys[i]) continue;
-        old[i] = *pol[i];
-        memcpy(oldkeys[i], keys[i], 128u);
-        if (cnt) memcpy(keys[i], fp, (u32)cnt * 32u);
-        if (is_owner) { pol[i]->owners = keys[i]; pol[i]->owner_cnt = cnt; }
-        else { pol[i]->roots = keys[i]; pol[i]->root_cnt = cnt; }
+    if (is_comp) {
+        pol = (OtaPolicy *)mc_weak_ptr((void *)&g_comp_ota_policy);
+        keys = (u8 *)mc_weak_ptr(is_owner ? (void *)g_comp_ota_owners : (void *)g_comp_ota_roots);
     }
-    if (is_owner) g_cli_prefs.fw_owner_cnt = cnt;
-    else { g_cli_prefs.fw_root_cnt = cnt; g_cli_prefs.fw_root_off = (cnt == 0u); }
+#endif
+    u32 (*save)(NodeState *) = (u32 (*)(NodeState *))mc_weak_ptr((void *)role_save_trust_prefs);
+    if (!save || !pol || !keys) return false;
+
+    OtaPolicy old = *pol;
+    u8 old_keys[MCFW_MAX_ROOTS * 32u];
+    u8 *count = is_owner ? &g_cli_prefs.fw_owner_cnt : &g_cli_prefs.fw_root_cnt;
+    u8 old_cnt = *count, old_off = g_cli_prefs.fw_root_off;
+    memcpy(old_keys, keys, sizeof(old_keys));
+    if (cnt) memcpy(keys, fp, (u32)cnt * 32u);
+    *count = cnt;
+    if (is_owner) {
+        pol->owners = keys;
+        pol->owner_cnt = cnt;
+    } else {
+        pol->roots = keys;
+        pol->root_cnt = cnt;
+        g_cli_prefs.fw_root_off = (cnt == 0u);
+    }
     if (!save(node)) {
-        for (u32 i = 0u; i < 2u; i++) {
-            if (!pol[i] || !keys[i]) continue;
-            *pol[i] = old[i];
-            memcpy(keys[i], oldkeys[i], 128u);
-        }
-        g_cli_prefs.fw_root_cnt = old_root;
+        *pol = old;
+        memcpy(keys, old_keys, sizeof(old_keys));
+        *count = old_cnt;
         g_cli_prefs.fw_root_off = old_off;
-        g_cli_prefs.fw_owner_cnt = old_owner;
         return false;
     }
     void (*sync_pol)(const void *) = (void (*)(const void *))mc_weak_ptr((void *)mc_ota_sync_active_policy);
-    if (sync_pol) sync_pol(pol[which]);
+    if (sync_pol) sync_pol(pol);
     void (*invalidate)(void) = (void (*)(void))mc_weak_ptr((void *)mc_ota_invalidate_active_trust);
     if (invalidate) invalidate();
     void (*clear)(void) = (void (*)(void))mc_weak_ptr((void *)mc_fwstore_clear_cache);
@@ -1011,14 +1012,14 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, len, "set fw.root ")) != 0u) {
+        if (!serial) {
+            mc_buf_puts(resp, cap, &pos, "Error: root trust can only be changed on the serial console");
+            return pos;
+        }
         u8 tmp[128];
         u8 cnt = 0u;
         if (!parse_fp_list(cmd + pfx, len - pfx, tmp, &cnt)) {
             mc_buf_puts(resp, cap, &pos, "Error: up to 4 fingerprints of 64 hex digits, or off");
-            return pos;
-        }
-        if (!serial) {
-            mc_buf_puts(resp, cap, &pos, "Error: root trust can only be changed on the serial console");
             return pos;
         }
         if (!save_trust(node, is_comp, 0u, tmp, cnt)) {
@@ -1062,6 +1063,10 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, len, "set fw.owner ")) != 0u) {
+        if (!serial) {
+            mc_buf_puts(resp, cap, &pos, "Error: owner trust can only be changed on the serial console");
+            return pos;
+        }
         u8 tmp[128];
         u8 cnt = 0u;
         if (!parse_fp_list(cmd + pfx, len - pfx, tmp, &cnt)) {
@@ -1070,10 +1075,6 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         }
         if (cnt > 0u && cp->fw_root_cnt == 0u) {
             mc_buf_puts(resp, cap, &pos, "Error: pin the root key first (set fw.root)");
-            return pos;
-        }
-        if (!serial) {
-            mc_buf_puts(resp, cap, &pos, "Error: owner trust can only be changed on the serial console");
             return pos;
         }
         if (!save_trust(node, is_comp, 1u, tmp, cnt)) {
