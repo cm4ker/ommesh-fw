@@ -844,6 +844,7 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
         }
     }
 
+    if (pos >= cap) return 0u; /* Never commit truncated prefs. */
     return mc_storage_save_pair_safe(fl, data_base + 0x2000u, data_base + 0x3000u, scratch_4k, pos);
 }
 

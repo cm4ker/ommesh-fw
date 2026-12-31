@@ -13,6 +13,8 @@
 #include "test_harness.h"
 #include "mc_noise_floor.h"
 
+u32 role_save_trust_prefs(void *node) { (void)node; return 1u; }
+
 /* ---------- Core & Crypto prototypes (identical across all 3 ISAs) ---------- */
 extern void mc_sha256(const u8 *data, u32 len, u8 *out32);
 extern void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);

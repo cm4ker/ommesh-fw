@@ -905,6 +905,7 @@ static void test_6_ota_ui_prompt_and_progress(void) {
     memset(t_ota_env, 0, sizeof(t_ota_env));
 
     mc_ota_init(t_ota_sess, &g_ota_vt, t_ota_slot);
+    mc_ota_set_policy(t_ota_sess, 0, MCEP_BOARD_HELTEC_MESH_POCKET, MCEP_ROLE_COMPANION, 0u);
 
     /* Valid 128B ESP32 image with chip=0x0009, hash_appended=1, sha256@96..127 */
     t_ota_img[0] = 0xE9; t_ota_img[1] = 1;
@@ -919,7 +920,7 @@ static void test_6_ota_ui_prompt_and_progress(void) {
     t_ota_env[4] = 64;
     u8 *m = t_ota_env + 5;
     memcpy(m, "MCFW", 4);
-    m[4] = 1; m[5] = 1; m[6] = 2; m[7] = 0;
+    m[4] = 1; m[5] = MCEP_BOARD_HELTEC_MESH_POCKET; m[6] = MCEP_ROLE_COMPANION; m[7] = 0;
     wr_le32(m + 8, 29u); wr_le32(m + 12, 128u);
     memcpy(m + 16, t_ota_sha, 32);
     wr_le32(m + 48, 1735689600u);
@@ -990,6 +991,7 @@ static u32 t6_begin(u8 sha_xor) {
 static void test_6b_ota_consent_bound_to_image(void) {
     memset(t_ota_sess, 0, sizeof(t_ota_sess));
     mc_ota_init(t_ota_sess, &g_ota_vt, t_ota_slot);
+    mc_ota_set_policy(t_ota_sess, 0, MCEP_BOARD_HELTEC_MESH_POCKET, MCEP_ROLE_COMPANION, 0u);
     g_ui_ota_prompt_en = 1u;
 
     mc_ota_handle_req(t_ota_sess, REQ_TYPE_OTA_MANIFEST, t_ota_env, 69, t_out, 64);
@@ -1033,6 +1035,7 @@ static void test_6c_ota_channel_isolation(void) {
     ALIGN4 u8 beg[40], dat[68];
     memset(t_ota_sess, 0, sizeof(t_ota_sess));
     mc_ota_init(t_ota_sess, &g_ota_vt, t_ota_slot);
+    mc_ota_set_policy(t_ota_sess, 0, MCEP_BOARD_HELTEC_MESH_POCKET, MCEP_ROLE_COMPANION, 0u);
     wr_le32(beg + 0, 128u); memcpy(beg + 4, t_ota_sha, 32); wr_le16(beg + 36, 64u);
 
     CHECK_EQ(t6_from(OTA_SRC_BLE, REQ_TYPE_OTA_BEGIN, beg, 38), 3u, "t6c_begin");
@@ -1063,6 +1066,7 @@ static void test_6c_ota_channel_isolation(void) {
     /* Serial always takes over: the owner is at the board */
     memset(t_ota_sess, 0, sizeof(t_ota_sess));
     mc_ota_init(t_ota_sess, &g_ota_vt, t_ota_slot);
+    mc_ota_set_policy(t_ota_sess, 0, MCEP_BOARD_HELTEC_MESH_POCKET, MCEP_ROLE_COMPANION, 0u);
     t6_from(OTA_SRC_BLE, REQ_TYPE_OTA_BEGIN, beg, 38);
     t6_from(OTA_SRC_SERIAL, REQ_TYPE_OTA_BEGIN, beg, 38);
     CHECK_EQ(t_out[0], OTA_ERR_OK, "t6c_serial_takes_over");

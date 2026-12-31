@@ -8,6 +8,11 @@
 #include "test_harness.h"
 
 u32 mock_inst_raw, mock_inst_reads;
+u32 mock_trust_save_ok = 1u;
+__attribute__((weak)) u32 role_save_trust_prefs(void *node) {
+    (void)node;
+    return mock_trust_save_ok;
+}
 
 #if defined(ARCH_RV32)
 /* ===================== LR2021 Mock HAL (RV32 / ESP32-C6) ===================== */

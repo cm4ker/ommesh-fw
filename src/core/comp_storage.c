@@ -1717,6 +1717,7 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
 #ifdef MC_ALERT_FEATURE
     if (mc_alert_store_enabled() && !alert_append(scratch_4k, &pos)) return 0u;
 #endif
+    if (pos >= cap) return 0u; /* Never commit truncated prefs. */
     u32 ok = mc_storage_save_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, pos);
 #ifdef MC_ALERT_FEATURE
     if (ok && mc_alert_store_enabled()) alert_verify_commit(fl, comp_base, scratch_4k, pos);
