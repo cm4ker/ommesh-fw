@@ -214,7 +214,7 @@ _s3_i2c_prep:
     .literal_position
     .type _s3_i2c_run, @function
 _s3_i2c_run:
-    entry   sp, 16
+    entry   sp, 32
     movi    a4, I2C0_BASE
     movi    a5, -1
     s32i    a5, a4, I2C_INT_CLR_OFF
@@ -256,7 +256,7 @@ _s3_i2c_run:
     .global hal_i2c_init
     .type hal_i2c_init, @function
 hal_i2c_init:
-    entry   sp, 16
+    entry   sp, 32
     call8   _s3_i2c_has_bus
     beqz    a10, .Ls3_init_done
 
@@ -339,7 +339,7 @@ hal_i2c_init:
     .global hal_i2c_write
     .type hal_i2c_write, @function
 hal_i2c_write:
-    entry   sp, 16
+    entry   sp, 32
     movi    a5, 31
     bgeu    a4, a5, .Ls3_w_err
     call8   _s3_i2c_has_bus
@@ -447,7 +447,7 @@ hal_i2c_probe:
     .global hal_i2c_read
     .type hal_i2c_read, @function
 hal_i2c_read:
-    entry   sp, 16
+    entry   sp, 32
     beqz    a4, .Ls3_r_err
     movi    a5, 31
     bgeu    a4, a5, .Ls3_r_err
@@ -508,7 +508,7 @@ hal_i2c_read:
     .global hal_i2c_write_read
     .type hal_i2c_write_read, @function
 hal_i2c_write_read:
-    entry   sp, 16
+    entry   sp, 32
     beqz    a4, .Ls3_wr_err
     beqz    a6, .Ls3_wr_err
     movi    a7, 29

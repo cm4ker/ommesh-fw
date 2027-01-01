@@ -2397,7 +2397,15 @@ hal_esp_ota_init:
     movi    a8, FB_COMP_MAX_SIZE
     bgeu    a8, a7, 1f
     mov     a7, a8
-1:  movi    a9, g_esp_comp_base; s32i a6, a9, 0
+1:  mov     a10, a6
+    mov     a11, a7
+    movi    a8, g_esp_mc_base
+    l32i    a12, a8, 0
+    movi    a9, g_esp_mc_size
+    l32i    a13, a9, 0
+    call8   _esp_ranges_overlap
+    bnez    a10, .Lxeoi_zero_comp
+    movi    a9, g_esp_comp_base; s32i a6, a9, 0
     movi    a9, g_esp_comp_size; s32i a7, a9, 0
     j       .Lxeoi_rd_ota
 .Lxeoi_zero_comp:

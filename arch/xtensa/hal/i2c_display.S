@@ -328,7 +328,7 @@ epd_spi_rx:
     .align 4
     .type epd_read, @function
 epd_read:
-    entry   sp, 32
+    entry   sp, 48
     s8i     a2, sp, 0
     movi    a5, g_board_desc
     l8ui    a10, a5, BDESC_DISP_CS
@@ -459,7 +459,7 @@ epd_s82_load_waveform:
     .align 4
     .type epd_send, @function
 epd_send:
-    entry   sp, 32
+    entry   sp, 48
     s8i     a2, sp, 0
     movi    a5, g_board_desc
     l8ui    a10, a5, BDESC_DISP_CS
