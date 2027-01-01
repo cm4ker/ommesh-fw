@@ -325,7 +325,9 @@ static u8         g_fwf_dns_saved;
 static u8         g_fwf_redirects;
 static u8         g_fwf_chunked;
 static u8         g_fwf_eof_body;
-static u8         g_fwf_chk_st;     /* 0=size hex, 1=size LF, 2=data, 3=data CR, 4=data LF, 5=done */
+static u8         g_fwf_chk_st;     /* size, size LF, data, CR, LF, done, extension, trailer, trailer LF */
+static u8         g_fwf_chk_digits;
+static u16        g_fwf_chk_line_len;
 static u8         g_fwf_flush_pend; /* 1=sector flush deferred while BLE connected */
 static u8         g_fwf_flush_final;
 static u8         g_fwf_ack_pend;   /* 1=TCP ACK deferred until sector flush completes */
@@ -2276,13 +2278,11 @@ static u32 wrt_ap_ota_feed(const u8 *chunk, u32 len, u32 content_len, u32 is_don
             }
 
             /* Distinguish full signed .mcfw vs .mcfd delta */
-            u32 is_full = 0u;
-            if (m.image_len > 64u && g_apota_total == env_len + m.image_len) {
-                is_full = 1u;
-            } else if (m.image_len > 64u && g_apota_hdr[env_len] == (u8)OTA_ESP_IMAGE_MAGIC &&
-                       g_apota_hdr[env_len + 1u] <= 16u) {
-                is_full = 1u;
+            if (g_apota_total <= env_len || m.image_len <= 64u) {
+                g_apota_st = 3u;
+                return 0u;
             }
+            u32 is_full = (m.image_len == g_apota_total - env_len);
 
             u32 *dec_p = (u32 *)mc_weak_ptr(&g_ui_ota_decision);
             if (dec_p) *dec_p = OTA_DECISION_LOCAL;
@@ -2543,7 +2543,8 @@ static u32 wrt_fwfetch_flush_sector(u32 is_final) {
     if (g_fwf_sec_used == 0u) return 1u;
     const FlashOps *fl = (const FlashOps *)mc_weak_ptr((void *)&g_esp_flash_ops);
     if (!fl || !fl->erase || !fl->write) return 0u;
-    if (g_fwf_flash_written + 4096u > g_fwf_job.slot_cap) return 0u;
+    if (g_fwf_flash_written > g_fwf_job.slot_cap ||
+        g_fwf_job.slot_cap - g_fwf_flash_written < 4096u) return 0u;
 
     u32 addr = g_fwf_job.flash_addr + g_fwf_flash_written;
     u32 wlen = g_fwf_sec_used;
@@ -2572,11 +2573,17 @@ static u32 wrt_fwfetch_flush_sector(u32 is_final) {
 }
 
 static void wrt_fwfetch_finish_ok(u32 now_ms) {
+    if (g_fwf_body_rx == 0u || g_fwf_body_rx > g_fwf_job.slot_cap ||
+        (g_fwf_content_len != 0u && g_fwf_body_rx != g_fwf_content_len) ||
+        (g_fwf_chunked && g_fwf_chk_st != 5u)) {
+        wrt_fwfetch_fail(now_ms, "len");
+        return;
+    }
     if (!wrt_fwfetch_flush_sector(1u)) {
         wrt_fwfetch_fail(now_ms, "flash");
         return;
     }
-    u32 total_len = (g_fwf_content_len != 0u) ? g_fwf_content_len : g_fwf_body_rx;
+    u32 total_len = g_fwf_body_rx;
     wrt_fwfetch_restore_dns();
     wrt_fwfetch_close_sock();
     g_fwf_st          = FWF_IDLE;
@@ -2610,10 +2617,12 @@ static void wrt_fwfetch_feed_raw(const u8 *data, u32 len, u32 now_ms) {
         return;
     }
     if (!g_fwf_chunked && !g_fwf_eof_body) {
-        u32 remain = g_fwf_content_len - g_fwf_body_rx;
-        if (len > remain) len = remain;
+        if (g_fwf_body_rx > g_fwf_content_len || len > g_fwf_content_len - g_fwf_body_rx) {
+            wrt_fwfetch_fail(now_ms, "len");
+            return;
+        }
     }
-    if (g_fwf_body_rx + len > g_fwf_job.slot_cap) {
+    if (g_fwf_body_rx > g_fwf_job.slot_cap || len > g_fwf_job.slot_cap - g_fwf_body_rx) {
         wrt_fwfetch_fail(now_ms, "len");
         return;
     }
@@ -2662,29 +2671,35 @@ static void wrt_fwfetch_feed_chunked(const u8 *data, u32 len, u32 now_ms) {
     while (len > 0u && g_fwf_st == FWF_RX && g_fwf_chk_st != 5u) {
         if (g_fwf_chk_st == 0u) {
             u8 c = *data++; len--;
-            if (c == (u8)'\r') { g_fwf_chk_st = 1u; continue; }
-            if (c == (u8)'\n') {
-                if (g_fwf_chk_rem == 0u) { g_fwf_chk_st = 5u; break; }
-                g_fwf_chk_st = 2u;
+            if (c == (u8)'\r' || c == (u8)';') {
+                if (g_fwf_chk_digits == 0u) goto bad_chunk;
+                g_fwf_chk_st = (c == (u8)'\r') ? 1u : 6u;
                 continue;
             }
-            if (c == (u8)';') { g_fwf_chk_st = 1u; continue; }
             u32 d = 16u;
             if (c >= (u8)'0' && c <= (u8)'9') d = (u32)(c - (u8)'0');
             else if (c >= (u8)'a' && c <= (u8)'f') d = (u32)(c - (u8)'a') + 10u;
             else if (c >= (u8)'A' && c <= (u8)'F') d = (u32)(c - (u8)'A') + 10u;
-            if (d < 16u) g_fwf_chk_rem = (g_fwf_chk_rem << 4) | d;
-        } else if (g_fwf_chk_st == 1u) {
+            if (d >= 16u || g_fwf_chk_digits >= 8u || g_fwf_chk_rem > 0x0FFFFFFFu) goto bad_chunk;
+            g_fwf_chk_digits++;
+            g_fwf_chk_rem = (g_fwf_chk_rem << 4) | d;
+        } else if (g_fwf_chk_st == 6u) {
             u8 c = *data++; len--;
-            if (c == (u8)'\n') {
-                if (g_fwf_chk_rem == 0u) { g_fwf_chk_st = 5u; break; }
-                g_fwf_chk_st = 2u;
-            }
+            if (c == (u8)'\r') { g_fwf_chk_st = 1u; continue; }
+            if ((c < 32u && c != 9u) || c == 127u || ++g_fwf_chk_line_len > 1024u) goto bad_chunk;
+        } else if (g_fwf_chk_st == 1u) {
+            if (*data++ != (u8)'\n') goto bad_chunk;
+            len--;
+            g_fwf_chk_digits = 0u;
+            g_fwf_chk_line_len = 0u;
+            if (g_fwf_body_rx > g_fwf_job.slot_cap || g_fwf_chk_rem > g_fwf_job.slot_cap - g_fwf_body_rx) goto bad_chunk;
+            g_fwf_chk_st = (g_fwf_chk_rem == 0u) ? 7u : 2u;
         } else if (g_fwf_chk_st == 2u) {
             u32 take = (len < g_fwf_chk_rem) ? len : g_fwf_chk_rem;
             u32 sec_rem = 4096u - g_fwf_sec_used;
             if (wrt_fwfetch_ble_busy() && sec_rem > 0u && take > sec_rem) take = sec_rem;
             wrt_fwfetch_feed_raw(data, take, now_ms);
+            if (g_fwf_st != FWF_RX) return;
             data          += take;
             len           -= take;
             g_fwf_chk_rem -= take;
@@ -2694,21 +2709,32 @@ static void wrt_fwfetch_feed_chunked(const u8 *data, u32 len, u32 now_ms) {
                 return;
             }
         } else if (g_fwf_chk_st == 3u) {
-            u8 c = *data++; len--;
-            if (c == (u8)'\n') { g_fwf_chk_rem = 0u; g_fwf_chk_st = 0u; }
-            else if (c == (u8)'\r') { g_fwf_chk_st = 4u; }
+            if (*data++ != (u8)'\r') goto bad_chunk;
+            len--; g_fwf_chk_st = 4u;
         } else if (g_fwf_chk_st == 4u) {
+            if (*data++ != (u8)'\n') goto bad_chunk;
+            len--; g_fwf_chk_st = 0u;
+        } else if (g_fwf_chk_st == 7u) {
+            /* Bound ignored trailer fields; completion requires the final empty CRLF. */
             u8 c = *data++; len--;
-            if (c == (u8)'\n') { g_fwf_chk_rem = 0u; g_fwf_chk_st = 0u; }
-        }
+            if (++g_fwf_chk_line_len > 1024u) goto bad_chunk;
+            if (c == (u8)'\r') { g_fwf_chk_st = 8u; continue; }
+            if ((c < 32u && c != 9u) || c == 127u) goto bad_chunk;
+            g_fwf_chk_digits = 1u;
+        } else if (g_fwf_chk_st == 8u) {
+            if (*data++ != (u8)'\n' || ++g_fwf_chk_line_len > 1024u) goto bad_chunk;
+            len--;
+            g_fwf_chk_st = g_fwf_chk_digits ? 7u : 5u;
+            g_fwf_chk_digits = 0u;
+        } else goto bad_chunk;
     }
     if (g_fwf_st == FWF_RX && g_fwf_chk_st == 5u) {
-        if (g_fwf_body_rx == 0u) {
-            wrt_fwfetch_fail(now_ms, "len");
-            return;
-        }
+        if (len != 0u || g_fwf_body_rx == 0u) goto bad_chunk;
         wrt_fwfetch_finish_ok(now_ms);
     }
+    return;
+bad_chunk:
+    wrt_fwfetch_fail(now_ms, "chunk");
 }
 
 static void wrt_fwfetch_feed_body(const u8 *data, u32 len, u32 now_ms) {
@@ -2716,68 +2742,24 @@ static void wrt_fwfetch_feed_body(const u8 *data, u32 len, u32 now_ms) {
     else               wrt_fwfetch_feed_raw(data, len, now_ms);
 }
 
-static u32 fwf_hdr_line_eq_ci(const u8 *hdr, u32 pos, u32 hlen, const char *key_lower, u32 klen) {
-    if (pos + klen > hlen) return 0u;
-    for (u32 k = 0u; k < klen; k++) {
-        u8 c = hdr[pos + k];
-        if (c >= (u8)'A' && c <= (u8)'Z') c = (u8)(c + 32u);
-        if (c != (u8)key_lower[k]) return 0u;
-    }
-    return 1u;
-}
-
 static u32 fwf_parse_http_hdr(const u8 *hdr, u32 hlen, u32 *status_out, u32 *clen_out,
                               u32 *has_clen_out, u32 *chunked_out,
                               char *loc_out, u32 loc_cap) {
-    /* Status line: "HTTP/1.x NNN ..." */
-    u32 i = 0u;
-    while (i < hlen && hdr[i] != (u8)' ' && hdr[i] != (u8)'\r') i++;
-    if (i >= hlen || hdr[i] != (u8)' ') return 0u;
-    while (i < hlen && hdr[i] == (u8)' ') i++;
-    u32 st = 0u, sd = 0u;
-    while (i < hlen && hdr[i] >= (u8)'0' && hdr[i] <= (u8)'9') {
-        st = st * 10u + (u32)(hdr[i] - (u8)'0');
-        i++; sd++;
+    /* Only a complete HTTP/1.x header, with unambiguous response framing. */
+    if (hlen < 14u || memcmp(hdr, "HTTP/1.", 7u) != 0 ||
+        hdr[7] < (u8)'0' || hdr[7] > (u8)'1' || hdr[8] != (u8)' ') return 0u;
+    u32 i = 9u, st = 0u;
+    for (u32 k = 0u; k < 3u; k++) {
+        if (hdr[i] < (u8)'0' || hdr[i] > (u8)'9') return 0u;
+        st = st * 10u + (u32)(hdr[i++] - (u8)'0');
     }
-    if (sd != 3u) return 0u;
+    if (hdr[i] != (u8)' ' && hdr[i] != (u8)'\r') return 0u;
+    while (i < hlen && hdr[i] != (u8)'\r' && hdr[i] != (u8)'\n') i++;
+    if (i + 1u >= hlen || hdr[i] != (u8)'\r' || hdr[i+1u] != (u8)'\n') return 0u;
+    i += 2u;
     *status_out   = st;
-    *clen_out     = 0u;
-    *has_clen_out = 0u;
-    *chunked_out  = 0u;
-    if (loc_out && loc_cap > 0u) loc_out[0] = '\0';
-
-    while (i < hlen) {
-        while (i < hlen && hdr[i] != (u8)'\n') i++;
-        if (i < hlen) i++;
-        if (fwf_hdr_line_eq_ci(hdr, i, hlen, "content-length:", 15u)) {
-            u32 j = i + 15u;
-            while (j < hlen && (hdr[j] == (u8)' ' || hdr[j] == (u8)'\t')) j++;
-            u32 cl = 0u, cd = 0u;
-            while (j < hlen && hdr[j] >= (u8)'0' && hdr[j] <= (u8)'9') {
-                cl = cl * 10u + (u32)(hdr[j] - (u8)'0');
-                j++; cd++;
-            }
-            if (cd > 0u) { *clen_out = cl; *has_clen_out = 1u; }
-        } else if (fwf_hdr_line_eq_ci(hdr, i, hlen, "transfer-encoding:", 18u)) {
-            u32 j = i + 18u;
-            while (j < hlen && hdr[j] != (u8)'\r' && hdr[j] != (u8)'\n') {
-                if (fwf_hdr_line_eq_ci(hdr, j, hlen, "chunked", 7u)) {
-                    *chunked_out = 1u;
-                    break;
-                }
-                j++;
-            }
-        } else if (loc_out && loc_cap > 1u && fwf_hdr_line_eq_ci(hdr, i, hlen, "location:", 9u)) {
-            u32 j = i + 9u;
-            while (j < hlen && (hdr[j] == (u8)' ' || hdr[j] == (u8)'\t')) j++;
-            u32 lp = 0u;
-            while (j < hlen && hdr[j] != (u8)'\r' && hdr[j] != (u8)'\n' && lp + 1u < loc_cap) {
-                loc_out[lp++] = (char)hdr[j++];
-            }
-            loc_out[lp] = '\0';
-        }
-    }
-    return 1u;
+    return mc_wapp_ota_http_fields(hdr + i, hlen - i, clen_out, has_clen_out,
+                                   chunked_out, loc_out, loc_cap);
 }
 
 static void wrt_fwfetch_start_target(u32 now_ms) {
@@ -2788,6 +2770,8 @@ static void wrt_fwfetch_start_target(u32 now_ms) {
     g_fwf_eof_body    = 0u;
     g_fwf_chk_st      = 0u;
     g_fwf_chk_rem     = 0u;
+    g_fwf_chk_digits  = 0u;
+    g_fwf_chk_line_len = 0u;
     g_fwf_flush_pend  = 0u;
     g_fwf_ack_pend    = 0u;
     g_fwf_ovf_len     = 0u;
@@ -2951,6 +2935,8 @@ static void wrt_fwfetch_rx(const u8 *data, u32 len, u32 now_ms) {
             g_fwf_eof_body      = (!chunked && !has_clen) ? 1u : 0u;
             g_fwf_chk_st        = 0u;
             g_fwf_chk_rem       = 0u;
+            g_fwf_chk_digits    = 0u;
+            g_fwf_chk_line_len  = 0u;
             g_fwf_content_len   = has_clen ? clen : 0u;
             g_fwf_body_rx       = 0u;
             g_fwf_flash_written = 0u;
@@ -2968,7 +2954,7 @@ static void wrt_fwfetch_closed(u32 now_ms) {
     if (g_fwf_st == FWF_RX && g_fwf_hdr_done &&
         ((g_fwf_eof_body && g_fwf_body_rx > 0u) ||
          (g_fwf_chunked && g_fwf_chk_st == 5u && g_fwf_body_rx > 0u) ||
-         (!g_fwf_eof_body && !g_fwf_chunked && g_fwf_body_rx >= g_fwf_content_len))) {
+         (!g_fwf_eof_body && !g_fwf_chunked && g_fwf_body_rx == g_fwf_content_len))) {
         wrt_fwfetch_finish_ok(now_ms);
     } else {
         wrt_fwfetch_fail(now_ms, "eof");

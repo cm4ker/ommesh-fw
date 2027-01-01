@@ -76,6 +76,7 @@ static u32 wa_parse_u32(const u8 *p, u32 len) {
     while (idx < len) {
         u32 d = (u32)p[idx] - (u32)'0';
         if (d >= 10u) break;
+        if (val > 429496729u || (val == 429496729u && d > 5u)) return 0u;
         val = val * 10u + d;
         idx++;
     }
@@ -225,6 +226,59 @@ static void wa_ota_extract_multipart(const u8 *in, u32 in_len, u8 *chunk_out, u3
     *chunk_len_out = out_pos;
 }
 
+/* Parse complete header fields (including the terminating empty line).
+ * Both the AP upload and the firmware fetcher reject ambiguous framing. */
+u32 mc_wapp_ota_http_fields(const u8 *hdr, u32 hlen, u32 *clen_out, u32 *has_clen_out,
+                            u32 *chunked_out, char *loc_out, u32 loc_cap) {
+    u32 i = 0u;
+    *clen_out     = 0u;
+    *has_clen_out = 0u;
+    *chunked_out  = 0u;
+    if (loc_out && loc_cap > 0u) loc_out[0] = '\0';
+    while (i < hlen) {
+        u32 e = i;
+        while (e < hlen && hdr[e] != '\r') {
+            if ((hdr[e] < 32u && hdr[e] != '\t') || hdr[e] == 127u) return 0u;
+            e++;
+        }
+        if (e + 1u >= hlen || hdr[e] != (u8)'\r' || hdr[e+1u] != (u8)'\n') return 0u;
+        if (e == i) return (e + 2u == hlen && !(*has_clen_out && *chunked_out)) ? 1u : 0u;
+        /* Reject folded headers and whitespace/control in the field name. */
+        u32 j = i;
+        while (j < e && hdr[j] != (u8)':') {
+            if (hdr[j] <= 32u || hdr[j] >= 127u) return 0u;
+            j++;
+        }
+        if (j == i || j == e) return 0u;
+        j++;
+        while (j < e && (hdr[j] == (u8)' ' || hdr[j] == (u8)'\t')) j++;
+        u32 tail = e;
+        while (tail > j && (hdr[tail-1u] == (u8)' ' || hdr[tail-1u] == (u8)'\t')) tail--;
+        if (wa_find_ci(hdr + i, j - i, "content-length:", 15u) == 0) {
+            if (j == tail || *has_clen_out) return 0u;
+            u32 cl = 0u;
+            while (j < tail) {
+                u8 c = hdr[j++];
+                if (c < (u8)'0' || c > (u8)'9') return 0u;
+                u32 d = (u32)(c - (u8)'0');
+                if (cl > 429496729u || (cl == 429496729u && d > 5u)) return 0u;
+                cl = cl * 10u + d;
+            }
+            *clen_out = cl; *has_clen_out = 1u;
+        } else if (wa_find_ci(hdr + i, j - i, "transfer-encoding:", 18u) == 0) {
+            if (*chunked_out || tail - j != 7u || wa_find_ci(hdr + j, 7u, "chunked", 7u) != 0) return 0u;
+            *chunked_out = 1u;
+        } else if (loc_out && loc_cap > 1u && wa_find_ci(hdr + i, j - i, "location:", 9u) == 0) {
+            if (loc_out[0] || tail == j || tail - j >= loc_cap) return 0u;
+            for (u32 k = j; k < tail; k++) if (hdr[k] < 32u || hdr[k] == 127u) return 0u;
+            memcpy(loc_out, hdr + j, tail - j);
+            loc_out[tail - j] = '\0';
+        }
+        i = e + 2u;
+    }
+    return 0u;
+}
+
 i32 mc_wapp_ota_handle_http(WifiAppState *app, const u8 *rx, u32 rx_len, u32 now_ms,
                             u8 *http_rsp, u32 *rsp_len_out,
                             u8 *chunk_out, u32 *chunk_len_out) {
@@ -240,7 +294,7 @@ i32 mc_wapp_ota_handle_http(WifiAppState *app, const u8 *rx, u32 rx_len, u32 now
 
     if (app->ota_phase == 0u) {
         u32 prev_len = g_wa_ota_hdr_len;
-        if (prev_len + rx_len > (u32)sizeof(g_wa_ota_hdr)) {
+        if (rx_len > (u32)sizeof(g_wa_ota_hdr) - prev_len) {
             /* Only header bytes belong in g_wa_ota_hdr; copy up to capacity to locate \r\n\r\n */
             u32 room = (u32)sizeof(g_wa_ota_hdr) - prev_len;
             if (room > 0u) {
@@ -279,19 +333,14 @@ i32 mc_wapp_ota_handle_http(WifiAppState *app, const u8 *rx, u32 rx_len, u32 now
             wa_ota_reset_parser();
             return 2;
         }
-        app->ota_content_len = 0u;
-        i32 cl = wa_find_ci(g_wa_ota_hdr, hlen, "content-length:", 15u);
-        if (cl >= 0) {
-            u32 off = (u32)cl + 15u;
-            app->ota_content_len = wa_parse_u32(g_wa_ota_hdr + off, hlen - off);
-        }
-        if (app->ota_content_len == 0u) {
-            u32 n = (u32)(sizeof(k_wa_http_400) - 1u);
-            memcpy(http_rsp, k_wa_http_400, n);
-            *rsp_len_out = n;
-            wa_ota_reset_parser();
-            return -1;
-        }
+        i32 line = wa_find(g_wa_ota_hdr, hlen, "\r\n", 2u);
+        u32 start = (u32)line + 2u;
+        u32 has_len, chunked, content_len;
+        if (line < 5 || memcmp(g_wa_ota_hdr, "POST ", 5u) != 0 ||
+            !mc_wapp_ota_http_fields(g_wa_ota_hdr + start, hlen - start, &content_len,
+                                     &has_len, &chunked, NULL, 0u) ||
+            !has_len || chunked || !content_len) goto bad_request;
+        app->ota_content_len = content_len;
 
         /* Detect optional multipart/form-data boundary */
         g_wa_ota_mp_mode   = 0u;
@@ -330,12 +379,11 @@ i32 mc_wapp_ota_handle_http(WifiAppState *app, const u8 *rx, u32 rx_len, u32 now
         app->ota_rx_bytes = 0u;
     }
 
-    u32 will_done = (app->ota_content_len != 0u && app->ota_rx_bytes + rx_len >= app->ota_content_len) ? 1u : 0u;
+    if (app->ota_rx_bytes > app->ota_content_len ||
+        rx_len > app->ota_content_len - app->ota_rx_bytes) goto bad_request;
+    u32 will_done = (rx_len == app->ota_content_len - app->ota_rx_bytes);
     if (rx_len > 0u) {
         u32 use = rx_len;
-        if (app->ota_content_len != 0u && app->ota_rx_bytes + use > app->ota_content_len) {
-            use = app->ota_content_len - app->ota_rx_bytes;
-        }
         app->ota_rx_bytes += use;
         if (g_wa_ota_mp_mode != 0u) {
             wa_ota_extract_multipart(rx, use, chunk_out, chunk_len_out, 1536u, will_done);
@@ -357,6 +405,12 @@ i32 mc_wapp_ota_handle_http(WifiAppState *app, const u8 *rx, u32 rx_len, u32 now
         return 4;
     }
     return 3;
+
+bad_request:
+    *rsp_len_out = (u32)sizeof(k_wa_http_400) - 1u;
+    memcpy(http_rsp, k_wa_http_400, *rsp_len_out);
+    mc_wapp_ota_abort_conn(app);
+    return -1;
 }
 
 /* --- 2. HTTP TimeFetch Client --- */

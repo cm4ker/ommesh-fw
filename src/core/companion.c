@@ -502,6 +502,8 @@ u32 mc_companion_exec_cli(NodeState *node, const u8 *cmd, u32 cmd_len,
     }
     {
         u32 is_mut_set = mc_str_starts(s, n, "set ") &&
+                         !mc_str_starts(s, n, "set fw.root ") &&
+                         !mc_str_starts(s, n, "set fw.owner ") &&
                          !mc_str_starts(s, n, "set alert.") &&
                          !mc_str_starts(s, n, "set alert ");
         u32 is_mut_gps = mc_str_eq(s, n, "gps on") ||

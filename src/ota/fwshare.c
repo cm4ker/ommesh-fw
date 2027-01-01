@@ -80,7 +80,7 @@ typedef struct {
     u8         fetching;
     u8         pending_ready;
     u8         pending_self;
-    u8         _pad2;
+    u8         discard_fetch;
     FwFetchJob pending_job;
 } FwStoreState;
 
@@ -196,11 +196,15 @@ u32 mc_fwshare_envelope_has_owner8(const u8 *env, u32 env_len, const u8 owner8[8
     u32 nsig = env[mlen];
     if (nsig > (u32)MCFW_MAX_SIGNATURES || mlen + 1u + nsig * 96u != env_len) return 0u;
 
+    u8 signed_msg[8u + MCFW_FIXED_LEN + MCFW_VERSION_MAX];
+    memcpy(signed_msg, "MCFW-SIG", 8u);
+    memcpy(signed_msg + 8u, env, mlen);
     u8 fp[32];
     for (u32 i = 0u; i < nsig; i++) {
         const u8 *pub = env + mlen + 1u + i * 96u;
         mc_sha256(pub, 32u, fp);
-        if (memcmp(fp, owner8, 8u) == 0) return 1u;
+        if (memcmp(fp, owner8, 8u) == 0 &&
+            mc_ed25519_verify(pub, signed_msg, 8u + mlen, pub + 32u)) return 1u;
     }
     return 0u;
 }
@@ -318,6 +322,7 @@ u32 mc_fwstore_any_active_transfer(u32 now_sec) {
 }
 
 void mc_fwstore_clear_cache(void) {
+    g_fwstore.status[0] = '\0';
     memset(g_fwstore.slots, 0, sizeof(g_fwstore.slots));
     memset(g_fwstore.misses, 0, sizeof(g_fwstore.misses));
     memset(g_fwstore.refreshed, 0, sizeof(g_fwstore.refreshed));
@@ -326,6 +331,10 @@ void mc_fwstore_clear_cache(void) {
     if (g_fwstore.pending_ready) {
         g_fwstore.pending_ready = 0u;
         g_fwstore.fetching      = 0u;
+        g_fwstore.discard_fetch = 0u;
+    } else if (g_fwstore.fetching) {
+        /* Keep the active writer reserved until its terminal callback. */
+        g_fwstore.discard_fetch = 1u;
     }
 }
 
@@ -381,6 +390,25 @@ static i32 pick_cache_slot(u32 now_sec) {
     return best;
 }
 
+/* Cache entries have already passed root/owner verification at admission.
+ * Check the requested owner again before offering a cached file; a trust
+ * change invalidates the slot, including any in-flight fetch. */
+static u32 fws_cached_owner_ok(u32 slot, const FwSlot *sl, const FwQuery *q) {
+    u8 nz = 0u;
+    for (u32 i = 0u; i < 8u; i++) nz |= q->owner8[i];
+    if (!nz) return 1u;
+    u8 head[OTA_MAX_ENVELOPE];
+    u32 len = sl->len < sizeof(head) ? sl->len : (u32)sizeof(head);
+    u32 addr = g_fwstore.region_base + slot * g_fwstore.slot_size;
+    if (g_fwstore.fl->read(g_fwstore.fl->ctx, addr, head, len) != MC_FL_OK) return 0u;
+    ReleaseManifest m;
+    if (!mc_release_parse_manifest(head, len, &m) || m.manifest_wire_len >= len) return 0u;
+    u32 n = head[m.manifest_wire_len];
+    if (n > (u32)MCFW_MAX_SIGNATURES) return 0u;
+    u32 env_len = m.manifest_wire_len + 1u + n * 96u;
+    return env_len <= len && mc_fwshare_envelope_has_owner8(head, env_len, q->owner8);
+}
+
 void mc_fwstore_offer_ex(const FwQuery *q, u32 now_sec, u32 is_self, FwOffer *out) {
     memset(out, 0, sizeof(*out));
     if (!q || !mc_fwstore_is_ready()) {
@@ -400,6 +428,7 @@ void mc_fwstore_offer_ex(const FwQuery *q, u32 now_sec, u32 is_self, FwOffer *ou
         u32 stale = (now_sec >= sl->fresh_until_sec &&
                      now_sec >= sl->used_sec + FWSHARE_STORE_IDLE_SECS) ? 1u : 0u;
         if (!(stale && online && !g_fwstore.fetching)) {
+            if (!fws_cached_owner_ok(i, sl, q)) { sl->used_flag = 0u; continue; }
             sl->used_sec = now_sec;
             out->status  = FWSHARE_ST_READY;
             out->len     = sl->len;
@@ -494,8 +523,15 @@ static u32 fws_image_matches(u32 addr, u32 len, const u8 *sha32) {
     return (memcmp(sha, sha32, 32u) == 0) ? 1u : 0u;
 }
 
-u32 mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec) {
+static u32 fws_discard_invalidated_fetch(void) {
+    if (!g_fwstore.discard_fetch) return 0u;
+    g_fwstore.discard_fetch = 0u;
     g_fwstore.fetching = 0u;
+    return 1u;
+}
+
+u32 mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec) {
+    if (fws_discard_invalidated_fetch()) return 0u;
     if (!job || !g_fwstore.fl || job->slot >= g_fwstore.num_slots ||
         file_len == 0u || file_len > job->slot_cap) {
         mc_fwstore_record_fail(job, now_sec, "bad size");
@@ -516,6 +552,7 @@ u32 mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec) 
     u32 is_delta = 0u;
 
     if (mc_fwshare_parse_delta_header(head, hlen, &dh) &&
+        dh.envelope_len <= file_len && file_len - dh.envelope_len > 36u &&
         dh.base_len == job->query.base_len &&
         memcmp(dh.base_sha256, job->query.base_sha8, 8u) == 0) {
         m       = &dh.manifest;
@@ -527,7 +564,7 @@ u32 mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec) 
             u32 nsig = head[mlen];
             u32 el = mlen + 1u + nsig * 96u;
             if (nsig <= (u32)MCFW_MAX_SIGNATURES && el <= (u32)OTA_MAX_ENVELOPE &&
-                el <= hlen && full_m.image_len > 64u && file_len == el + full_m.image_len) {
+                el <= hlen && el <= file_len && full_m.image_len > 64u && full_m.image_len == file_len - el) {
                 m       = &full_m;
                 env_len = el;
             }
@@ -563,6 +600,8 @@ u32 mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec) 
         return 0u;
     }
 
+    if (fws_discard_invalidated_fetch()) return 0u;
+    g_fwstore.fetching = 0u;
     FwSlot *sl = &g_fwstore.slots[job->slot];
     memset(sl, 0, sizeof(*sl));
     sl->used_flag       = 1u;
@@ -588,6 +627,7 @@ u32 mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec) 
 }
 
 void mc_fwstore_record_miss(const FwFetchJob *job, u32 now_sec) {
+    if (fws_discard_invalidated_fetch()) return;
     u8 was_self = g_fwstore.pending_self;
     g_fwstore.fetching = 0u;
     g_fwstore.last_err[0] = '\0';
@@ -630,6 +670,7 @@ static u32 fws_is_transient_err(const char *e) {
 }
 
 void mc_fwstore_record_fail(const FwFetchJob *job, u32 now_sec, const char *err) {
+    if (fws_discard_invalidated_fetch()) return;
     u8 was_self = g_fwstore.pending_self;
     const char *e = err ? err : "error";
     g_fwstore.fetching = 0u;

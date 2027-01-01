@@ -86,6 +86,7 @@ extern void mc_fwstore_record_fail(const TestFwFetchJob *job, u32 now_sec, const
 extern u32  mc_fwstore_in_fail_cooldown(u32 now_sec);
 extern const char *mc_fwstore_last_error(void);
 extern void mc_fwstore_clear_cache(void);
+extern u32 mc_fwshare_envelope_has_owner8(const u8 *env, u32 env_len, const u8 owner8[8]);
 extern u32  mc_fwshare_answer(u8 kind, const u8 *data, u32 data_len, u32 now_sec,
                               u8 *reply_out, u32 reply_cap);
 
@@ -425,6 +426,10 @@ int test_main(void) {
     CHECK(mc_release_verify_envelope(env, elen, &pol_own, man_out) != OTA_ERR_OK, "rel_missing_owner");
     u32 elen2 = build_mcfw_env(env, 1, 2, 10, 4096, img_sha, "0.9.0", prvA, pubA, prvB, pubB);
     CHECK_EQ(mc_release_verify_envelope(env, elen2, &pol_own, man_out), OTA_ERR_OK, "rel_owner_cosign_ok");
+    CHECK_EQ(mc_fwshare_envelope_has_owner8(env, elen2, fpB), 1u, "fws_owner_signature_valid");
+    env[elen2 - 1u] ^= 1u;
+    CHECK_EQ(mc_fwshare_envelope_has_owner8(env, elen2, fpB), 0u, "fws_owner_signature_corrupt");
+    env[elen2 - 1u] ^= 1u;
 
     /* Reject untrusted root, wrong board, downgrade, tampered manifest */
     RelPolicy pol_badroot = { fpB, 1, 0, 0, 1, 2, 0, 5 };
@@ -494,11 +499,27 @@ int test_main(void) {
     mc_sha256(raw_fw, 128, fw_sha);
 
     /* OTA_REQ_BEGIN: size(4) sha256(32) chunk_size(2) flags(1) */
-    u8 req_begin[40];
+    u8 req_begin[43] = {0};
     wr_le32(req_begin + 0, 128u);
     memcpy(req_begin + 4, fw_sha, 32);
     wr_le16(req_begin + 36, 64u);
+    static const u8 bad_flags[] = { 0x80u, OTA_FLAG_DELTA, OTA_FLAG_ZLIB };
+    for (u32 i = 0u; i < sizeof(bad_flags); i++) {
+        req_begin[38] = bad_flags[i];
+        mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_BEGIN, req_begin, 39u, ota_rsp, sizeof(ota_rsp));
+        CHECK_EQ(ota_rsp[0], OTA_ERR_BAD_PARAMS, "ota_begin_flags_or_truncated");
+    }
     req_begin[38] = OTA_FLAG_CRC32;
+    mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_BEGIN, req_begin, 43u, ota_rsp, sizeof(ota_rsp));
+    CHECK_EQ(ota_rsp[0], OTA_ERR_BAD_PARAMS, "ota_begin_excess_bytes");
+    extern u8 g_ota_req_src;
+    extern void mc_ota_invalidate_active_trust(void);
+    extern u32 mc_ota_get_state(const void *sess);
+    g_ota_req_src = OTA_SRC_LORA;
+    mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_BEGIN, req_begin, 43u, ota_rsp, sizeof(ota_rsp));
+    CHECK_EQ(ota_rsp[0], OTA_ERR_OK, "ota_begin_zero_padding_lora");
+    mc_ota_invalidate_active_trust();
+    CHECK_EQ(mc_ota_get_state(g_ota_sess), 0u, "ota_trust_change_aborts_transfer");
     orlen = mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_BEGIN, req_begin, 39, ota_rsp, sizeof(ota_rsp));
     CHECK(orlen >= 3 && ota_rsp[0] == OTA_ERR_OK && rd_le16(ota_rsp + 1) == 2, "ota_begin_ok");
 
@@ -527,6 +548,37 @@ int test_main(void) {
     CHECK_MEM(g_stage, raw_fw, 128, "ota_committed_image_exact");
     CHECK_EQ(mc_ota_slot_bootable(), 1u, "ota_committed_slot_bootable");
     t_pass("ota_0xf0_0xf6_ooo_crc32_commit");
+    /* A valid ESP image for V4R8 is accepted only with matching board and role. */
+    {
+        u8 esp_fw[144] = {0}, esp_sha[32], ebeg[39], edat[66];
+        u8 saved[128]; memcpy(saved, g_stage, sizeof(saved));
+        esp_fw[0] = 0xE9u; esp_fw[1] = 1u;
+        wr_le16(esp_fw + 12, 9u); esp_fw[23] = 1u;
+        wr_le32(esp_fw + 24, 0x3C000020u); wr_le32(esp_fw + 28, 64u);
+        memcpy(esp_fw + 32, "MCRS", 4u); esp_fw[36] = MCEP_VERSION;
+        esp_fw[37] = MCEP_BOARD_HELTEC_V4_R8; esp_fw[38] = MCEP_ROLE_REPEATER;
+        esp_fw[48] = 11u; memcpy(esp_fw + 49, "ommesh-fw 1", 11u);
+        u8 chk = 0xEFu; for (u32 i=32u; i<96u; i++) chk ^= esp_fw[i]; esp_fw[111] = chk;
+        mc_sha256(esp_fw, 112u, esp_fw + 112u); mc_sha256(esp_fw, sizeof(esp_fw), esp_sha);
+        wr_le32(ebeg, sizeof(esp_fw)); memcpy(ebeg+4u, esp_sha, 32u); wr_le16(ebeg+36u,64u); ebeg[38]=0u;
+        for (u32 mismatch=0u; mismatch<3u; mismatch++) {
+            mc_ota_init(g_ota_sess,&g_fwp_vt,0); g_activated_size=0u;
+            mc_ota_set_policy(g_ota_sess,0,mismatch==1u ? MCEP_BOARD_HELTEC_V4 : MCEP_BOARD_HELTEC_V4_R8,
+                              mismatch==2u ? MCEP_ROLE_COMPANION : MCEP_ROLE_REPEATER,0u);
+            CHECK_EQ(mc_ota_handle_req(g_ota_sess,REQ_TYPE_OTA_BEGIN,ebeg,sizeof(ebeg),ota_rsp,sizeof(ota_rsp)),3u,"esp_mcrs_begin_len");
+            CHECK_EQ(ota_rsp[0],OTA_ERR_OK,"esp_mcrs_begin");
+            for (u32 ci=0u;ci<3u;ci++) {
+                u32 n = sizeof(esp_fw) - ci*64u; if (n>64u) n=64u;
+                wr_le16(edat,(u16)ci); memcpy(edat+2u,esp_fw+ci*64u,n);
+                mc_ota_handle_req(g_ota_sess,REQ_TYPE_OTA_DATA,edat,2u+n,ota_rsp,sizeof(ota_rsp));
+            }
+            CHECK_EQ(mc_ota_handle_req(g_ota_sess,REQ_TYPE_OTA_COMMIT,req_commit,1u,ota_rsp,sizeof(ota_rsp)),1u,"esp_mcrs_commit_len");
+            CHECK_EQ(ota_rsp[0],mismatch ? OTA_ERR_WRONG_TARGET : OTA_ERR_OK,"esp_mcrs_target_check");
+            CHECK_EQ(g_activated_size,mismatch ? 0u : sizeof(esp_fw),"esp_mcrs_activation");
+        }
+        memcpy(g_stage,saved,sizeof(saved));
+        t_pass("esp_v4r8_unsigned_board_role_guard");
+    }
 
     /* 6a0. The slot holds the good image: a transfer that never sends its first sector must
      *      not leave the old head in front of new, unverified bytes. */
@@ -669,6 +721,7 @@ int test_main(void) {
         memset(&qin, 0, sizeof(qin));
         qin.board = 10; qin.role = 2; qin.channel = 0; qin.fresh = 1;
         qin.counter = 300; qin.base_len = 4096;
+        memcpy(qin.owner8, fpA, 8u);
         memcpy(qin.base_sha8, base_sha, 8u);
         qin.max_file = 65536;
         u8 qwire[32];
@@ -698,6 +751,12 @@ int test_main(void) {
         CHECK_EQ(mc_fwstore_take_pending_fetch(&job), 1u, "fws_take_job");
         CHECK_EQ(job.query.board, 10u, "fws_job_board");
         CHECK_EQ(job.query.role, 2u, "fws_job_role");
+        memcpy(g_fwcache_ram + job.flash_addr, mcfd, mcfd_len);
+        mc_fwstore_clear_cache();
+        CHECK_EQ(mc_fwstore_complete_fetch(&job, mcfd_len, 13u), 0u, "fws_retired_fetch_not_published");
+        rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 13u, rsp, sizeof(rsp));
+        CHECK(rl >= 3u && rsp[0] == 1u, "fws_fetch_again_after_clear");
+        CHECK_EQ(mc_fwstore_take_pending_fetch(&job), 1u, "fws_take_replacement_job");
         memcpy(g_fwcache_ram + job.flash_addr, mcfd, mcfd_len);
         CHECK_EQ(mc_fwstore_complete_fetch(&job, mcfd_len, 13u), 1u, "fws_complete_ok");
 
@@ -739,6 +798,16 @@ int test_main(void) {
         mc_fwshare_encode_query(&qin, qwire);
         rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 17u, rsp, sizeof(rsp));
         CHECK(rl >= 1u && rsp[0] == 2u /* NONE */, "fws_up_to_date");
+
+        /* A matching fingerprint alone cannot keep a corrupted entry eligible. */
+        g_fwcache_ram[job.flash_addr + d_env_len - 1u] ^= 1u;
+        mc_fwstore_sync(0u, NULL, 18u);
+        qin.counter = 300u;
+        mc_fwshare_encode_query(&qin, qwire);
+        rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 18u, rsp, sizeof(rsp));
+        CHECK(rl >= 1u && rsp[0] == 3u, "fws_corrupt_owner_no_offer");
+        memset(qin.owner8, 0, 8u);
+        mc_fwstore_sync(1u, NULL, 18u);
 
         /* Full signed .mcfw fallback acceptance (unknown base_sha8, file_len == env_len + image_len) */
         {

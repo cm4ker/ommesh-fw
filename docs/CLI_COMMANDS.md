@@ -448,8 +448,8 @@
 | `fw ble stop` | `u` | — | — | Нет | **Только репитер ESP32 (`MC_HAS_SW_BLE`) по USB/BLE.** Закрыть окно BLE OTA |
 | `fw wifi` *(алиасы `start ota`, `start ota wifi` на Wi-Fi)* | `r, m` | — | — | Нет | **Wi-Fi.** Поднять временную AP `MeshCore-OTA-xxxx` со случайным паролем и 6-значным HTTP-кодом `/update?code=...` |
 | `fw tcp` | `r, m, c` | — | — | Нет | **Wi-Fi.** Открыть 15-минутное окно OTA по TCP `:5000` поверх текущего STA |
-| `get fw.root` / `set fw.root <off\|64-hex[,64-hex]>` | `r, m, c` | `off` или 1..2 отпечатка SHA-256 Ed25519 | вшит `nw.ommesh.ru` | Нет | **Если ключ уже закреплён — изменение/сброс только по USB Serial** |
-| `get fw.owner` / `set fw.owner <off\|64-hex[,64-hex]>` | `r, m, c` | `off` или 1..2 отпечатка со-подписанта | `off` | Нет | **Если ключ уже закреплён — изменение/сброс только по USB Serial** |
+| `get fw.root` / `set fw.root <off\|64-hex[,64-hex]>` | `r, m, c` | `off` или 1..4 отпечатка SHA-256 Ed25519 | вшит `nw.ommesh.ru` | Нет | **Запись и сброс только через физический Serial. Ответ OK после сохранения во Flash.** |
+| `get fw.owner` / `set fw.owner <off\|64-hex[,64-hex]>` | `r, m, c` | `off` или 1..4 отпечатка со-подписанта | `off` | Нет | **Запись и сброс только через физический Serial. Ответ OK после сохранения во Flash.** |
 | `get fw.auto` / `set fw.auto <mode>` | `r, m, c` | `off\|download\|install` | `off` | Нет | Политика фонового обновления |
 | `get fw.channel` / `set fw.channel <ch>` | `r, m, c` | `stable\|dev` | `stable` | Нет | Канал релизов (`S<N>` vs `D<N>`) |
 | `get fw.source` / `set fw.source <src>` | `r, m, c` | `auto` или имя/hex-префикс LoRa-репитера (1..31 симв.) | `auto` | Нет | Привязка к конкретному LoRa-соседу (обходит локальный Wi-Fi FwStore) |

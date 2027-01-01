@@ -1226,6 +1226,13 @@ void role_poll_save(u32 now_ms, u32 force) {
     comp_mcui_poll_save(force);
 }
 
+u32 role_save_trust_prefs(NodeState *node) {
+    u32 base = 0u;
+    if (!app_plat_can_bg_flash() || g_cli_prefs.erase_req || !comp_store_writable(0x4000u, &base, NULL)) return 0u;
+    hal_wdt_feed();
+    return mc_companion_save_prefs(node, comp_flash_ops(), base, app_plat_scratch_4k());
+}
+
 u32 role_force_save(u32 for_reboot) {
     if (for_reboot && g_cli_prefs.erase_req != 0u) {
         u32 stopped = 0u;

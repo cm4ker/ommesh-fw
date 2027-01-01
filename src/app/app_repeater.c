@@ -408,6 +408,13 @@ void role_poll_save(u32 now_ms, u32 force) {
                                   app_plat_scratch_4k(), now_ms, &g_persist_retry, app_rt_serial_log_cb);
 }
 
+u32 role_save_trust_prefs(NodeState *node) {
+    u32 base = app_plat_rptr_store_base();
+    if (!base || !app_plat_can_bg_flash() || g_cli_prefs.erase_req) return 0u;
+    hal_wdt_feed();
+    return mc_repeater_save_prefs(node, app_plat_flash_ops(), base, app_plat_scratch_4k());
+}
+
 u32  role_force_save(u32 for_reboot)       { (void)for_reboot; return 1u; }
 #if defined(ARCH_ARM)
 u32 app_repeater_erase_legacy(const FlashOps *fl, u32 mcrs_base) {

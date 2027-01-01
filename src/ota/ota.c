@@ -209,8 +209,9 @@ static u32 ota_img_write(const OtaTargetVtable *vt, void *ctx, u32 off, const u8
 
 static u32 ota_img_read(const OtaTargetVtable *vt, void *ctx, u32 off, u8 *dst, u32 len) {
     if (!vt->read(ctx, off, dst, len)) return 0u;
-    if (g_ota_head_held) {
-        for (u32 i = off; i < sizeof(g_ota_head) && i - off < len; i++) dst[i - off] = g_ota_head[i];
+    if (g_ota_head_held && off < sizeof(g_ota_head)) {
+        u32 overlap = (u32)sizeof(g_ota_head) - off;
+        memcpy(dst, g_ota_head + off, len < overlap ? len : overlap);
     }
     return 1u;
 }
@@ -545,6 +546,44 @@ void mc_ota_prime_running_info(void *session) {
     g_running_info.session = s;
 }
 
+/* Verify the embedded target in the DROM segment independently of signing policy. */
+static u32 ota_verify_heltec_target(const OtaSession *s, u32 image_end, u32 segs) {
+    u8 h[8], buf[256 + sizeof(McrsMetaRecord) - 1u];
+    u32 off = 24u, found = 0u;
+    if (segs == 0u || segs > 16u) return OTA_ERR_BAD_IMAGE;
+    for (u32 k = 0u; k < segs; k++) {
+        if (off > image_end || image_end - off < 8u) return OTA_ERR_BAD_IMAGE;
+        if (!s->vt->read(s->ctx, off, h, sizeof(h))) return OTA_ERR_FLASH_ERROR;
+        u32 addr = mc_rd_le32(h), n = mc_rd_le32(h + 4u);
+        off += 8u;
+        if (n > image_end - off) return OTA_ERR_BAD_IMAGE;
+        /* Heltec S3 DROM is mapped at 0x3C000000, metadata aligned to 4 bytes. */
+        if (addr >= 0x3C000000u && addr < 0x3D000000u) {
+            for (u32 pos = 0u; pos < n; pos += 256u) {
+                if ((pos & 0xFFFu) == 0u) ota_feed_wdt();
+                u32 len = n - pos;
+                if (len > sizeof(buf)) len = sizeof(buf);
+                if (!s->vt->read(s->ctx, off + pos, buf, len)) return OTA_ERR_FLASH_ERROR;
+                for (u32 j = 0u; j < 256u && j + sizeof(McrsMetaRecord) <= len; j += 4u) {
+                    const u8 *m = buf + j;
+                    if (memcmp(m, "MCRS", 4u) != 0 || m[4] != (u8)MCEP_VERSION || m[7] != 0u) continue;
+                    u32 vl = m[16];
+                    if (vl == 0u || vl >= 32u || m[17u + vl] != 0u) continue;
+                    u32 printable = 1u;
+                    for (u32 v = 0u; v < vl; v++) {
+                        if (m[17u + v] < 32u || m[17u + v] > 126u) printable = 0u;
+                    }
+                    if (!printable) continue;
+                    if (m[5] != s->policy.board || m[6] != s->policy.role) return OTA_ERR_WRONG_TARGET;
+                    found = 1u;
+                }
+            }
+        }
+        off += n;
+    }
+    return found ? OTA_ERR_OK : OTA_ERR_WRONG_TARGET;
+}
+
 static u32 ota_verify_image_inner(OtaSession *s, u32 image_len) {
     if (image_len < 64u) return OTA_ERR_BAD_IMAGE;
     const OtaTargetVtable *vt = s->vt;
@@ -567,7 +606,8 @@ static u32 ota_verify_image_inner(OtaSession *s, u32 image_len) {
         if (!ota_img_read(vt, ctx, 0u, meta, 24u)) return OTA_ERR_FLASH_ERROR;
         if (meta[0] != (u8)OTA_ESP_IMAGE_MAGIC) return OTA_ERR_BAD_IMAGE;
         if (mc_rd_le16(meta + 12u) != (u16)chip_id) return OTA_ERR_BAD_IMAGE;
-        check_inner = (meta[23] == 1u) ? 1u : 0u;
+        if (meta[23] > 1u) return OTA_ERR_BAD_IMAGE;
+        check_inner = meta[23];
         inner_len = image_len - 32u;
         if (!vt->read(ctx, inner_len, meta + 32u, 32u)) return OTA_ERR_FLASH_ERROR;
     }
@@ -596,6 +636,10 @@ static u32 ota_verify_image_inner(OtaSession *s, u32 image_len) {
 
     if (check_inner && !ota_memeq(hash_a, meta + 32u, 32u)) return OTA_ERR_HASH_MISMATCH;
     if (!ota_memeq(hash_b, s->exp_sha256, 32u)) return OTA_ERR_HASH_MISMATCH;
+    if (!is_nrf && (s->policy.board == MCEP_BOARD_HELTEC_V4 ||
+                    s->policy.board == MCEP_BOARD_HELTEC_V4_R8)) {
+        return ota_verify_heltec_target(s, check_inner ? inner_len : image_len, meta[1]);
+    }
     return OTA_ERR_OK;
 }
 
@@ -651,6 +695,28 @@ void mc_ota_sync_active_policy(const ReleasePolicy *pol) {
     if (board != 0u) s->policy.board = board;
     if (role  != 0u) s->policy.role  = role;
     if (ctr > s->policy.min_counter) s->policy.min_counter = ctr;
+}
+
+static void ota_abort_session(OtaSession *s) {
+    if (!s || s->state == 2u) return;
+    s->state = 0u;
+    s->owner_id = 0u;
+    s->env_len = 0u;
+    s->env_total = 0u;
+    s->has_release = 0u;
+    s->received_cnt = 0u;
+    g_ota_head_held = 0u;
+    g_ui_ota_state = 0u;
+    g_ui_ota_done = 0u;
+    g_ui_ota_total = 0u;
+    g_ui_ota_err = 0u;
+    g_ui_ota_decision = 0u;
+    g_ota_prompt_set = 0u;
+    s->session_gen++;
+}
+
+void mc_ota_invalidate_active_trust(void) {
+    ota_abort_session((OtaSession *)g_ota_active_sess);
 }
 
 void mc_ota_set_role(void *sess, u8 role) {
@@ -807,7 +873,7 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
                 s->env_total   = (u16)total;
                 s->has_release = 0u;
             }
-            if (total == 0u || total > (u32)OTA_MAX_ENVELOPE) {
+            if (total == 0u || total > (u32)OTA_MAX_ENVELOPE || total != s->env_total) {
                 status = OTA_ERR_BAD_PARAMS;
             } else {
                 if (off == (u32)s->env_len && off + plen <= total && plen + 5u <= in_len) {
@@ -830,7 +896,9 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
                         g_ui_ota_err = status;
                         g_ui_ota_state = OTA_UI_ERROR;
                     } else {
-                        if (s->policy.roots_count != 0u) {
+                        if (tmp_m.board != s->policy.board || tmp_m.role != s->policy.role) {
+                            status = OTA_ERR_WRONG_TARGET;
+                        } else if (s->policy.roots_count != 0u) {
                             status = mc_release_verify_envelope(s->env_buf, total, &s->policy, &tmp_m);
                             if (status != OTA_ERR_OK) {
                                 g_ui_ota_err = status;
@@ -870,9 +938,41 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         }
         /* Validate all preconditions BEFORE tearing down any active session (H1) */
         if (!s->vt) { err = OTA_ERR_NO_TARGET; goto beg_err; }
-        if (in_len < 38u) { err = OTA_ERR_BAD_PARAMS; goto beg_err; }
+        if (!in || in_len < 38u) { err = OTA_ERR_BAD_PARAMS; goto beg_err; }
 
         u32 size = mc_rd_le32(in + 0u);
+        u32 chunk_size = mc_rd_le16(in + 36u);
+        if (chunk_size == 0u || chunk_size > 256u || (chunk_size & 3u) != 0u) {
+            err = OTA_ERR_BAD_PARAMS; goto beg_err;
+        }
+
+        u8 flags = (in_len >= 39u) ? in[38] : 0u;
+        if ((flags & ~(OTA_FLAG_ZLIB | OTA_FLAG_DELTA | OTA_FLAG_CRC32)) ||
+            ((flags & OTA_FLAG_DELTA) && !(flags & OTA_FLAG_ZLIB))) {
+            err = OTA_ERR_BAD_PARAMS; goto beg_err;
+        }
+        u32 expected = (flags & OTA_FLAG_DELTA) ? 79u :
+                       ((flags & OTA_FLAG_ZLIB) ? 43u : ((in_len == 38u) ? 38u : 39u));
+        if (in_len != expected) {
+            /* LoRa encrypted admin payload has a 5-byte prefix and AES zero padding. */
+            if (src != OTA_SRC_LORA || in_len != (((expected + 20u) & ~15u) - 5u)) {
+                err = OTA_ERR_BAD_PARAMS; goto beg_err;
+            }
+            for (u32 i = expected; i < in_len; i++) {
+                if (in[i] != 0u) { err = OTA_ERR_BAD_PARAMS; goto beg_err; }
+            }
+        }
+
+        u32 raw_size = (flags & OTA_FLAG_ZLIB) ? mc_rd_le32(in + 39u) : size;
+        if (!size || raw_size <= 64u) { err = OTA_ERR_BAD_PARAMS; goto beg_err; }
+        if (size > 0xFFFFF000u || raw_size > 0xFFFFF000u) { err = OTA_ERR_TOO_LARGE; goto beg_err; }
+        /* The erased-sector marker covers only sizeof(erased_bitmap)*8 sectors of the
+         * transferred stream (V-B-009): a larger stream would re-erase written chunks. */
+        if (size > (u32)sizeof(s->erased_bitmap) * 8u * 4096u) {
+            err = OTA_ERR_TOO_LARGE;
+            goto beg_err;
+        }
+
         if (g_ui_ota_decision == OTA_DECISION_REJECT) {
             g_ui_ota_decision = 0u;
             g_ota_prompt_set  = 0u;
@@ -894,42 +994,24 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
             goto beg_err;
         }
 
-        u32 chunk_size = mc_rd_le16(in + 36u);
-        if (chunk_size == 0u || (chunk_size & 3u) != 0u) { err = OTA_ERR_BAD_PARAMS; goto beg_err; }
-
-        u8 flags = (in_len >= 39u) ? in[38] : 0u;
-
-        u32 raw_size = size;
-        if (flags & OTA_FLAG_ZLIB) {
-            if (in_len < 43u) { err = OTA_ERR_BAD_PARAMS; goto beg_err; }
-            raw_size = mc_rd_le32(in + 39u);
-        }
-        if (size > 0xFFFFF000u || raw_size > 0xFFFFF000u) { err = OTA_ERR_TOO_LARGE; goto beg_err; }
-        /* The erased-sector marker covers only sizeof(erased_bitmap)*8 sectors of the
-         * transferred stream (V-B-009): a larger stream would re-erase written chunks. */
-        if (size > (u32)sizeof(s->erased_bitmap) * 8u * 4096u) {
-            err = OTA_ERR_TOO_LARGE;
-            goto beg_err;
-        }
-
-        if (s->policy.roots_count != 0u) {
-            if (!s->has_release) { err = OTA_ERR_UNSIGNED; goto beg_err; }
+        if (s->policy.roots_count != 0u && !s->has_release) { err = OTA_ERR_UNSIGNED; goto beg_err; }
+        if (s->has_release) {
+            if (s->manifest.board != s->policy.board || s->manifest.role != s->policy.role) {
+                err = OTA_ERR_WRONG_TARGET; goto beg_err;
+            }
             if (s->manifest.image_len != raw_size || !ota_memeq(s->manifest.image_sha256, in + 4u, 32u)) {
                 err = OTA_ERR_HASH_MISMATCH;
                 goto beg_err;
             }
         }
 
-        u32 cap = s->vt->capacity(s->ctx);
+        u32 cap = s->vt->capacity(s->ctx) & ~4095u;
         u32 base_offset = 0u;
         u32 base_len    = 0u;
         if (!(flags & OTA_FLAG_ZLIB)) {
-            if (size <= 64u) { err = OTA_ERR_BAD_PARAMS; goto beg_err; }
             if (size > cap)  { err = OTA_ERR_TOO_LARGE;  goto beg_err; }
         } else {
-            if (size == 0u || raw_size <= 64u) { err = OTA_ERR_BAD_PARAMS; goto beg_err; }
             if (flags & OTA_FLAG_DELTA) {
-                if (in_len < 79u) { err = OTA_ERR_BAD_PARAMS; goto beg_err; }
                 u32 blen = mc_rd_le32(in + 43u);
                 base_len = blen;
                 if (blen == 0u || !s->vt->running_capacity || blen > s->vt->running_capacity(s->ctx)) {
@@ -946,10 +1028,10 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
             u32 asize = (size + 4095u) & ~4095u;
             u32 araw  = (raw_size + 4095u) & ~4095u;
             if (asize > cap || araw > cap - asize) { err = OTA_ERR_TOO_LARGE; goto beg_err; }
-            base_offset = (cap & ~4095u) - asize;
+            base_offset = cap - asize;
         }
 
-        u32 total_chunks = mc_udiv32(size + chunk_size - 1u, chunk_size);
+        u32 total_chunks = mc_udiv32(size - 1u, chunk_size) + 1u;
         if (total_chunks == 0u || total_chunks > OTA_MAX_CHUNKS_BMP) {
             err = OTA_ERR_BAD_PARAMS;
             goto beg_err;
@@ -1134,19 +1216,7 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
     /* ---- REQ_TYPE_OTA_ABORT (0xF4) ---- */
     if (req_type == (u8)REQ_TYPE_OTA_ABORT) {
         if (out_cap == 0u) return 0u;
-        if (s->state != 2u) {
-            s->state       = 0u;
-            s->owner_id    = 0u;
-            s->env_len     = 0u;
-            s->has_release = 0u;
-            g_ui_ota_state    = 0u;
-            g_ui_ota_done     = 0u;
-            g_ui_ota_total    = 0u;
-            g_ui_ota_err      = 0u;
-            g_ui_ota_decision = 0u;
-            g_ota_prompt_set  = 0u;
-            s->session_gen++;
-        }
+        ota_abort_session(s);
         out[0] = (u8)OTA_ERR_OK;
         return 1u;
     }

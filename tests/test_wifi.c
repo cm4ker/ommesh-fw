@@ -1019,6 +1019,20 @@ static void test_wifi_apps(void) {
         mc_wapp_ota_check_code(app, (const u8 *)bad_req, (u32)strlen(bad_req)); /* #3 -> locked! */
         CHECK_EQ(rd_le32(app + WAPP_OFF_OTA_CODE), 0u, "OTA locked after 3 bad codes");
 
+        static const char *const invalid[] = {
+            "POST /update?code=123456 HTTP/1.1\r\nContent-Length: 4294967300\r\n\r\nABCD",
+            "POST /update?code=123456 HTTP/1.1\r\nContent-Length: 4x\r\n\r\nABCD",
+            "POST /update?code=123456 HTTP/1.1\r\nContent-Length: 4\r\ncontent-length: 4\r\n\r\nABCD",
+            "POST /update?code=123456 HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\nABCD",
+            "POST /update?code=123456 HTTP/1.1\r\nContent-Length: 3\r\n\r\nABCD",
+        };
+        for (u32 i = 0; i < sizeof(invalid)/sizeof(invalid[0]); i++) {
+            mc_wapp_ota_start(app, 123456u, 5000u);
+            rc = mc_wapp_ota_handle_http(app, (const u8 *)invalid[i], (u32)strlen(invalid[i]),
+                                         5100u, rsp, &rsp_len, chunk, &chunk_len);
+            CHECK(rc == -1 && chunk_len == 0u, "OTA malformed framing rejected");
+        }
+
         /* Restart with new code, stream 2 chunks (Content-Length: 10) */
         mc_wapp_ota_start(app, 123456u, 5000u);
         const char *post1 = "POST /update?code=123456 HTTP/1.0\r\nContent-Length: 10\r\n\r\nMCFW12";
@@ -2535,10 +2549,18 @@ static void test_ap_http_ota_e2e(void) {
 
     memset(img, 0, sizeof(img));
     img[0] = (u8)OTA_ESP_IMAGE_MAGIC; /* 0xE9 */
-    img[1] = 4u;                      /* segment count <= 16 */
+    img[1] = 1u;                      /* one valid DROM segment */
     img[12] = 9u; img[13] = 0u;       /* chip_id = 9 (ESP32-S3) */
     img[23] = 1u;                     /* hash_appended = 1 */
-    for (u32 i = 24u; i < sizeof(img) - 32u; i++) img[i] = (u8)((i * 37u + 11u) & 0xFFu);
+    wr_le32(img + 24u, 0x3C000020u);
+    wr_le32(img + 28u, (u32)sizeof(img) - 80u); /* payload, checksum block, hash */
+    memcpy(img + 32u, "MCRS", 4u);
+    img[36] = MCEP_VERSION; img[37] = MCEP_BOARD_HELTEC_V4; img[38] = MCEP_ROLE_REPEATER;
+    img[48] = 11u; memcpy(img + 49u, "ommesh-fw 1", 11u);
+    for (u32 i = 84u; i < sizeof(img) - 48u; i++) img[i] = (u8)((i * 37u + 11u) & 0xFFu);
+    u8 checksum = 0xEFu;
+    for (u32 i = 32u; i < sizeof(img) - 48u; i++) checksum ^= img[i];
+    img[sizeof(img) - 33u] = checksum;
     mc_sha256(img, sizeof(img) - 32u, img + sizeof(img) - 32u);
 
     u32 mcfw_len = apota_build_mcfw(mcfw, 1u, 1u, 325u, img, sizeof(img), "D325", root_prv, root_pub);
