@@ -244,16 +244,16 @@ static u32 mcep_build_features(const NodeState *node, u8 wire_board, u8 wire_rol
         caps = HW_CAP_LED | HW_CAP_WIFI;
 #elif defined(ARCH_XTENSA)
         caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_WIFI | HW_CAP_ADC_MULT;
-        if (wire_board == MCEP_BOARD_HELTEC_V4 || wire_board == MCEP_BOARD_HELTEC_V4_R8) {
-            caps |= HW_CAP_FEM_LNA;
-        }
 #else
         caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_ADC_MULT;
         if (wire_board == MCEP_BOARD_T_ECHO || wire_board == MCEP_BOARD_HELTEC_T114) {
             caps |= HW_CAP_GPS;
         }
-        if (wire_board == MCEP_BOARD_HELTEC_T096) caps |= HW_CAP_FEM_LNA;
 #endif
+        if (wire_board == MCEP_BOARD_HELTEC_V4 || wire_board == MCEP_BOARD_HELTEC_V4_R8 ||
+            wire_board == MCEP_BOARD_HELTEC_T096) {
+            caps |= HW_CAP_FEM_LNA;
+        }
     }
 
     u32 n = 0u;
@@ -261,7 +261,11 @@ static u32 mcep_build_features(const NodeState *node, u8 wire_board, u8 wire_rol
     if (caps & HW_CAP_LED)      n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_LED, 1u);
     if (caps & HW_CAP_WIFI)     n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_WIFI, 1u);
     if (caps & HW_CAP_GPS)      n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_GPS, 1u);
-    if (caps & HW_CAP_FEM_LNA)  n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_FEM_LNA, 1u);
+    if (bd ? mc_board_has_fem_lna()
+           : ((caps & HW_CAP_FEM_LNA) != 0u &&
+              (wire_board != MCEP_BOARD_HELTEC_V4 || mc_heltec_v4_has_kct8103l()))) {
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_FEM_LNA, 1u);
+    }
     if (caps & HW_CAP_ADC_MULT) n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ADC_MULT, 1u);
     n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_OTA, 1u);
     n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ROLLBACK, 1u);

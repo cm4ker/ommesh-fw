@@ -222,8 +222,16 @@ u32 mc_ui_btn_busy(const McUiState *ui) {
 u32 mc_ui_btn_event(void *u_ptr, u32 down, u32 now_ms) {
     McUiState *b = (McUiState *)u_ptr;
     if (!b) return UI_INTENT_NONE;
+    /* Clear post-release refractory timestamp once idle so u32 wraparound never blocks a press */
+    if (!b->is_down && b->clicks == 0u && b->last_up != 0u &&
+        (now_ms - b->last_up) >= UI_BTN_DEBOUNCE_MS) {
+        b->last_up = 0u;
+    }
     if (down) {
         if (!b->is_down) {
+            if (b->last_up != 0u && (now_ms - b->last_up) < UI_BTN_DEBOUNCE_MS) {
+                return UI_INTENT_NONE;
+            }
             b->is_down = 1u;
             b->down_at = now_ms;
             return UI_INTENT_NONE;
@@ -239,10 +247,14 @@ u32 mc_ui_btn_event(void *u_ptr, u32 down, u32 now_ms) {
         b->is_down = 0u;
         if (b->long_sent) {
             b->long_sent = 0u;
+            b->last_up = now_ms ? now_ms : 0xFFFFFFFFu;
+            return UI_INTENT_NONE;
+        }
+        if ((now_ms - b->down_at) < UI_BTN_DEBOUNCE_MS) {
             return UI_INTENT_NONE;
         }
         b->clicks++;
-        b->last_up = now_ms;
+        b->last_up = now_ms ? now_ms : 0xFFFFFFFFu;
         if (b->clicks >= 2u) {
             b->clicks = 0u;
             return UI_INTENT_BACK;

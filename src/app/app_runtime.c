@@ -584,7 +584,7 @@ static void app_rt_boot(void) {
     g_unix_ms = app_rt_sec_to_ms64(g_node_state.rtc_sec);
 
     app_rt_sample_telemetry(1u, 0u);
-    if (!APP_IS_REPEATER) (void)app_plat_boot_low_batt_check(g_node_state.batt_mv);
+    (void)app_plat_boot_low_batt_check(g_node_state.batt_mv);
     app_plat_display_init();
     {
         void (*sinit)(NodeState *) = (void (*)(NodeState *))mc_weak_ptr((void *)hal_sensors_init);

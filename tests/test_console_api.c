@@ -551,6 +551,7 @@ static void test_sec03_info_identity_acl(void) {
     const u8 info[] = {MCEP_OPCODE, MCEP_SUB_INFO};
     static const u8 model_v4[40] = "Heltec V4 OLED";
     static const u8 model_v43[40] = "Heltec V4.3 OLED";
+    static const u8 model_v4r8[40] = "Heltec V4 R8 OLED";
     g_fem_kind = 0u; /* GC1109 */
     n = rptr_cmd("board");
     expect_eq("rptr: board GC1109", t_resp, n, "heltec-v4");
@@ -564,6 +565,9 @@ static void test_sec03_info_identity_acl(void) {
                 t_out[6] == MCEP_BOARD_HELTEC_V4, "MCEP V4");
     n = rptr_cmd("mcep");
     expect_has("rptr: mcep GC1109", t_resp, n, "heltec-v4/repeater");
+    n = rptr_cmd("mcep features");
+    expect_cond("rptr: mcep features GC1109 omits fem_lna",
+                t_strfind((const char *)t_resp, n, "fem_lna") < 0, "no fem_lna on V4.2");
     g_fem_kind = 1u; /* KCT8103L */
     g_fem_lna_en = 0u;
     n = rptr_cmd("board");
@@ -578,6 +582,8 @@ static void test_sec03_info_identity_acl(void) {
                 t_out[6] == MCEP_BOARD_HELTEC_V4, "MCEP V4");
     n = rptr_cmd("mcep");
     expect_has("rptr: mcep KCT8103L", t_resp, n, "heltec-v4.3/repeater");
+    n = rptr_cmd("mcep features");
+    expect_has("rptr: mcep features KCT8103L has fem_lna:1", t_resp, n, "fem_lna:1");
     n = comp_cmd("mcrs");
     expect_has("comp: mcrs KCT8103L", t_resp, n, "heltec-v4.3/companion");
     t_node_c[NODE_OFF_BOARD_ID] = BOARD_T114;
@@ -593,11 +599,18 @@ static void test_sec03_info_identity_acl(void) {
     expect_eq("rptr: board V4 R8", t_resp, n, "heltec-v4-r8");
     n = comp_cmd("board");
     expect_eq("comp: board V4 R8", t_resp, n, "heltec-v4-r8");
+    n = comp_bin_cmd(query, sizeof(query));
+    expect_cond("comp: V4 R8 DEVICE_INFO", n == 85u && t_out[3] == RESP_CODE_DEVICE_INFO &&
+                memcmp(t_out + 23u, model_v4r8, 40u) == 0, (const char *)model_v4r8);
     n = rptr_cmd("mcep");
     expect_has("rptr: mcep V4 R8 board slug", t_resp, n, "heltec-v4-r8/repeater");
+    n = rptr_cmd("mcep features");
+    expect_has("rptr: mcep features V4 R8 has fem_lna:1", t_resp, n, "fem_lna:1");
     t_node_r[NODE_OFF_BOARD_ID] = BOARD_T096;
     n = rptr_cmd("board");
     expect_eq("rptr: board other target with KCT8103L test flag", t_resp, n, "t096");
+    n = rptr_cmd("mcep features");
+    expect_has("rptr: mcep features T096 has fem_lna:1", t_resp, n, "fem_lna:1");
     t_node_r[NODE_OFF_BOARD_ID] = saved_id_r;
     t_node_c[NODE_OFF_BOARD_ID] = saved_id_c;
     g_fem_kind = saved_fem;

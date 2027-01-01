@@ -1094,17 +1094,11 @@ void app_plat_fwstore_mount(void) {
 }
 
 u32 app_plat_migrate_upstream_key(u8 *pub32, u8 *prv64) {
-#if defined(ARCH_XTENSA)
-    if (g_esp_sim_flash_ptr == 0u) {
-#if defined(TARGET_BOARD_M5STACK_E22)
-        return mc_lfs_read_upstream_key((const u8 *)(uintptr_t)0x3F400020u, 1024u, pub32, prv64);
-#else
-        return mc_lfs_read_upstream_key((const u8 *)(uintptr_t)0x3C000020u, 1024u, pub32, prv64);
-#endif
-    }
-#else
-    (void)pub32; (void)prv64;
-#endif
+    /* Upstream ESP32/ESP32-S3/ESP32-C6 firmware stores keys in a non-MMU-mapped
+     * SPIFFS partition (not memory-mapped LittleFS v1 like nRF52840); 0x3C000020 /
+     * 0x3F400020 is our own .flash.rodata (g_esp_app_desc), so never scan it. */
+    (void)pub32;
+    (void)prv64;
     return 0u;
 }
 
@@ -1545,7 +1539,13 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
         if (rst_clk) rst_clk();
         else hal_cpu_set_xtal40();
     }
-    if (slept > 0u) mc_powersave_record(slept, hal_millis());
+    u32 wake_ms = hal_millis();
+    /* On USB-Serial/JTAG hot-plug wake (BUS_RESET/SOF during 10 MHz sleep), hold
+     * APB at >= 40 MHz across enumeration before allowing idle sleep again. */
+    if (!usb_act && hal_usb_host_active()) {
+        mc_powersave_note_activity(wake_ms, 3000u);
+    }
+    if (slept > 0u) mc_powersave_record(slept, wake_ms);
 #endif
 }
 
@@ -1677,7 +1677,7 @@ i32 app_poll_button(McUiState *ui, u32 now_ms) {
     u32 ev       = mc_ui_btn_event(ui, down, now_ms);
     if (ev != 0u) return (i32)ev;
 
-    if (down && !was_down && ui->mode != UI_MODE_OFF && !mc_ui_is_screen_lit(ui, now_ms)) {
+    if (ui->is_down && !was_down && ui->mode != UI_MODE_OFF && !mc_ui_is_screen_lit(ui, now_ms)) {
         ui->waking     = 1u;
         ui->manual_off = 0u;
         mc_ui_wake_to_home(ui, now_ms);

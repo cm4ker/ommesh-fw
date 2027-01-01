@@ -1328,6 +1328,15 @@ void role_init_defaults(NodeState *n) {
     g_rptr_wifi_en       = 1u;
     g_rptr_ble_en        = 1u;
 
+    /* Keep Companion GPS custom var, UI status, and periodic-GPS hardware config
+     * synchronized on a fresh boot before MCRS/MCUI storage is loaded. */
+    u8 gps_def = (g_board_desc.hw_caps & HW_CAP_GPS) ? 1u : 0u;
+    g_comp_gps_en         = gps_def;
+    g_ui_gps_valid        = gps_def ? 0u : 0xFFu;
+    g_ui_gps_sats         = 0u;
+    g_gps_cli_cfg.enabled = gps_def;
+    g_gps_cli_cfg.hw_on   = gps_def;
+
     const char *def_name = (n->board_id == BOARD_T096) ? "ommesh-T096"
                          : (MC_HAS_WIFI && g_board_desc.name_ptr) ? g_board_desc.name_ptr
                          : "MeshCore-Comp";

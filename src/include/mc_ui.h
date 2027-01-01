@@ -9,6 +9,7 @@
 
 /* UI constants not in mc_consts.h */
 #define UI_DEFAULT_TIMEOUT_MS   15000u
+#define UI_BTN_DEBOUNCE_MS      25u
 
 /* Compile-time single-surface specialization for concrete board firmware builds.
  * Generic builds (QEMU test suites, ui_preview) leave UI_FIXED_MODE undefined

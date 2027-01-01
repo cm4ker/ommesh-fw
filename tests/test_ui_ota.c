@@ -95,6 +95,36 @@ int test_main(void) {
 
     mc_ui_btn_event(t_ui, 1, 1000);
     CHECK_EQ(mc_ui_btn_event(t_ui, 1, 2005), 3, "btn_hold_act");
+    /* Release long press + noisy break-bounce must not fabricate a click */
+    CHECK_EQ(mc_ui_btn_event(t_ui, 0, 2100), 0, "btn_hold_rel");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 1, 2104), 0, "btn_hold_bounce_dn");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 0, 2108), 0, "btn_hold_bounce_up");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 0, 2500), 0, "btn_hold_bounce_none");
+
+    /* Mechanical bounce filtering (B13): short glitch < 25ms ignored */
+    CHECK_EQ(mc_ui_btn_event(t_ui, 1, 3000), 0, "btn_glitch_dn");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 0, 3010), 0, "btn_glitch_up");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 0, 3400), 0, "btn_glitch_none");
+
+    /* Make-bounce + break-bounce on single click must emit NEXT (not BACK) */
+    CHECK_EQ(mc_ui_btn_event(t_ui, 1, 4000), 0, "btn_make_b1");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 0, 4003), 0, "btn_make_b2");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 1, 4006), 0, "btn_make_settle");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 0, 4080), 0, "btn_rel");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 1, 4084), 0, "btn_brk_b1");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 0, 4088), 0, "btn_brk_b2");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 1, 4094), 0, "btn_brk_b3");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 0, 4098), 0, "btn_brk_b4");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 0, 4400), 1, "btn_noisy_click_is_next");
+
+    /* Real double-click (>=25ms each, >=25ms gap) emits BACK; trailing bounce ignored */
+    CHECK_EQ(mc_ui_btn_event(t_ui, 1, 5000), 0, "btn_dc1_dn");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 0, 5060), 0, "btn_dc1_up");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 1, 5140), 0, "btn_dc2_dn");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 0, 5200), 2, "btn_dc2_back");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 1, 5205), 0, "btn_dc_trail_dn");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 0, 5210), 0, "btn_dc_trail_up");
+    CHECK_EQ(mc_ui_btn_event(t_ui, 0, 5600), 0, "btn_dc_trail_none");
 
     ui_set_mode(t_ui, 1); /* MANUAL lit */
     ui_set_page(t_ui, 0);

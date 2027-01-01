@@ -8,6 +8,7 @@
  *   - #3610/#3617: get/set fractional tz.offset
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_board.h"
 
 #if !defined(ROLE_REPEATER)
 extern i32 g_comp_tz_sec    __attribute__((weak));
@@ -80,6 +81,20 @@ static void put_milli(u8 *out, u32 cap, u32 *pos, u32 val_x1000) {
     mc_buf_putc(out, cap, pos, (u8)('0' + d0));
     mc_buf_putc(out, cap, pos, (u8)('0' + d1));
     mc_buf_putc(out, cap, pos, (u8)('0' + d2));
+}
+
+static u32 default_adc_mult_x1000(void) {
+    const McBoardDesc *bd = mc_board_desc();
+    if (!bd || (bd->hw_caps & HW_CAP_ADC_MULT) == 0u || bd->batt_scale == 0u) return 0u;
+#if defined(ARCH_ARM)
+    /* ARM g_board_desc.batt_scale stores mV/LSB * 1000; convert to divider ratio * 1000
+     * to match `set adc.multiplier` units (V_fs = (6 - gain) * 600 mV, 12-bit SAADC). */
+    u32 gain = (bd->batt_gain <= 5u) ? (u32)bd->batt_gain : 0u;
+    u32 vfs  = (6u - gain) * 600u;
+    return mc_udiv32((u32)bd->batt_scale * 4096u + (vfs >> 1), vfs);
+#else
+    return (u32)bd->batt_scale;
+#endif
 }
 
 static bool parse_tz_q(const u8 *s, u32 len, i32 *out_q) {
@@ -269,8 +284,10 @@ u32 mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
 
     /* 8. get/set adc.multiplier (#3785) */
     if (mc_str_eq(cmd, cmd_len, "get adc.multiplier")) {
+        u32 v = node->adc_mult_x1000 & (u32)~MC_ADC_SCALE_LSB;
+        if (v == 0u) v = default_adc_mult_x1000();
         mc_buf_puts(resp, resp_cap, &pos, "> ");
-        put_milli(resp, resp_cap, &pos, node->adc_mult_x1000 & (u32)~MC_ADC_SCALE_LSB);
+        put_milli(resp, resp_cap, &pos, v);
         return pos;
     }
 #if defined(ARCH_ARM)

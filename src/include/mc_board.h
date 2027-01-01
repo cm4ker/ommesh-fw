@@ -144,6 +144,9 @@ static inline const char *mc_board_model(u8 board_id, const char *fallback) {
     if (board_id == BOARD_HELTEC_V4) {
         return mc_heltec_v4_has_kct8103l() ? "Heltec V4.3 OLED" : "Heltec V4 OLED";
     }
+    if (board_id == BOARD_HELTEC_V4_R8) {
+        return "Heltec V4 R8 OLED";
+    }
 #else
     (void)board_id;
 #endif
@@ -160,6 +163,15 @@ static inline const char *mc_board_desc_model(const McBoardDesc *bd, bool compan
 static inline u32 mc_board_has_cap(u32 cap) {
     const McBoardDesc *bd = mc_board_desc();
     return (bd && (bd->hw_caps & cap) != 0u) ? 1u : 0u;
+}
+
+/* Switchable RX LNA capability: V4.2 (GC1109) lacks controllable LNA bypass,
+ * while V4.3 (KCT8103L), V4 R8 (always KCT8103L), and T096 support it. */
+static inline bool mc_board_has_fem_lna(void) {
+    const McBoardDesc *bd = mc_board_desc();
+    if (!bd || (bd->hw_caps & HW_CAP_FEM_LNA) == 0u) return false;
+    if (bd->board_id == BOARD_HELTEC_V4) return mc_heltec_v4_has_kct8103l();
+    return true;
 }
 
 static inline u32 mc_board_is_epd(void) {
