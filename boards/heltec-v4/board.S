@@ -56,7 +56,7 @@ g_board_desc:
     .byte 35                        /* +27 led_pin (GPIO35, active HIGH) */
     .byte 0                         /* +28 btn_pin (GPIO0, PRG) */
     .byte BDESC_PIN_NONE            /* +29 touch_pin */
-    .byte 4                         /* +30 piezo_a_pin: GPIO4 */
+    .byte 4                         /* +30 piezo_a_pin: J3-15 GPIO4 (opt-in Companion alert; shares V4 exp-I2C SCL, unused by I2C0) */
     .byte 6                         /* +31 piezo_b_pin: GPIO6 */
     .byte 47                        /* +32 ext_led_pin: GPIO47 */
     .byte 7                         /* +33 alert_outputs */

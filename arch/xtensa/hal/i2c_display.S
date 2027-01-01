@@ -53,9 +53,9 @@
 .equ I2C_SCL_ST_TO_OFF,         0x78
 .equ I2C_SCL_MAIN_ST_TO_OFF,    0x7C
 
-/* ESP32-S3 I2C_CTR_REG: ARBITRATION_EN(9) | CLK_EN(8) | MS_MODE(4) | RX_FULL_ACK_LEVEL(3)
- * with SDA_FORCE_OUT(0)=0 (open-drain), SCL_FORCE_OUT(1)=0 (open-drain). */
-.equ I2C_CTR_MASTER_VAL,        0x0318
+/* ESP32-S3 I2C_CTR_REG: ARBITRATION_EN(9) | CLK_EN(8) | MS_MODE(4) | RX_FULL_ACK_LEVEL(3) |
+ * SCL_FORCE_OUT(1)=1 (open-drain) | SDA_FORCE_OUT(0)=1 (open-drain). */
+.equ I2C_CTR_MASTER_VAL,        0x031B
 /* ESP32-S3 I2C_COMD opcodes (bits 13:11): WRITE=1, STOP=2, READ=3, END=4, RSTART=6 */
 .equ I2C_CMD_RSTART,            (6 << 11)
 .equ I2C_CMD_WRITE_ACK,         ((1 << 11) | (1 << 8))
@@ -70,7 +70,7 @@
 .equ SIG_I2C0_SCL,              89
 .equ SIG_I2C0_SDA,              90
 
-.equ SSD1306_I2C_ADDR_W,        0x78    /* 0x3C << 1 */
+.equ SSD1306_I2C_ADDR_W_DEF,    0x78    /* fallback 0x3C << 1 if BDESC_DISP_I2C_ADDR == 0 */
 
 
     .section .rodata
@@ -661,8 +661,15 @@ hal_display_init:
     /* Reset & configure I2C0 master @ 400 kHz from 40 MHz XTAL */
     call8   hal_i2c0_hw_reset
 
+    /* Resolve SSD1306 8-bit write address from g_board_desc[BDESC_DISP_I2C_ADDR] << 1 */
+    movi    a4, g_board_desc
+    l8ui    a6, a4, BDESC_DISP_I2C_ADDR
+    slli    a6, a6, 1
+    bnez    a6, 1f
+    movi    a6, SSD1306_I2C_ADDR_W_DEF
+1:
     /* Send SSD1306 init sequence with display OFF (24 bytes, ctrl=0x00), retry once if settling */
-    movi    a10, SSD1306_I2C_ADDR_W
+    mov     a10, a6
     movi    a11, 0x00               /* Co=0, D/C#=0 (command stream) */
     movi    a12, .Lssd1306_init_seq
     movi    a13, SSD1306_INIT_LEN
@@ -670,7 +677,7 @@ hal_display_init:
     bnez    a10, .Lssd_init_ok
     movi    a10, 15
     call8   hal_delay_ms
-    movi    a10, SSD1306_I2C_ADDR_W
+    mov     a10, a6
     movi    a11, 0x00
     movi    a12, .Lssd1306_init_seq
     movi    a13, SSD1306_INIT_LEN
@@ -679,7 +686,7 @@ hal_display_init:
 
 .Lssd_init_ok:
     /* FIX #20: Set full 128x64 GDDRAM window & zero all 1024 bytes while display is OFF */
-    movi    a10, SSD1306_I2C_ADDR_W
+    mov     a10, a6
     movi    a11, 0x00
     movi    a12, .Lssd1306_full_win
     movi    a13, 6
@@ -688,7 +695,7 @@ hal_display_init:
 
     movi    a5, 64                  /* 64 * 16 = 1024 bytes */
 .Lssd_clr_ram:
-    movi    a10, SSD1306_I2C_ADDR_W
+    mov     a10, a6
     movi    a11, 0x40               /* Co=0, D/C#=1 (GDDRAM data) */
     movi    a12, .Lssd1306_zero16
     movi    a13, 16
@@ -936,8 +943,15 @@ hal_display_blit_1bit:
 4:
     mov     a3, a8
 
+    /* Resolve SSD1306 8-bit write address from g_board_desc[BDESC_DISP_I2C_ADDR] << 1 */
+    movi    a4, g_board_desc
+    l8ui    a5, a4, BDESC_DISP_I2C_ADDR
+    slli    a5, a5, 1
+    bnez    a5, 5f
+    movi    a5, SSD1306_I2C_ADDR_W_DEF
+5:
     /* Set full window & stream 64 x 16B */
-    movi    a10, SSD1306_I2C_ADDR_W
+    mov     a10, a5
     movi    a11, 0x00
     movi    a12, .Lssd1306_full_win
     movi    a13, 6
@@ -947,7 +961,7 @@ hal_display_blit_1bit:
     mov     a6, a2                  /* cur ptr */
     movi    a7, 64                  /* 64 blocks of 16 bytes = 1024 bytes */
 .Ldb_oled_lp:
-    movi    a10, SSD1306_I2C_ADDR_W
+    mov     a10, a5
     movi    a11, 0x40
     mov     a12, a6
     movi    a13, 16
@@ -975,7 +989,7 @@ hal_display_blit_1bit:
     l32i    a7, a6, 0
     movi    a8, 2
     beq     a7, a8, .Loled_commit
-    movi    a10, SSD1306_I2C_ADDR_W
+    mov     a10, a5
     movi    a11, 0x00
     movi    a12, .Lssd1306_disp_on
     movi    a13, 1
@@ -1373,8 +1387,11 @@ hal_display_off:
 #endif
 #if XTS_DISP_HAS_OLED
     /* SSD1306 Display OFF (0xAE = first byte of .Lssd1306_init_seq) */
-    movi    a10, SSD1306_I2C_ADDR_W
-    movi    a11, 0x00
+    l8ui    a10, a4, BDESC_DISP_I2C_ADDR
+    slli    a10, a10, 1
+    bnez    a10, 2f
+    movi    a10, SSD1306_I2C_ADDR_W_DEF
+2:  movi    a11, 0x00
     movi    a12, .Lssd1306_init_seq
     movi    a13, 1
     call8   i2c0_send_block

@@ -1,8 +1,10 @@
 /* ============================================================================
  * MeshCore Pure Xtensa LX7 Assembly — ESP32-S3 Watchdogs, SYSTIMER & Reboot
  * Registers (ESP32-S3 TRM):
- *   RTC_CNTL  = 0x60008000 (OPTIONS0 +0x00, WDTCONFIG0 +0x98, WDTFEED +0xA8,
- *                           WDTWPROTECT +0xB0, SWD_CONF +0xB4, SWD_WPROT +0xB8)
+ *   RTC_CNTL  = 0x60008000 (OPTIONS0 +0x00, WDTCONFIG0 +0x98, WDTFEED +0xAC,
+ *                           WDTWPROTECT +0xB0, SWD_CONF +0xB4, SWD_WPROT +0xB8,
+ *                           PAD_HOLD +0xD8, BROWN_OUT +0xE8)
+ *   RTC_IO    = 0x60008400 (PAD0..21 +0x84..+0xD8, EXT_WAKEUP0 +0xDC)
  *   TIMG0 WDT = 0x6001F048 (WDTWPROTECT 0x6001F064)
  *   TIMG1 WDT = 0x60020048 (WDTWPROTECT 0x60020064)
  *   SYSTIMER  = 0x60023000 (CONF +0x00, UNIT0_OP +0x04, VAL_HI +0x40, VAL_LO +0x44)
@@ -41,9 +43,23 @@
 .equ RTC_CNTL_CLK_CONF_OFF,     0x74
 .equ RTC_CNTL_DIG_PWC_OFF,      0x90
 .equ RTC_CNTL_DIG_ISO_OFF,      0x94
+.equ RTC_CNTL_PAD_HOLD_OFF,     0xD8
+.equ RTC_CNTL_BROWN_OUT_OFF,    0xE8
 .equ RTC_CNTL_WAKEUP_CAUSE_OFF, 0x130
 .equ RTC_CNTL_DATE_OFF,         0x1FC
+.equ RTC_IO_PAD_BASE_CLK,       0x60008484
+.equ RTC_IO_EXT_WAKEUP0_REG,    0x600084DC
 .equ LOW_BATT_RTC_MAGIC,        0x4C424154
+.equ ROM_I2C_WRITE_MASK_CLK,    0x40005D6C
+.equ I2C_BOD_BLOCK,             0x61
+.equ I2C_BOD_HOSTID,            1
+.equ I2C_BOD_THRESH_REG,        5
+.equ I2C_BOD_THRESH_LVL7,       7           /* ~2.44 V (ESP-IDF LVL7 default) */
+/* RTC_CNTL_BROWN_OUT_REG: RST_SEL(27)=1(chip) | RST_ENA(26)=1 | RST_WAIT[25:16]=0x3FF |
+ * PD_RF_ENA(15)=1 | CLOSE_FLASH_ENA(14)=1 | INT_WAIT[13:4]=2, ANA_RST_EN(28)=0. */
+.equ RTC_BOD_CFG_BASE,          0x0FFFC020
+.equ RTC_BOD_CNT_CLR_BIT,       0x20000000  /* bit 29 */
+.equ RTC_BOD_ENA_BIT,           0x40000000  /* bit 30 */
 .equ EXTMEM_BASE_CLK,           0x600C4000
 .equ SYSCON_CLKGATE_FORCE_ON,   0x600260A8
 .equ SPI0_CLK_GATE_REG,         0x600030E8
@@ -68,9 +84,14 @@
 
 .equ USB_JTAG_BASE_CLK,         0x60038000
 .equ USB_JTAG_EP1_CONF_CLK,     0x04
+.equ USB_JTAG_INT_RAW_OFF,      0x08
 .equ USB_JTAG_INT_ENA_OFF,      0x10
 .equ USB_JTAG_INT_CLR_OFF,      0x14
+.equ USB_JTAG_WAKE_CONN_MASK,   ((1 << 9) | (1 << 2))
+.equ USB_JTAG_WAKE_PLUG_MASK,   ((1 << 9) | (1 << 2) | (1 << 1))
+.equ USB_JTAG_PLUG_EV_MASK,     ((1 << 9) | (1 << 1))
 
+#include "meshcore_consts.inc"
 #include "board_desc_consts.inc"
 #include "s3_irq_consts.inc"
 
@@ -78,6 +99,8 @@
     .weak g_s3_ble_running
     .weak mc_wifi_rt_is_awake
     .weak g_board_desc
+    .weak g_ps_state
+    .weak hal_gpio_set_output
 
     .bss
     .align 4
@@ -102,14 +125,14 @@ g_s3_boost_hw_snap:.space 4
 hal_wdt_disable:
     entry   sp, 16
 
-    /* 1. Disable RTC WDT (0x60008098 / 0x600080A8, protect 0x600080B0) */
+    /* 1. Disable RTC WDT (0x60008098 / 0x600080AC, protect 0x600080B0) */
     movi    a4, RTC_CNTL_BASE
     movi    a5, RTC_WDT_UNLOCK
     movi    a6, 0
     s32i    a5, a4, 0xB0            /* unlock RTC WDT */
     memw
     s32i    a6, a4, 0x98            /* WDTCONFIG0 = 0 */
-    s32i    a6, a4, 0xA8            /* clear WDTFEED / stage config */
+    s32i    a6, a4, 0xAC            /* WDTFEED = 0 */
     memw
     s32i    a6, a4, 0xB0            /* relock RTC WDT */
 
@@ -754,6 +777,32 @@ hal_cpu_power_init:
     l32i    a4, a4, 0
     bnez    a4, .Lcpup_done
 1:
+    /* Configure ESP32-S3 digital Brownout Detector (matches ESP-IDF brownout_hal_config):
+     * disable raw ANA_RST_EN(28), set INT_WAIT=2, CLOSE_FLASH_ENA(14), PD_RF_ENA(15),
+     * RST_WAIT=0x3FF, RST_ENA(26), RST_SEL(27)=1, pulse CNT_CLR(29), program I2C_BOD
+     * threshold LVL7 (~2.44V), then enable BOD ENA(30)=1. */
+    movi    a4, RTC_CNTL_BASE
+    movi    a5, (RTC_BOD_CFG_BASE | RTC_BOD_CNT_CLR_BIT)
+    s32i    a5, a4, RTC_CNTL_BROWN_OUT_OFF
+    memw
+    movi    a5, RTC_BOD_CFG_BASE
+    s32i    a5, a4, RTC_CNTL_BROWN_OUT_OFF
+    memw
+    movi    a10, I2C_BOD_BLOCK
+    movi    a11, I2C_BOD_HOSTID
+    movi    a12, I2C_BOD_THRESH_REG
+    movi    a13, 2                  /* MSB */
+    movi    a14, 0                  /* LSB */
+    movi    a15, I2C_BOD_THRESH_LVL7
+    movi    a8, ROM_I2C_WRITE_MASK_CLK
+    callx8  a8
+    movi    a4, RTC_CNTL_BASE
+    movi    a5, (1 << 9)            /* clear any stale BROWN_OUT_INT_RAW */
+    s32i    a5, a4, 0x4C
+    movi    a5, (RTC_BOD_CFG_BASE | RTC_BOD_ENA_BIT)
+    s32i    a5, a4, RTC_CNTL_BROWN_OUT_OFF
+    memw
+
     movi    a4, SYSTEM_BASE_CLK
     l32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
     /* Clear CPUPERIOD_SEL[1:0]=0 (80MHz) & CPU_WAITI_DELAY_NUM[7:4]=0;
@@ -1066,8 +1115,26 @@ hal_idle_sleep_ms:
     j       .Lism_chk_dio
 .Lism_chk_usb:
     movi    a8, USB_JTAG_BASE_CLK
-    l32i    a8, a8, USB_JTAG_EP1_CONF_CLK
-    bbsi    a8, 2, .Lism_zero
+    l32i    a9, a8, USB_JTAG_EP1_CONF_CLK
+    bbsi    a9, 2, .Lism_zero
+    /* If USB host was not yet active, bail immediately if BUS_RESET already latched */
+    movi    a9, g_ps_state
+    beqz    a9, .Lism_chk_dio
+    l8ui    a10, a9, PS_OFF_USB_ACTIVE
+    bnez    a10, .Lism_chk_dio
+    l32i    a10, a8, USB_JTAG_INT_RAW_OFF
+    bbci    a10, 9, .Lism_chk_dio
+    movi    a10, (1 << 9)
+    s32i    a10, a8, USB_JTAG_INT_CLR_OFF
+    memw
+    call8   hal_millis
+    bnez    a10, 11f
+    movi    a10, 1
+11: movi    a9, g_ps_state
+    s32i    a10, a9, PS_OFF_LAST_SOF_MS
+    movi    a10, 1
+    s8i     a10, a9, PS_OFF_USB_ACTIVE
+    j       .Lism_zero
 
 .Lism_chk_dio:
     movi    a7, GPIO_BASE_CLK
@@ -1165,9 +1232,19 @@ hal_idle_sleep_ms:
     movi    a8, INTR_CORE0_USB_DEVICE_MAP
     movi    a9, S3_WAKE_CPU_IRQ
     s32i    a9, a8, 0
+    /* When unplugged (usb_active == 0), also arm BUS_RESET_INT(9) | SOF_INT(1) so
+     * hot-plugging USB wakes immediately from 10 MHz idle sleep. When connected,
+     * omit SOF_INT to avoid 1 kHz wakeups during 250 ms idle sleep. */
+    movi    a9, USB_JTAG_WAKE_PLUG_MASK
+    movi    a8, g_ps_state
+    beqz    a8, 45f
+    l8ui    a8, a8, PS_OFF_USB_ACTIVE
+    beqz    a8, 45f
+    movi    a9, USB_JTAG_WAKE_CONN_MASK
+45: s32i    a9, sp, 8               /* remember armed USB wake mask */
     movi    a8, USB_JTAG_BASE_CLK
-    movi    a9, (1 << 2)            /* SERIAL_OUT_RECV_PKT_INT */
     s32i    a9, a8, USB_JTAG_INT_CLR_OFF
+    memw
     s32i    a9, a8, USB_JTAG_INT_ENA_OFF
     memw
 .Lism_arm_ser_done:
@@ -1201,8 +1278,12 @@ hal_idle_sleep_ms:
     j       .Lism_do_waiti
 .Lism_race_usb:
     movi    a8, USB_JTAG_BASE_CLK
-    l32i    a8, a8, USB_JTAG_EP1_CONF_CLK
-    bbsi    a8, 2, .Lism_cleanup
+    l32i    a9, a8, USB_JTAG_EP1_CONF_CLK
+    bbsi    a9, 2, .Lism_cleanup
+    l32i    a9, a8, USB_JTAG_INT_RAW_OFF
+    l32i    a10, sp, 8
+    and     a9, a9, a10
+    bnez    a9, .Lism_cleanup
 
 .Lism_do_waiti:
     mov     a10, a7
@@ -1236,10 +1317,26 @@ hal_idle_sleep_ms:
     j       .Lism_clr_gpio
 .Lism_clr_usb:
     movi    a8, USB_JTAG_BASE_CLK
+    l32i    a10, a8, USB_JTAG_INT_RAW_OFF
     movi    a9, 0
     s32i    a9, a8, USB_JTAG_INT_ENA_OFF
-    movi    a9, (1 << 2)
+    movi    a9, USB_JTAG_WAKE_PLUG_MASK
     s32i    a9, a8, USB_JTAG_INT_CLR_OFF
+    memw
+    /* If BUS_RESET(9) or armed SOF(1) fired, mark USB active so caller stays at >= 40 MHz APB */
+    l32i    a9, sp, 8
+    and     a10, a10, a9
+    movi    a9, USB_JTAG_PLUG_EV_MASK
+    and     a10, a10, a9
+    beqz    a10, .Lism_clr_gpio
+    call8   hal_millis
+    bnez    a10, 55f
+    movi    a10, 1
+55: movi    a8, g_ps_state
+    beqz    a8, .Lism_clr_gpio
+    s32i    a10, a8, PS_OFF_LAST_SOF_MS
+    movi    a9, 1
+    s8i     a9, a8, PS_OFF_USB_ACTIVE
 
 .Lism_clr_gpio:
     movi    a7, GPIO_BASE_CLK
@@ -1274,6 +1371,98 @@ hal_idle_sleep_ms:
     movi    a2, 0
     retw.n
     .size hal_idle_sleep_ms, .-hal_idle_sleep_ms
+
+/* ----------------------------------------------------------------------------
+ * Internal helper: _s3_sleep_latch_holds(void)
+ *   Drives SX1262 NSS HIGH (except Heltec Paper where VEXT cuts radio power)
+ *   and FEM PWR/CSD/CTX LOW, ensures digital output drivers are enabled, then
+ *   latches their RTC pad holds (pins 0..21) in RTC_CNTL_PAD_HOLD_REG (0x600080D8)
+ *   so DG_WRAP power-down cannot float/glitch SX1262 or FEM LDO.
+ * ---------------------------------------------------------------------------- */
+    .section .text._s3_sleep_latch_holds, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_sleep_latch_holds, @function
+_s3_sleep_latch_holds:
+    entry   sp, 32
+    movi    a4, g_board_desc
+    beqz    a4, .Lslh_done
+    movi    a5, 0                   /* RTC_CNTL_PAD_HOLD_REG mask (bits 0..21) */
+    movi    a6, hal_gpio_set_output /* weak symbol (NULL in minimal QEMU tests) */
+
+    /* 1. SX1262 NSS -> output HIGH + latch hold (skip Heltec Paper: VEXT cuts radio) */
+    l8ui    a8, a4, BDESC_BOARD_ID
+    movi    a9, BOARD_HELTEC_PAPER
+    beq     a8, a9, .Lslh_fem
+    l8ui    a7, a4, BDESC_RADIO_NSS
+    movi    a8, 22
+    bgeu    a7, a8, .Lslh_fem
+    mov     a10, a7
+    movi    a11, 1
+    call8   hal_gpio_write
+    beqz    a6, 1f
+    mov     a10, a7
+    callx8  a6
+1:  movi    a8, 1
+    ssl     a7
+    sll     a8, a8
+    or      a5, a5, a8
+
+.Lslh_fem:
+    /* 2. FEM PWR -> output LOW + latch hold (if pin <= 21) */
+    l8ui    a7, a4, BDESC_FEM_PWR
+    movi    a8, 22
+    bgeu    a7, a8, 2f
+    mov     a10, a7
+    movi    a11, 0
+    call8   hal_gpio_write
+    beqz    a6, 12f
+    mov     a10, a7
+    callx8  a6
+12: movi    a8, 1
+    ssl     a7
+    sll     a8, a8
+    or      a5, a5, a8
+2:
+    /* 3. FEM CSD -> output LOW + latch hold (if pin <= 21) */
+    l8ui    a7, a4, BDESC_FEM_CSD
+    movi    a8, 22
+    bgeu    a7, a8, 3f
+    mov     a10, a7
+    movi    a11, 0
+    call8   hal_gpio_write
+    beqz    a6, 13f
+    mov     a10, a7
+    callx8  a6
+13: movi    a8, 1
+    ssl     a7
+    sll     a8, a8
+    or      a5, a5, a8
+3:
+    /* 4. FEM CTX -> output LOW + latch hold (if pin <= 21) */
+    l8ui    a7, a4, BDESC_FEM_CTX
+    movi    a8, 22
+    bgeu    a7, a8, 4f
+    mov     a10, a7
+    movi    a11, 0
+    call8   hal_gpio_write
+    beqz    a6, 14f
+    mov     a10, a7
+    callx8  a6
+14: movi    a8, 1
+    ssl     a7
+    sll     a8, a8
+    or      a5, a5, a8
+4:
+    beqz    a5, .Lslh_done
+    movi    a4, RTC_CNTL_BASE
+    l32i    a8, a4, RTC_CNTL_PAD_HOLD_OFF
+    or      a8, a8, a5
+    s32i    a8, a4, RTC_CNTL_PAD_HOLD_OFF
+    memw
+.Lslh_done:
+    retw.n
+    .size _s3_sleep_latch_holds, .-_s3_sleep_latch_holds
 
 /* ----------------------------------------------------------------------------
  * void hal_power_off(void)
@@ -1366,11 +1555,12 @@ hal_power_off:
     call8   hal_delay_ms
 
 .Lxpo_sleep:
-    /* 3. Switch CPU to 40 MHz XTAL before RTC sleep FSM transition */
+    /* 3. Switch CPU to 40 MHz XTAL and latch RTC pad holds (NSS HIGH, FEM LOW) */
     movi    a4, g_s3_boost_depth
     movi    a6, 0
     s32i    a6, a4, 0
     call8   hal_cpu_set_xtal40
+    call8   _s3_sleep_latch_holds
 
     /* 4. Configure EXT0 wake on BTN (RTC_GPIO0..21) LOW level */
     movi    a8, 22
@@ -1385,7 +1575,7 @@ hal_power_off:
     memw
 
     /* RTC_IO_TOUCH_PAD[btn_pin] (0x60008484 + 4*pin): MUX_SEL(19)|FUN_IE(13)|RUE(27), RDE(28)=0 */
-    movi    a4, 0x60008484
+    movi    a4, RTC_IO_PAD_BASE_CLK
     addx4   a4, a5, a4
     l32i    a7, a4, 0
     movi    a8, ~(1 << 28)
@@ -1394,8 +1584,8 @@ hal_power_off:
     or      a7, a7, a8
     s32i    a7, a4, 0
 
-    /* RTC_IO_EXT_WAKEUP0_REG (0x600084BC): EXT_WAKEUP0_SEL[31:27] = btn_pin */
-    movi    a4, 0x600084BC
+    /* RTC_IO_EXT_WAKEUP0_REG (0x600084DC): EXT_WAKEUP0_SEL[31:27] = btn_pin */
+    movi    a4, RTC_IO_EXT_WAKEUP0_REG
     slli    a7, a5, 27
     s32i    a7, a4, 0
 
@@ -1596,11 +1786,12 @@ hal_deep_sleep_sec:
     call8   hal_delay_ms
 
 .Lxds_sleep:
-    /* 3. Switch CPU to 40 MHz XTAL */
+    /* 3. Switch CPU to 40 MHz XTAL and latch RTC pad holds (NSS HIGH, FEM LOW) */
     movi    a4, g_s3_boost_depth
     movi    a6, 0
     s32i    a6, a4, 0
     call8   hal_cpu_set_xtal40
+    call8   _s3_sleep_latch_holds
 
     /* 4. Configure EXT0 wake on BTN (RTC_GPIO0..21) LOW + TIMER wake (bit 18) */
     movi    a6, (1 << 18)           /* RTC_TIMER_TRIG_EN */
@@ -1614,7 +1805,7 @@ hal_deep_sleep_sec:
     s32i    a9, a4, 0x104
     memw
 
-    movi    a4, 0x60008484
+    movi    a4, RTC_IO_PAD_BASE_CLK
     addx4   a4, a5, a4
     l32i    a9, a4, 0
     movi    a8, ~(1 << 28)
@@ -1623,7 +1814,7 @@ hal_deep_sleep_sec:
     or      a9, a9, a8
     s32i    a9, a4, 0
 
-    movi    a4, 0x600084BC
+    movi    a4, RTC_IO_EXT_WAKEUP0_REG
     slli    a9, a5, 27
     s32i    a9, a4, 0
 

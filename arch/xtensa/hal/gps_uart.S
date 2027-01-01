@@ -246,8 +246,11 @@ hal_gps_set_power:
     beqz    a5, .Lgpow_off
 
     /* --- Power ON --- */
-    /* 1. Route TX pin to UART1 TX output */
+    /* 1. Pre-drive TX idle HIGH and route TX pin to UART1 TX output */
     l8ui    a6, a4, 1               /* tx_pin */
+    mov     a10, a6
+    movi    a11, 1
+    call8   hal_gpio_write
     mov     a10, a6
     call8   hal_gpio_set_output
     movi    a8, GPIO_BASE + GPIO_FUNC_OUT_SEL_OFF

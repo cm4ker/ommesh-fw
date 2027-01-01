@@ -19,6 +19,8 @@
 .equ USB_JTAG_BASE,             0x60038000
 .equ USB_JTAG_EP1_OFF,          0x00
 .equ USB_JTAG_EP1_CONF_OFF,     0x04
+.equ USB_JTAG_INT_RAW_OFF,      0x08
+.equ USB_JTAG_INT_CLR_OFF,      0x14
 .equ USB_JTAG_FRAM_NUM_OFF,     0x24
 
 
@@ -104,7 +106,7 @@ hal_serial_init:
     .align 4
     .type _usb_jtag_put, @function
 _usb_jtag_put:
-    entry   sp, 32
+    entry   sp, 48
     movi    a5, USB_JTAG_BASE
     movi    a6, g_usb_jtag_stalled
     movi    a4, 0
@@ -176,8 +178,53 @@ _usb_jtag_put:
     movi    a7, 0
     j       .Lup_loop
 .Lup_done:
-    beqz    a7, .Lup_exit           /* the last packet was committed at the 64 B boundary */
-    movi    a8, 1                   /* WR_DONE for the final short packet */
+    beqz    a4, .Lup_exit           /* 0 bytes written -> no flush/ZLP */
+    bnez    a7, .Lup_flush          /* final short packet (1..63 B) -> immediate WR_DONE */
+
+    /* Exact 64*N-byte transfer: HW auto-flushed the final 64 B packet. Wait bounded
+     * for host to drain EP1 (SERIAL_IN_EP_DATA_FREE == 1) then write WR_DONE = 1
+     * with 0 bytes (ZLP), matching ESP-IDF vfs_usb_serial_jtag.c:271-276. */
+    l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
+    bbsi    a8, 1, .Lup_flush
+    movi    a8, hal_millis
+    beqz    a8, .Lup_zlp_spin
+    callx8  a8                      /* a10 = now_ms */
+    s32i    a10, sp, 0
+    s32i    a10, sp, 4
+.Lup_zlp_wl:
+    l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
+    bbsi    a8, 1, .Lup_flush
+    l32i    a9, sp, 4
+    l32i    a8, sp, 0
+    sub     a9, a9, a8
+    movi    a8, USB_TX_WAIT_MS
+    bgeu    a9, a8, .Lup_zlp_to
+    movi    a8, g_s3_ble_running
+    beqz    a8, .Lup_zlp_tick
+    l32i    a8, a8, 0
+    beqz    a8, .Lup_zlp_tick
+    movi    a8, hal_ble_poll
+    beqz    a8, .Lup_zlp_tick
+    l32i    a10, sp, 4
+    callx8  a8
+.Lup_zlp_tick:
+    movi    a8, hal_millis
+    callx8  a8
+    s32i    a10, sp, 4
+    j       .Lup_zlp_wl
+.Lup_zlp_spin:
+    movi    a9, 60000
+.Lup_zlp_sl:
+    l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
+    bbsi    a8, 1, .Lup_flush
+    addi    a9, a9, -1
+    bnez    a9, .Lup_zlp_sl
+.Lup_zlp_to:
+    movi    a8, 1
+    s32i    a8, a6, 0               /* host stopped draining: latch stall, do not hang */
+    j       .Lup_exit
+.Lup_flush:
+    movi    a8, 1                   /* WR_DONE (final short packet or 0-byte ZLP) */
     s32i    a8, a5, USB_JTAG_EP1_CONF_OFF
     memw
 .Lup_exit:
@@ -383,18 +430,30 @@ hal_usb_host_active:
     l8ui    a8, a4, BDESC_SERIAL_TYPE
     bnez    a8, .Luha_no
 
-    movi    a4, USB_JTAG_BASE
-    l32i    a4, a4, USB_JTAG_FRAM_NUM_OFF
+    movi    a7, USB_JTAG_BASE
+    l32i    a4, a7, USB_JTAG_FRAM_NUM_OFF
     extui   a4, a4, 0, 11           /* FRAM_NUM[10:0] */
+    l32i    a7, a7, USB_JTAG_INT_RAW_OFF
+    extui   a7, a7, 9, 1            /* USB_BUS_RESET_INT_RAW (bit 9) */
+    beqz    a7, 15f
+    movi    a8, USB_JTAG_BASE
+    movi    a9, (1 << 9)
+    s32i    a9, a8, USB_JTAG_INT_CLR_OFF
+    memw
+15:
     call8   hal_millis
     mov     a5, a10                 /* now_ms */
 
     movi    a6, g_ps_state
     beqz    a6, .Luha_no
+    bnez    a7, .Luha_active        /* USB bus reset detected -> hold 40 MHz for enumeration */
     l16ui   a8, a6, PS_OFF_LAST_SOF_NUM
     beq     a4, a8, .Luha_same
+.Luha_active:
     s16i    a4, a6, PS_OFF_LAST_SOF_NUM
-    s32i    a5, a6, PS_OFF_LAST_SOF_MS
+    bnez    a5, 16f
+    movi    a5, 1
+16: s32i    a5, a6, PS_OFF_LAST_SOF_MS
     movi    a8, 1
     s8i     a8, a6, PS_OFF_USB_ACTIVE
     movi    a2, 1

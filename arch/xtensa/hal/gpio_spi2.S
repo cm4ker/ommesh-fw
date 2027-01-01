@@ -10,6 +10,11 @@
  * ============================================================================ */
 
 .equ GPIO_BASE,                 0x60004000
+.equ RTC_CNTL_PAD_HOLD_REG,     0x600080D8
+.equ RTC_IO_PAD_BASE,           0x60008484
+.equ SENS_BASE,                 0x60008800
+.equ SENS_SAR_PERI_CLK_GATE_OFF, 0x0104
+.equ RTC_IO_DEINIT_MASK,        0x18080000  /* RDE(28) | RUE(27) | MUX_SEL(19) */
 .equ IO_MUX_BASE,               0x60009000
 .equ GPSPI2_BASE,               0x60024000
 .equ SYSTEM_BASE,               0x600C0000
@@ -61,15 +66,77 @@ g_fem_lna_en:   .word 0         /* KCT8103L RX LNA default OFF (bypass; matches 
     .text
 
 /* ----------------------------------------------------------------------------
+ * Internal helpers for ESP32-S3 RTC-capable pins (GPIO0..GPIO21):
+ *   _s3_rtcio_deinit_pin(pin): clears stale RTC_IO MUX_SEL(19)/RUE(27)/RDE(28)
+ *                              (all 22 regs strictly linear 0x60008484 + pin*4)
+ *   _s3_rtcio_unhold_pin(pin): clears deep-sleep pad hold in RTC_CNTL_PAD_HOLD_REG
+ *                              (0x600080D8, bits 0..21)
+ * ---------------------------------------------------------------------------- */
+    .section .text._s3_rtcio_helpers, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_rtcio_deinit_pin, @function
+_s3_rtcio_deinit_pin:
+    entry   sp, 16
+    movi    a8, 22
+    bgeu    a2, a8, .Lrd_done
+    movi    a9, SENS_BASE
+    l32i    a10, a9, SENS_SAR_PERI_CLK_GATE_OFF
+    movi    a11, 0x80000000         /* SENS_IOMUX_CLK_EN */
+    or      a11, a10, a11
+    s32i    a11, a9, SENS_SAR_PERI_CLK_GATE_OFF
+    memw
+    movi    a8, RTC_IO_PAD_BASE
+    addx4   a8, a2, a8
+    l32i    a11, a8, 0
+    movi    a12, ~RTC_IO_DEINIT_MASK
+    and     a11, a11, a12           /* clear MUX_SEL(19) | RUE(27) | RDE(28) */
+    s32i    a11, a8, 0
+    memw
+    s32i    a10, a9, SENS_SAR_PERI_CLK_GATE_OFF
+    memw
+.Lrd_done:
+    retw.n
+    .size _s3_rtcio_deinit_pin, .-_s3_rtcio_deinit_pin
+
+    .align 4
+    .literal_position
+    .type _s3_rtcio_unhold_pin, @function
+_s3_rtcio_unhold_pin:
+    entry   sp, 16
+    movi    a8, 22
+    bgeu    a2, a8, .Lru_done
+    movi    a9, RTC_CNTL_PAD_HOLD_REG
+    l32i    a10, a9, 0
+    movi    a11, 1
+    ssl     a2
+    sll     a11, a11
+    movi    a8, -1
+    xor     a11, a11, a8
+    and     a10, a10, a11
+    s32i    a10, a9, 0
+    memw
+.Lru_done:
+    retw.n
+    .size _s3_rtcio_unhold_pin, .-_s3_rtcio_unhold_pin
+
+    .text
+
+/* ----------------------------------------------------------------------------
  * void hal_gpio_set_output(u32 pin)
+ *   De-inits RTC_IO (if pin <= 21), enables digital output, then releases any
+ *   deep-sleep pad hold (glitchless when preceded by hal_gpio_write).
  * ---------------------------------------------------------------------------- */
     .align 4
     .global hal_gpio_set_output
     .type hal_gpio_set_output, @function
 hal_gpio_set_output:
-    entry   sp, 16
+    entry   sp, 32
     movi    a8, 49
     bgeu    a2, a8, .Lgo_done
+
+    mov     a10, a2
+    call8   _s3_rtcio_deinit_pin
 
     /* IO_MUX[pin]: MCU_SEL=1 (GPIO, bit 12) | FUN_DRV=2 (bits 11:10) = 0x1800 */
     movi    a8, IO_MUX_BASE + 4
@@ -92,7 +159,7 @@ hal_gpio_set_output:
     sll     a9, a9
     s32i    a9, a8, GPIO_ENABLE_W1TS_OFF
     memw
-    retw.n
+    j       .Lgo_unhold
 .Lgo_hi:
     addi    a10, a2, -32
     movi    a9, 1
@@ -100,6 +167,9 @@ hal_gpio_set_output:
     sll     a9, a9
     s32i    a9, a8, GPIO_ENABLE1_W1TS_OFF
     memw
+.Lgo_unhold:
+    mov     a10, a2
+    call8   _s3_rtcio_unhold_pin
 .Lgo_done:
     retw.n
     .size hal_gpio_set_output, .-hal_gpio_set_output
@@ -107,14 +177,20 @@ hal_gpio_set_output:
 
 /* ----------------------------------------------------------------------------
  * void hal_gpio_set_input(u32 pin, u32 pullup)
+ *   De-inits RTC_IO (if pin <= 21), disconnects peripheral output routing
+ *   (FUNCn_OUT_SEL_CFG = 256, matching gpio_ll_output_disable), disables output
+ *   driver, and releases any deep-sleep pad hold.
  * ---------------------------------------------------------------------------- */
     .align 4
     .global hal_gpio_set_input
     .type hal_gpio_set_input, @function
 hal_gpio_set_input:
-    entry   sp, 16
+    entry   sp, 32
     movi    a8, 49
     bgeu    a2, a8, .Lgi_done
+
+    mov     a10, a2
+    call8   _s3_rtcio_deinit_pin
 
     /* IO_MUX[pin]: MCU_SEL=1 (1<<12) | FUN_IE=1 (1<<9) | optional FUN_WPU (1<<8) */
     movi    a9, 0x00001200
@@ -123,6 +199,13 @@ hal_gpio_set_input:
 .Lgi_mux:
     movi    a8, IO_MUX_BASE + 4
     addx4   a8, a2, a8
+    s32i    a9, a8, 0
+
+    /* Reset GPIO_FUNCn_OUT_SEL_CFG = 256 so peripherals with OEN_SEL=0 (e.g. UART1 TX)
+     * cannot continue driving the pin after GPIO_ENABLE_W1TC. */
+    movi    a8, GPIO_BASE + GPIO_FUNC_OUT_SEL_OFF
+    addx4   a8, a2, a8
+    movi    a9, SIG_GPIO_OUT_SIMPLE
     s32i    a9, a8, 0
 
     /* Disable output driver */
@@ -134,7 +217,7 @@ hal_gpio_set_input:
     sll     a9, a9
     s32i    a9, a8, GPIO_ENABLE_W1TC_OFF
     memw
-    retw.n
+    j       .Lgi_unhold
 .Lgi_hi:
     addi    a10, a2, -32
     movi    a9, 1
@@ -142,6 +225,9 @@ hal_gpio_set_input:
     sll     a9, a9
     s32i    a9, a8, GPIO_ENABLE1_W1TC_OFF
     memw
+.Lgi_unhold:
+    mov     a10, a2
+    call8   _s3_rtcio_unhold_pin
 .Lgi_done:
     retw.n
     .size hal_gpio_set_input, .-hal_gpio_set_input
@@ -248,9 +334,12 @@ hal_gpio_cfg_out:
     .global hal_gpio_cfg_in
     .type hal_gpio_cfg_in, @function
 hal_gpio_cfg_in:
-    entry   sp, 16
+    entry   sp, 32
     movi    a8, 49
     bgeu    a2, a8, .Lgci_done
+
+    mov     a10, a2
+    call8   _s3_rtcio_deinit_pin
 
     /* IO_MUX[pin]: MCU_SEL=1 (1<<12) | FUN_IE=1 (1<<9) | pull-down(1<<7) / pull-up(1<<8) */
     movi    a9, 0x00001200
@@ -267,6 +356,12 @@ hal_gpio_cfg_in:
     addx4   a8, a2, a8
     s32i    a9, a8, 0
 
+    /* Disconnect any peripheral output routing before disabling output driver */
+    movi    a8, GPIO_BASE + GPIO_FUNC_OUT_SEL_OFF
+    addx4   a8, a2, a8
+    movi    a9, SIG_GPIO_OUT_SIMPLE
+    s32i    a9, a8, 0
+
     /* Disable output driver */
     movi    a8, GPIO_BASE
     movi    a9, 32
@@ -276,7 +371,7 @@ hal_gpio_cfg_in:
     sll     a9, a9
     s32i    a9, a8, GPIO_ENABLE_W1TC_OFF
     memw
-    retw.n
+    j       .Lgci_unhold
 .Lgci_hi:
     addi    a10, a2, -32
     movi    a9, 1
@@ -284,6 +379,9 @@ hal_gpio_cfg_in:
     sll     a9, a9
     s32i    a9, a8, GPIO_ENABLE1_W1TC_OFF
     memw
+.Lgci_unhold:
+    mov     a10, a2
+    call8   _s3_rtcio_unhold_pin
 .Lgci_done:
     retw.n
     .size hal_gpio_cfg_in, .-hal_gpio_cfg_in
@@ -642,32 +740,9 @@ hal_radio_fem_init:
     movi    a8, 0xFF
     beq     a5, a8, .Lfemi_none
 
-    /* Release any ESP32-S3 RTC pad hold latched by prior firmware deep-sleep/power-off
-     * (RTC_CNTL_PAD_HOLD_REG = 0x600080D4, bits 0..21 = GPIO0..21: FEM LDO/CSD/CTX & NSS). */
-    movi    a9, 0
-    movi    a11, 22
-    l8ui    a10, a4, BDESC_FEM_PWR
-    bgeu    a10, a11, 1f
-    movi    a8, 1; ssl a10; sll a8, a8; or a9, a9, a8
-1:  l8ui    a10, a4, BDESC_FEM_CSD
-    bgeu    a10, a11, 2f
-    movi    a8, 1; ssl a10; sll a8, a8; or a9, a9, a8
-2:  l8ui    a10, a4, BDESC_FEM_CTX
-    bgeu    a10, a11, 3f
-    movi    a8, 1; ssl a10; sll a8, a8; or a9, a9, a8
-3:  l8ui    a10, a4, BDESC_RADIO_NSS
-    bgeu    a10, a11, 4f
-    movi    a8, 1; ssl a10; sll a8, a8; or a9, a9, a8
-4:  beqz    a9, 5f
-    movi    a10, 0x600080D4         /* RTC_CNTL_PAD_HOLD_REG */
-    l32i    a8, a10, 0
-    movi    a11, -1
-    xor     a9, a9, a11
-    and     a8, a8, a9
-    s32i    a8, a10, 0
-    memw
-5:
-    /* Enable FEM LDO (GPIO7 HIGH) + 2ms settle */
+    /* Enable FEM LDO (GPIO7 HIGH) BEFORE releasing its deep-sleep pad hold in
+     * RTC_CNTL_PAD_HOLD_REG (0x600080D8) via hal_gpio_set_output (glitchless wake,
+     * matching LoRaFEMControl.cpp:10-12), then wait 2 ms to settle. */
     mov     a10, a5
     movi    a11, 1
     call8   hal_gpio_write
@@ -677,8 +752,9 @@ hal_radio_fem_init:
     call8   hal_delay_ms
 
     /* Probe FEM CSD (GPIO2) idle pull: LOW=GC1109(0), HIGH=KCT8103L(1).
-     * When BDESC_FEM_CPS == 0xFF (e.g. Heltec V4 R8, where GPIO46 is TX LED),
-     * the board uses KCT8103L exclusively — skip probing and force g_fem_kind=1. */
+     * hal_gpio_set_input() de-inits RTC_IO and clears GPIO2 pad hold in 0x600080D8
+     * before reading! When BDESC_FEM_CPS == 0xFF (Heltec V4 R8, GPIO46 is TX LED),
+     * skip probing and force g_fem_kind=1 (KCT8103L). */
     l8ui    a6, a4, BDESC_FEM_CSD
     l8ui    a8, a4, BDESC_FEM_CPS
     movi    a9, 0xFF
@@ -698,14 +774,15 @@ hal_radio_fem_init:
     movi    a8, g_fem_kind
     s32i    a7, a8, 0
 
-    /* Drive CSD HIGH (FEM enabled) */
+    /* Drive CSD HIGH (FEM enabled); hal_gpio_set_output releases any R8 hold glitchlessly */
     mov     a10, a6
     movi    a11, 1
     call8   hal_gpio_write
     mov     a10, a6
     call8   hal_gpio_set_output
 
-    /* Configure control pin: GC1109 CPS=46 LOW for RX, or KCT8103L CTX=5 (!g_fem_lna_en) */
+    /* Configure control pin: GC1109 CPS=46 LOW for RX, or KCT8103L CTX=5 (!g_fem_lna_en).
+     * Pre-write safe RX level before hal_gpio_set_output releases any CTX pad hold. */
     l8ui    a5, a4, BDESC_FEM_CPS
     movi    a11, 0
     beqz    a7, .Lfemi_ctl
@@ -719,6 +796,11 @@ hal_radio_fem_init:
     call8   hal_gpio_write
     mov     a10, a5
     call8   hal_gpio_set_output
+
+    /* On V4.2 (GC1109), also release any stale deep-sleep pad hold on unused FEM_CTX */
+    bnez    a7, .Lfemi_none
+    l8ui    a10, a4, BDESC_FEM_CTX
+    call8   _s3_rtcio_unhold_pin
 
 .Lfemi_none:
     retw.n

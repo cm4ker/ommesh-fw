@@ -45,9 +45,11 @@
 .equ I2C_COMD7_OFF,             0x74
 .equ I2C_SCL_ST_TO_OFF,         0x78
 .equ I2C_SCL_MAIN_ST_TO_OFF,    0x7C
+.equ I2C_SCL_SP_CONF_OFF,       0x80
 
-/* ESP32-S3 I2C_CTR_REG: ARBITRATION_EN(9)|CLK_EN(8)|MS_MODE(4)|RX_FULL_ACK_LEVEL(3) */
-.equ I2C_CTR_MASTER_VAL,        0x0318
+/* ESP32-S3 I2C_CTR_REG: ARBITRATION_EN(9)|CLK_EN(8)|MS_MODE(4)|RX_FULL_ACK_LEVEL(3)|
+ * SCL_FORCE_OUT(1)=1 (open-drain)|SDA_FORCE_OUT(0)=1 (open-drain). */
+.equ I2C_CTR_MASTER_VAL,        0x031B
 /* ESP32-S3 I2C_COMD opcodes (bits 13:11): WRITE=1, STOP=2, READ=3, RSTART=6 */
 .equ I2C_CMD_RSTART,            0x3000  /* (6 << 11) */
 .equ I2C_CMD_WRITE_ACK,         0x0900  /* (1 << 11) | (1 << 8) */
@@ -64,15 +66,11 @@
 .equ SIG_I2C0_SCL,              89
 .equ SIG_I2C0_SDA,              90
 
-    .section .rodata.hal_i2c_s3, "a", @progbits
-    .align 4
-.Ls3_zero_byte:
-    .byte 0
-
 /* ----------------------------------------------------------------------------
  * void hal_i2c0_hw_reset(void)
  *   ESP32-S3 silicon lacks reliable I2C_CTR.FSM_RST (esp-hal has_reliable_fsm_reset=false).
- *   Reset I2C0 cleanly via SYSTEM_PERIP_RST_EN0 bit 7 and restore 400 kHz master config.
+ *   Reset I2C0 cleanly via SYSTEM_PERIP_RST_EN0 bit 7, restore 400 kHz master config,
+ *   and execute 9-clock SCL bus-clear recovery (I2C_SCL_SP_CONF.SCL_RST_SLV_EN).
  * ---------------------------------------------------------------------------- */
     .section .text.hal_i2c0_hw_reset, "ax", @progbits
     .align 4
@@ -117,7 +115,7 @@ hal_i2c0_hw_reset:
     s32i    a8, a5, I2C_SCL_RSTART_OFF
     s32i    a8, a5, I2C_SCL_STOP_HOLD_OFF
     s32i    a8, a5, I2C_SCL_STOP_SETUP_OFF
-    movi    a8, 0x3F                /* TIME_OUT_EN=1, TIME_OUT_VALUE=31 */
+    movi    a8, 0x32                /* TIME_OUT_EN(5)=1, TIME_OUT_VALUE=18 -> 2^18/40MHz = 6.55 ms */
     s32i    a8, a5, I2C_TO_OFF
     movi    a8, 23                  /* SCL_ST_TO <= 23, SCL_MAIN_ST_TO <= 23 */
     s32i    a8, a5, I2C_SCL_ST_TO_OFF
@@ -128,6 +126,28 @@ hal_i2c0_hw_reset:
     s32i    a8, a5, I2C_INT_CLR_OFF
     movi    a8, I2C_CTR_MASTER_VAL | (1 << 11)
     s32i    a8, a5, I2C_CTR_OFF     /* CONF_UPGATE */
+    memw
+
+    /* 9-clock SCL bus-clear recovery (ESP-IDF i2c_ll_master_clr_bus) to unstick wedged slaves */
+    movi    a8, ((9 << 1) | 1)      /* SCL_RST_SLV_NUM=9 [5:1] | SCL_RST_SLV_EN=1 [0] */
+    s32i    a8, a5, I2C_SCL_SP_CONF_OFF
+    movi    a8, I2C_CTR_MASTER_VAL | (1 << 11)
+    s32i    a8, a5, I2C_CTR_OFF     /* CONF_UPGATE */
+    memw
+    movi    a9, 50000               /* bounded wait (~22.5 us @ 400 kHz; never hang if SCL shorted) */
+.Lrst_clr_bus:
+    l32i    a8, a5, I2C_SCL_SP_CONF_OFF
+    bbci    a8, 0, .Lrst_clr_done
+    addi    a9, a9, -1
+    bnez    a9, .Lrst_clr_bus
+    movi    a8, 0                   /* SCL shorted LOW: disarm SCL_RST_SLV_EN cleanly */
+    s32i    a8, a5, I2C_SCL_SP_CONF_OFF
+    movi    a8, I2C_CTR_MASTER_VAL | (1 << 11)
+    s32i    a8, a5, I2C_CTR_OFF
+    memw
+.Lrst_clr_done:
+    movi    a8, -1
+    s32i    a8, a5, I2C_INT_CLR_OFF
     memw
     retw.n
     .size hal_i2c0_hw_reset, .-hal_i2c0_hw_reset
@@ -358,7 +378,9 @@ hal_i2c_write:
     .size hal_i2c_write, .-hal_i2c_write
 
 /* ----------------------------------------------------------------------------
- * u32 hal_i2c_probe(u32 addr) -> 0=ACK, 1=NACK
+ * u32 hal_i2c_probe(u32 addr) -> 0=ACK, 1=NACK, 2=stuck bus (SDA or SCL LOW)
+ *   Performs a 0-byte address-only probe (START + addr<<1 WRITE + STOP) so
+ *   scanning does not send bogus payload bytes (e.g. 0x00) to OLED 0x3C.
  * ---------------------------------------------------------------------------- */
     .section .text.hal_i2c_probe, "ax", @progbits
     .align 4
@@ -366,12 +388,53 @@ hal_i2c_write:
     .global hal_i2c_probe
     .type hal_i2c_probe, @function
 hal_i2c_probe:
-    entry   sp, 16
+    entry   sp, 32
+    call8   _s3_i2c_has_bus
+    beqz    a10, .Ls3_pr_nack
+
+    movi    a6, g_board_desc
+    l8ui    a4, a6, BDESC_I2C_SDA
+    l8ui    a5, a6, BDESC_I2C_SCL
+
+    /* Check bus idle HIGH; if SDA or SCL is LOW, try one 9-clock recovery */
+    mov     a10, a4
+    call8   hal_gpio_read
+    beqz    a10, .Ls3_pr_rec
+    mov     a10, a5
+    call8   hal_gpio_read
+    bnez    a10, .Ls3_pr_go
+.Ls3_pr_rec:
+    call8   hal_i2c0_hw_reset
+    mov     a10, a4
+    call8   hal_gpio_read
+    beqz    a10, .Ls3_pr_stuck
+    mov     a10, a5
+    call8   hal_gpio_read
+    beqz    a10, .Ls3_pr_stuck
+
+.Ls3_pr_go:
+    /* 0-byte address-only probe (START + (addr<<1) WRITE + STOP) */
     mov     a10, a2
-    movi    a11, .Ls3_zero_byte
-    movi    a12, 1
+    movi    a11, 0
+    movi    a12, 0
     call8   hal_i2c_write
-    mov     a2, a10
+    beqz    a10, .Ls3_pr_ack
+
+    /* Distinguish NACK from a bus pulled low during transfer */
+    mov     a10, a4
+    call8   hal_gpio_read
+    beqz    a10, .Ls3_pr_stuck
+    mov     a10, a5
+    call8   hal_gpio_read
+    beqz    a10, .Ls3_pr_stuck
+.Ls3_pr_nack:
+    movi    a2, 1
+    retw.n
+.Ls3_pr_ack:
+    movi    a2, 0
+    retw.n
+.Ls3_pr_stuck:
+    movi    a2, 2
     retw.n
     .size hal_i2c_probe, .-hal_i2c_probe
 
