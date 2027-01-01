@@ -64,6 +64,9 @@
 .equ S3_BLE_MAX_PAYLOAD,        244
 .equ S3_RXQ_SLOTS,              4
 .equ S3_TXQ_SLOTS,              32
+.equ S3_CTLQ_SLOTS,             4
+.equ S3_CTLQ_PDU_MAX,           264
+.equ S3_CTLQ_STRIDE,            272     /* +0: u32 len, +4: u32 cid, +8..+271: pdu[264] */
 .equ S3_ACL_FRAG_MAX,           27
 .equ S3_BOND_MCRS_LEN,          50
 
@@ -157,10 +160,11 @@ g_s3_cpu_req_at:        .space 4        /* now_ms to send the L2CAP conn param r
 g_s3_cpu_req_sent:      .space 4        /* 1 = conn param request already sent on this link */
 g_s3_mtu_req_sent:      .space 4        /* 1 = our ATT Exchange MTU Request was sent on this link */
 g_s3_mtu_req_ms:        .space 4        /* now_ms when it was sent */
-/* Credit-safe control TX: one ATT/SMP/L2CAP reply waiting for ROM ACL buffers */
-g_s3_ctl_pend_len:      .space 4
-g_s3_ctl_pend_cid:      .space 4
-g_s3_ctl_pend_buf:      .space 264
+/* Credit-safe control TX FIFO: up to 4 ATT/SMP/L2CAP replies/requests waiting for ROM ACL buffers */
+g_s3_ctlq_head:         .space 4
+g_s3_ctlq_tail:         .space 4
+g_s3_ctlq_count:        .space 4
+g_s3_ctlq_buf:          .space (S3_CTLQ_SLOTS * S3_CTLQ_STRIDE)
 /* Advertising held off while flash is written with all IRQs masked */
 g_s3_adv_quiet_until:   .space 4
 /* RWBLE wedge detector (EM_ET slot stuck in STARTED with no RWBLE IRQ) */
@@ -450,21 +454,22 @@ _s3_l2cap_tx:
 /* Control traffic (ATT responses, SMP, LE signaling, Security/MTU requests).
  * Every 27B fragment takes one of the 12 ROM ACL TX buffers; overrunning them drops a
  * fragment (the ROM asserts are no-ops), which leaves the peer waiting 30s for an ATT
- * response (Android GATT 133 / disconnect 0x13). Send only when there are credits for
- * every fragment, otherwise park the PDU; it goes out before any further notification.
- * ATT and SMP are strictly request/response, so one parked PDU is enough. */
+ * response (Android GATT 133 / disconnect 0x13). Send immediately ONLY when the control
+ * FIFO is empty AND there are credits for every fragment; otherwise enqueue into the
+ * 4-slot strict-FIFO control queue drained strictly by ACL credit availability (B22). */
     .align 4
     .type s3_hci_send_l2cap, @function
 s3_hci_send_l2cap:
     /* Register map: a2=cid, a3=payload, a4=len (all preserved across call8) */
     entry   sp, 32
+    beqz    a4, .Lscl_ret
     movi    a8, g_s3_hci_conn_valid
     l32i    a8, a8, 0
     beqz    a8, .Lscl_ret
     call8   _s3_ctl_flush
-    movi    a5, g_s3_ctl_pend_len
+    movi    a5, g_s3_ctlq_count
     l32i    a6, a5, 0
-    bnez    a6, .Lscl_raw               /* slot busy (never expected): old behaviour */
+    bnez    a6, .Lscl_enq               /* preserve FIFO order; never bypass credits */
     addi    a9, a4, 4                   /* L2CAP header + payload */
     movi    a10, 0
     movi    a11, 0
@@ -474,12 +479,24 @@ s3_hci_send_l2cap:
     movi    a9, g_s3_hci_tx_credits
     l32i    a9, a9, 0
     bgeu    a9, a10, .Lscl_raw
-    movi    a9, 264
-    bltu    a9, a4, .Lscl_raw
-    s32i    a4, a5, 0
-    movi    a9, g_s3_ctl_pend_cid
-    s32i    a2, a9, 0
-    movi    a10, g_s3_ctl_pend_buf
+.Lscl_enq:
+    movi    a9, S3_CTLQ_PDU_MAX
+    bltu    a9, a4, .Lscl_ret           /* drop oversized control PDU rather than overflowing */
+    bgeui   a6, S3_CTLQ_SLOTS, .Lscl_ret/* queue full: never overrun 12-buf ROM ACL pool */
+    movi    a7, g_s3_ctlq_head
+    l32i    a8, a7, 0
+    movi    a9, S3_CTLQ_STRIDE
+    mull    a9, a8, a9
+    movi    a10, g_s3_ctlq_buf
+    add     a9, a10, a9                 /* slot ptr */
+    s32i    a4, a9, 0                   /* slot.len */
+    s32i    a2, a9, 4                   /* slot.cid */
+    addi    a8, a8, 1
+    extui   a8, a8, 0, 2                /* & (S3_CTLQ_SLOTS - 1) */
+    s32i    a8, a7, 0
+    addi    a6, a6, 1
+    s32i    a6, a5, 0
+    addi    a10, a9, 8                  /* slot.pdu */
     mov     a11, a3
     mov     a12, a4
     call8   _s3_memcpy
@@ -493,36 +510,49 @@ s3_hci_send_l2cap:
     retw.n
     .size s3_hci_send_l2cap, .-s3_hci_send_l2cap
 
-/* Send the parked control PDU once the ROM has ACL buffers for all of its fragments. */
+/* Drain queued control PDUs in strict FIFO order while ROM ACL credits suffice. */
     .align 4
     .type _s3_ctl_flush, @function
 _s3_ctl_flush:
     entry   sp, 32
-    movi    a4, g_s3_ctl_pend_len
+.Lcfl_loop:
+    movi    a4, g_s3_ctlq_count
     l32i    a5, a4, 0
     beqz    a5, .Lcfl_ret
     movi    a6, g_s3_hci_conn_valid
     l32i    a6, a6, 0
     bnez    a6, 1f
     movi    a6, 0
-    s32i    a6, a4, 0                   /* link gone: drop */
+    s32i    a6, a4, 0                   /* link gone: drop queued control PDUs */
+    movi    a4, g_s3_ctlq_head; s32i a6, a4, 0
+    movi    a4, g_s3_ctlq_tail; s32i a6, a4, 0
     retw.n
-1:  addi    a9, a5, 4
+1:  movi    a6, g_s3_ctlq_tail
+    l32i    a7, a6, 0
+    movi    a8, S3_CTLQ_STRIDE
+    mull    a8, a7, a8
+    movi    a9, g_s3_ctlq_buf
+    add     a8, a9, a8                  /* slot ptr */
+    l32i    a3, a8, 0                   /* a3 = slot.len */
+    addi    a9, a3, 4
     movi    a10, 0
     movi    a11, 0
 2:  addi    a10, a10, 1
     addi    a9, a9, -27
-    blt     a11, a9, 2b
+    blt     a11, a9, 2b                 /* a10 = required fragments */
     movi    a9, g_s3_hci_tx_credits
     l32i    a9, a9, 0
-    bltu    a9, a10, .Lcfl_ret
-    movi    a6, 0
-    s32i    a6, a4, 0
-    movi    a10, g_s3_ctl_pend_cid
-    l32i    a10, a10, 0
-    movi    a11, g_s3_ctl_pend_buf
-    mov     a12, a5
+    bltu    a9, a10, .Lcfl_ret          /* wait for credits; preserve FIFO order */
+    addi    a7, a7, 1
+    extui   a7, a7, 0, 2                /* & (S3_CTLQ_SLOTS - 1) */
+    s32i    a7, a6, 0
+    addi    a5, a5, -1
+    s32i    a5, a4, 0
+    l32i    a10, a8, 4                  /* slot.cid */
+    addi    a11, a8, 8                  /* slot.pdu */
+    mov     a12, a3                     /* slot.len */
     call8   _s3_l2cap_tx
+    j       .Lcfl_loop
 .Lcfl_ret:
     retw.n
     .size _s3_ctl_flush, .-_s3_ctl_flush
@@ -782,7 +812,9 @@ s3_hci_on_rx_from_ctrl:
     movi    a6, g_s3_cpu_req_at;       s32i a5, a6, 0
     movi    a6, g_s3_cpu_req_sent;     s32i a5, a6, 0
     movi    a6, g_s3_mtu_req_sent;     s32i a5, a6, 0
-    movi    a6, g_s3_ctl_pend_len;     s32i a5, a6, 0
+    movi    a6, g_s3_ctlq_head;        s32i a5, a6, 0
+    movi    a6, g_s3_ctlq_tail;        s32i a5, a6, 0
+    movi    a6, g_s3_ctlq_count;       s32i a5, a6, 0
     movi    a6, g_s3_wedge_ms;         s32i a5, a6, 0
 
     /* Reset per-connection ATT/SMP fields (APP-4: clear AUTH/KEYED BEFORE set_peer_addr) */
@@ -1020,7 +1052,9 @@ s3_hci_on_rx_from_ctrl:
     movi    a5, g_s3_cpu_req_at;      s32i a4, a5, 0
     movi    a5, g_s3_cpu_req_sent;    s32i a4, a5, 0
     movi    a5, g_s3_mtu_req_sent;    s32i a4, a5, 0
-    movi    a5, g_s3_ctl_pend_len;    s32i a4, a5, 0
+    movi    a5, g_s3_ctlq_head;       s32i a4, a5, 0
+    movi    a5, g_s3_ctlq_tail;       s32i a4, a5, 0
+    movi    a5, g_s3_ctlq_count;      s32i a4, a5, 0
     movi    a5, g_s3_wedge_ms;        s32i a4, a5, 0
 
     movi    a5, g_s3_ble_host
@@ -1541,8 +1575,8 @@ _s3_txq_drain:
 
 .Ltxd_loop:
     call8   _s3_ctl_flush
-    movi    a4, g_s3_ctl_pend_len; l32i a5, a4, 0
-    bnez    a5, .Ltxd_done              /* a parked ATT/SMP reply goes out first */
+    movi    a4, g_s3_ctlq_count; l32i a5, a4, 0
+    bnez    a5, .Ltxd_done              /* queued ATT/SMP control PDUs go out first */
     movi    a4, g_s3_txq_count; l32i a5, a4, 0
     beqz    a5, .Ltxd_done
     movi    a6, g_s3_txq_tail; l32i a7, a6, 0
@@ -2015,7 +2049,9 @@ hal_ble_start:
     movi    a8, g_s3_cpu_req_at;      s32i a7, a8, 0
     movi    a8, g_s3_cpu_req_sent;    s32i a7, a8, 0
     movi    a8, g_s3_mtu_req_sent;    s32i a7, a8, 0
-    movi    a8, g_s3_ctl_pend_len;    s32i a7, a8, 0
+    movi    a8, g_s3_ctlq_head;       s32i a7, a8, 0
+    movi    a8, g_s3_ctlq_tail;       s32i a7, a8, 0
+    movi    a8, g_s3_ctlq_count;      s32i a7, a8, 0
     movi    a8, g_s3_adv_quiet_until; s32i a7, a8, 0
     movi    a8, g_s3_wedge_ms;        s32i a7, a8, 0
     movi    a8, g_s3_wedge_irq;       s32i a7, a8, 0
@@ -2176,7 +2212,9 @@ hal_ble_stop:
     movi    a5, g_s3_txq_head;         s32i a4, a5, 0
     movi    a5, g_s3_txq_tail;         s32i a4, a5, 0
     movi    a5, g_s3_txq_count;        s32i a4, a5, 0
-    movi    a5, g_s3_ctl_pend_len;     s32i a4, a5, 0
+    movi    a5, g_s3_ctlq_head;        s32i a4, a5, 0
+    movi    a5, g_s3_ctlq_tail;        s32i a4, a5, 0
+    movi    a5, g_s3_ctlq_count;       s32i a4, a5, 0
     movi    a5, g_s3_cpu_req_at;       s32i a4, a5, 0
     movi    a5, g_s3_adv_quiet_until;  s32i a4, a5, 0
     movi    a5, g_s3_wedge_ms;         s32i a4, a5, 0

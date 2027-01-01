@@ -17,6 +17,10 @@
 #include "board_desc_consts.inc"
 
 .equ WDEV_RND_REG,              0x6003507C
+.equ RTC_CNTL_BASE_RF,          0x60008000
+.equ RTC_CNTL_CLK_CONF_OFF,     0x74        /* RTC_CNTL_DIG_CLK8M_EN = BIT(10) */
+.equ SYSCON_WIFI_CLK_EN_RF,     0x60026014  /* SYSTEM_WIFI_CLK_RNG_EN = BIT(15) */
+.equ SPI1_BASE_RF,              0x60002000  /* SPIMEM1 register base */
 .equ SENS_SAR_BASE,             0x60008800
 .equ RTC_IO_BASE,               0x60008400
 .equ GPIO_BASE_RF,              0x60004000
@@ -27,22 +31,36 @@
 .equ APB_SARADC_BASE,           0x60040000
 .equ USB_DEVICE_CONF0_RF,       0x60038018
 .equ ROM_I2C_WRITE_MASK,        0x40005D6C
+.equ ROM_ETS_DELAY_US_RF,       0x40000600
+.equ ROM_ETS_GET_CPU_FREQ_RF,   0x40001A40
+.equ ROM_SPIFLASH_LEGACY_DATA,  0x3FCEFFE4  /* esp_rom_spiflash_legacy_data_t ** */
+.equ RNG_APB_CYCLE_WAIT_NUM,    1778        /* ESP-IDF hw_random.c S3: max 45 kHz */
     .weak g_s3_ble_running
+    .weak g_s3_phy_up
+    .weak g_s3_rf_asleep
+    .weak _s3_et_is_active
     .weak hal_ble_poll
+    .weak hal_wdt_feed
+    .weak hal_cpu_set_xtal40
     .weak s3_coex_prepare_flash
 
 .equ BATT_DEADBAND_MV,          25
 
+.equ ROM_SPIFLASH_WAIT_IDLE,    0x40000960
 .equ ROM_SPIFLASH_ERASE_SECTOR, 0x400009FC
 .equ ROM_SPIFLASH_WRITE,        0x40000A14
 .equ ROM_SPIFLASH_READ,         0x40000A20
 .equ ROM_SPIFLASH_UNLOCK,       0x40000A2C
+.equ ROM_CACHE_INV_ICACHE_ALL,  0x400016D4
+.equ ROM_CACHE_INV_DCACHE_ALL,  0x400016E0
 .equ ROM_CACHE_SUSPEND_ICACHE,  0x4000189C
 .equ ROM_CACHE_RESUME_ICACHE,   0x400018A8
 .equ ROM_CACHE_SUSPEND_DCACHE,  0x400018B4
 .equ ROM_CACHE_RESUME_DCACHE,   0x400018C0
 
 .equ DEF_OTADATA_BASE,          0x00E000
+.equ DEF_MC_SIZE,               0x010000
+.equ FB_COMP_MAX_SIZE,          0x100000
 /* Runtime flash-size fallback layouts selected via g_board_desc[BDESC_FLASH_MB] */
 .equ DEF16_OTA0_BASE,           0x010000
 .equ DEF16_OTA0_SIZE,           0x3F0000
@@ -82,9 +100,11 @@ g_esp_sim_flash_ptr:        .word 0
     .global g_esp_sim_flash_size
 g_esp_sim_flash_size:       .word 0
 g_esp_flash_unlocked:       .word 0
+g_s3_rng_last_ccount:       .word 0
 g_batt_ema_q4:              .word 0
 g_batt_rep_mv:              .word 0
 g_batt_cal_code:            .word 0
+g_batt_init_code:           .word 0
 g_batt_v3_pol_flip:         .word 0
 g_tsens_inited:             .word 0
 g_tsens_delta_dC:           .word 0
@@ -101,6 +121,8 @@ g_esp_tgt_base:             .word 0
 g_esp_tgt_size:             .word 0
     .global g_esp_mc_base
 g_esp_mc_base:              .word 0
+    .global g_esp_mc_size
+g_esp_mc_size:              .word 0
     .global g_esp_comp_base
 g_esp_comp_base:            .word 0
     .global g_esp_comp_size
@@ -186,6 +208,213 @@ _iram_rom_read:
     .size _iram_rom_read, .-_iram_rom_read
 
     .align 4
+    .type _iram_spi1_cmd, @function
+_iram_spi1_cmd:
+    /* Execute raw SPIMEM1 user command while caches are suspended (matches ESP-IDF
+     * bootloader_flash.c bootloader_execute_flash_command).
+     * a2=cmd, a3=mosi_data, a4=mosi_bits (0/8/16), a5=miso_bits (0/8) -> a2=miso_data */
+    entry   sp, 32
+    movi    a6, SPI1_BASE_RF
+    l32i    a8, a6, 0x08                    /* save SPI_MEM_CTRL_REG */
+    s32i    a8, sp, 0
+    l32i    a7, a6, 0x18                    /* save SPI_MEM_USER_REG */
+    s32i    a7, sp, 4
+    l32i    a8, a6, 0x1C                    /* save SPI_MEM_USER1_REG */
+    s32i    a8, sp, 8
+    l32i    a8, a6, 0x20                    /* save SPI_MEM_USER2_REG */
+    s32i    a8, sp, 12
+
+    movi    a8, (1 << 21)                   /* SPI_MEM_WP_REG=1, single-line cmd */
+    s32i    a8, a6, 0x08
+    movi    a8, 0
+    s32i    a8, a6, 0x04                    /* ADDR = 0 */
+    extui   a8, a2, 0, 8
+    movi    a9, 0x70000000                  /* USR_COMMAND_BITLEN = 7 (8 bits) */
+    or      a8, a8, a9
+    s32i    a8, a6, 0x20                    /* USER2 */
+
+    movi    a8, 0x07FFFFFF                  /* clear USR_COMMAND/ADDR/DUMMY/MISO/MOSI */
+    and     a7, a7, a8
+    movi    a8, 0x80000000                  /* USR_COMMAND = 1 */
+    or      a7, a7, a8
+
+    beqz    a4, 1f
+    movi    a8, (1 << 27)                   /* USR_MOSI = 1 */
+    or      a7, a7, a8
+    addi    a8, a4, -1
+    s32i    a8, a6, 0x24                    /* MOSI_DLEN */
+    s32i    a3, a6, 0x58                    /* W0 = mosi_data */
+    j       2f
+1:  movi    a8, 0
+    s32i    a8, a6, 0x24
+2:
+    beqz    a5, 3f
+    movi    a8, (1 << 28)                   /* USR_MISO = 1 */
+    or      a7, a7, a8
+    addi    a8, a5, -1
+    s32i    a8, a6, 0x28                    /* MISO_DLEN */
+    movi    a8, ROM_SPIFLASH_LEGACY_DATA
+    l32i    a8, a8, 0
+    beqz    a8, 4f
+    l8ui    a9, a8, 25                      /* g_rom_spiflash_dummy_len_plus[1] */
+    beqz    a9, 4f
+    movi    a10, (1 << 29)                  /* USR_DUMMY = 1 */
+    or      a7, a7, a10
+    addi    a9, a9, -1
+    extui   a9, a9, 0, 6
+    l32i    a10, sp, 8
+    movi    a11, ~0x3F
+    and     a10, a10, a11
+    or      a10, a10, a9
+    s32i    a10, a6, 0x1C                   /* USER1 dummy_cyclelen */
+    j       4f
+3:  movi    a8, 0
+    s32i    a8, a6, 0x28
+4:
+    s32i    a7, a6, 0x18                    /* USER */
+    memw
+    movi    a8, (1 << 18)                   /* SPI_MEM_USR */
+    s32i    a8, a6, 0x00                    /* CMD */
+    memw
+5:  l32i    a8, a6, 0x00
+    bbsi    a8, 18, 5b
+
+    l32i    a2, a6, 0x58                    /* W0 = miso result */
+    l32i    a8, sp, 0
+    s32i    a8, a6, 0x08
+    l32i    a8, sp, 4
+    s32i    a8, a6, 0x18
+    l32i    a8, sp, 8
+    s32i    a8, a6, 0x1C
+    l32i    a8, sp, 12
+    s32i    a8, a6, 0x20
+    memw
+    bnei    a5, 8, 6f
+    extui   a2, a2, 0, 8
+6:  retw.n
+    .size _iram_spi1_cmd, .-_iram_spi1_cmd
+
+    .align 4
+    .type _iram_flash_unlock_safe, @function
+_iram_flash_unlock_safe:
+    /* QE-preserving SPI flash unlock matching ESP-IDF bootloader_flash_unlock():
+     * inspects status registers first and skips SR writes if BP/protect bits are
+     * already 0; otherwise clears BP/protect bits while strictly preserving QE
+     * (SR1 bit 6 on ISSI/MXIC, SR2 bit 1 on GD25Q/Winbond/XMC/generic QIO chips). */
+    entry   sp, 32
+    movi    a4, ROM_SPIFLASH_LEGACY_DATA
+    l32i    a4, a4, 0                       /* a4 = &g_rom_flashchip */
+    beqz    a4, .Lifu_done
+    mov     a10, a4
+    movi    a8, ROM_SPIFLASH_WAIT_IDLE
+    callx8  a8
+
+    /* Read SR1 via CMD 0x05 (RDSR) */
+    movi    a10, 0x05
+    movi    a11, 0
+    movi    a12, 0
+    movi    a13, 8
+    call8   _iram_spi1_cmd
+    mov     a5, a10                         /* a5 = sr1 */
+
+    l32i    a6, a4, 0                       /* chip.device_id */
+    extui   a7, a6, 16, 8                   /* mfg_id */
+    movi    a8, 0x9D                        /* ISSI */
+    beq     a7, a8, .Lifu_issi_mxic
+    movi    a8, 0xC2                        /* MXIC */
+    bne     a7, a8, .Lifu_non_issi
+
+.Lifu_issi_mxic:
+    /* ISSI/MXIC: QE is SR1[6]; BP mask is 0xBC (SRWD|BP3..BP0) */
+    movi    a8, 0xBC
+    bnone   a5, a8, .Lifu_done              /* already unlocked: zero SR writes */
+    movi    a8, ~0xBC
+    and     a5, a5, a8                      /* preserve QE bit 6 */
+    mov     a10, a4
+    movi    a8, ROM_SPIFLASH_WAIT_IDLE
+    callx8  a8
+    movi    a10, 0x06; movi a11, 0; movi a12, 0; movi a13, 0
+    call8   _iram_spi1_cmd                  /* WREN */
+    movi    a10, 0x01; mov a11, a5; movi a12, 8; movi a13, 0
+    call8   _iram_spi1_cmd                  /* WRSR 8-bit */
+    j       .Lifu_wrdi
+
+.Lifu_non_issi:
+    /* Read SR2 via CMD 0x35 (RDSR2) */
+    movi    a10, 0x35
+    movi    a11, 0
+    movi    a12, 0
+    movi    a13, 8
+    call8   _iram_spi1_cmd
+    mov     a3, a10                         /* a3 = sr2 */
+
+    /* Check GD25Q (mfg=0xC8, mid=0x40, low>=0x16): separate 0x01(8b) & 0x31(8b) */
+    movi    a8, 0xC8
+    bne     a7, a8, .Lifu_gen
+    extui   a8, a6, 8, 8
+    movi    a9, 0x40
+    bne     a8, a9, .Lifu_gen
+    extui   a8, a6, 0, 8
+    movi    a9, 0x16
+    bltu    a8, a9, .Lifu_gen
+
+    movi    a7, 0                           /* wrote = 0 */
+    movi    a8, 0xFC                        /* SR1 BP/SRP0 bits [7:2] */
+    bnone   a5, a8, .Lifu_gd_sr2
+    mov     a10, a4
+    movi    a8, ROM_SPIFLASH_WAIT_IDLE
+    callx8  a8
+    movi    a10, 0x06; movi a11, 0; movi a12, 0; movi a13, 0
+    call8   _iram_spi1_cmd                  /* WREN */
+    movi    a10, 0x01; movi a11, 0; movi a12, 8; movi a13, 0
+    call8   _iram_spi1_cmd                  /* WRSR 8-bit = 0 */
+    movi    a7, 1
+.Lifu_gd_sr2:
+    movi    a8, 0x41                        /* SR2 CMP(6) | SRP1(0) */
+    bnone   a3, a8, .Lifu_gd_end
+    mov     a10, a4
+    movi    a8, ROM_SPIFLASH_WAIT_IDLE
+    callx8  a8
+    movi    a10, 0x06; movi a11, 0; movi a12, 0; movi a13, 0
+    call8   _iram_spi1_cmd                  /* WREN */
+    movi    a8, 0x02                        /* preserve QE bit 1 */
+    and     a11, a3, a8
+    movi    a10, 0x31; movi a12, 8; movi a13, 0
+    call8   _iram_spi1_cmd                  /* WRSR2 8-bit */
+    movi    a7, 1
+.Lifu_gd_end:
+    beqz    a7, .Lifu_done
+    j       .Lifu_wrdi
+
+.Lifu_gen:
+    /* Generic (Winbond/XMC/Boya/Puya/GD25LQ): 16-bit WRSR preserving QE (SR2[1] = bit 9) */
+    movi    a8, 0xFC
+    bany    a5, a8, .Lifu_gen_wr
+    movi    a8, 0x41
+    bnone   a3, a8, .Lifu_done              /* already unlocked: zero SR writes */
+.Lifu_gen_wr:
+    movi    a8, 0x02
+    and     a3, a3, a8
+    slli    a3, a3, 8                       /* (sr2 & QE) << 8 */
+    mov     a10, a4
+    movi    a8, ROM_SPIFLASH_WAIT_IDLE
+    callx8  a8
+    movi    a10, 0x06; movi a11, 0; movi a12, 0; movi a13, 0
+    call8   _iram_spi1_cmd                  /* WREN */
+    movi    a10, 0x01; mov a11, a3; movi a12, 16; movi a13, 0
+    call8   _iram_spi1_cmd                  /* WRSR 16-bit */
+
+.Lifu_wrdi:
+    mov     a10, a4
+    movi    a8, ROM_SPIFLASH_WAIT_IDLE
+    callx8  a8
+    movi    a10, 0x04; movi a11, 0; movi a12, 0; movi a13, 0
+    call8   _iram_spi1_cmd                  /* WRDI */
+.Lifu_done:
+    retw.n
+    .size _iram_flash_unlock_safe, .-_iram_flash_unlock_safe
+
+    .align 4
     .type _iram_rom_unlock_and_erase, @function
 _iram_rom_unlock_and_erase:
     /* a2 = sector_num, a3 = &g_esp_flash_unlocked -> a2 = rc */
@@ -199,8 +428,7 @@ _iram_rom_unlock_and_erase:
     s32i    a10, sp, 4                      /* dcache_autoload */
     l32i    a6, a3, 0
     bnez    a6, 1f
-    movi    a8, ROM_SPIFLASH_UNLOCK
-    callx8  a8
+    call8   _iram_flash_unlock_safe
     movi    a6, 1
     s32i    a6, a3, 0
 1:
@@ -208,6 +436,10 @@ _iram_rom_unlock_and_erase:
     movi    a8, ROM_SPIFLASH_ERASE_SECTOR
     callx8  a8
     mov     a2, a10
+    movi    a8, ROM_CACHE_INV_DCACHE_ALL
+    callx8  a8
+    movi    a8, ROM_CACHE_INV_ICACHE_ALL
+    callx8  a8
     l32i    a10, sp, 4
     movi    a8, ROM_CACHE_RESUME_DCACHE
     callx8  a8
@@ -233,8 +465,7 @@ _iram_rom_unlock_and_write:
     s32i    a10, sp, 4
     l32i    a7, a5, 0
     bnez    a7, 1f
-    movi    a8, ROM_SPIFLASH_UNLOCK
-    callx8  a8
+    call8   _iram_flash_unlock_safe
     movi    a7, 1
     s32i    a7, a5, 0
 1:
@@ -244,6 +475,10 @@ _iram_rom_unlock_and_write:
     movi    a8, ROM_SPIFLASH_WRITE
     callx8  a8
     mov     a2, a10
+    movi    a8, ROM_CACHE_INV_DCACHE_ALL
+    callx8  a8
+    movi    a8, ROM_CACHE_INV_ICACHE_ALL
+    callx8  a8
     l32i    a10, sp, 4
     movi    a8, ROM_CACHE_RESUME_DCACHE
     callx8  a8
@@ -261,13 +496,191 @@ _iram_rom_unlock_and_write:
     .text
 
 /* ----------------------------------------------------------------------------
+ * Internal SAR ADC RNG entropy helpers (ESP-IDF bootloader_random_esp32s3.c).
+ * Used ONLY when 2.4 GHz RF is off (g_s3_phy_up == 0 or g_s3_rf_asleep != 0)
+ * so hal_rng_fill() always has secondary physical entropy in addition to the
+ * 8M RC clock, and restores SAR ADC cleanly so batt/temp reads are unaffected.
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .type _s3_rng_sar_enable, @function
+_s3_rng_sar_enable:
+    entry   sp, 32
+    /* Enable APB_SARADC peripheral clock (bit 28) & clear reset */
+    movi    a4, SYSTEM_BASE_RF
+    movi    a9, (1 << 28)
+    l32i    a8, a4, 0x18
+    or      a8, a8, a9
+    s32i    a8, a4, 0x18
+    l32i    a8, a4, 0x20
+    movi    a10, -1
+    xor     a9, a9, a10
+    and     a8, a8, a9
+    s32i    a8, a4, 0x20
+    memw
+
+    /* Enable SARADC gate in SENS and power up SAR I2C analog bus */
+    movi    a4, SENS_SAR_BASE
+    l32i    a8, a4, 0x104
+    movi    a9, (1 << 30)                   /* SENS_SARADC_CLK_EN */
+    or      a8, a8, a9
+    s32i    a8, a4, 0x104
+
+    movi    a5, 0x60008034                  /* RTC_CNTL_ANA_CONF */
+    l32i    a8, a5, 0
+    movi    a9, 0xFFFBFFFF                  /* clear I2C_RESET_POR_FORCE_PD(18) */
+    and     a8, a8, a9
+    movi    a9, 0x00480000                  /* set I2C_RESET_POR_FORCE_PU(19) | SAR_I2C_PU(22) */
+    or      a8, a8, a9
+    s32i    a8, a5, 0
+    movi    a5, 0x60008000                  /* RTC_CNTL_OPTIONS0 |= BB_I2C_FORCE_PU(7) */
+    l32i    a8, a5, 0
+    movi    a9, 0x80
+    or      a8, a8, a9
+    s32i    a8, a5, 0
+    movi    a5, 0x6000E044                  /* ANA_CONFIG_REG[18]=0, ANA_CONFIG2_REG[16]=1 */
+    l32i    a8, a5, 0
+    movi    a9, ~(1 << 18)
+    and     a8, a8, a9
+    s32i    a8, a5, 0
+    l32i    a8, a5, 4
+    movi    a9, (1 << 16)
+    or      a8, a8, a9
+    s32i    a8, a5, 4
+    memw
+
+    /* Configure APB_SARADC digital controller for internal disconnected noise */
+    movi    a5, APB_SARADC_BASE
+    /* CLKM_CONF (+0x70): CLK_SEL[22:21]=2 (APB), CLK_EN[20]=1, CLKM_DIV_NUM[7:0]=3 */
+    l32i    a8, a5, 0x70
+    movi    a9, ~0x007000FF
+    and     a8, a8, a9
+    movi    a9, 0x00500003
+    or      a8, a8, a9
+    s32i    a8, a5, 0x70
+
+    /* CTRL (+0x00): START_FORCE=0, WORK_MODE=1, SAR_CLK_GATED=1, SAR_CLK_DIV=3, PATT_LEN=0 */
+    l32i    a8, a5, 0x00
+    movi    a9, ~0x007FFFDD
+    and     a8, a8, a9
+    movi    a9, 0x000001C8
+    or      a8, a8, a9
+    s32i    a8, a5, 0x00
+
+    /* SENS_SAR_POWER_XPD_SAR (+0x3C): FORCE_XPD_SAR[30:29] = 3 */
+    l32i    a8, a4, 0x3C
+    movi    a9, 0x60000000
+    or      a8, a8, a9
+    s32i    a8, a4, 0x3C
+
+    /* CTRL2 (+0x04): MEAS_NUM_LIMIT=0, TIMER_TARGET[23:12]=70, TIMER_SEL[11]=1, TIMER_EN=0 */
+    l32i    a8, a5, 0x04
+    movi    a9, ~0x01FFF801
+    and     a8, a8, a9
+    movi    a9, 0x00046800
+    or      a8, a8, a9
+    s32i    a8, a5, 0x04
+
+    /* Pattern tables: channel 0xA (internal test voltage) */
+    movi    a8, 0x00AFFFFF
+    s32i    a8, a5, 0x18                    /* SAR1_PATT_TAB1 */
+    s32i    a8, a5, 0x28                    /* SAR2_PATT_TAB1 */
+
+    /* Route ADC1 to DIG controller, ADC2 arbiter to DIG */
+    l32i    a8, a4, 0x10                    /* SENS_SAR_MEAS1_MUX |= SAR1_DIG_FORCE(31) */
+    movi    a9, 0x80000000
+    or      a8, a8, a9
+    s32i    a8, a4, 0x10
+    l32i    a8, a4, 0x34                    /* SENS_SAR_MEAS2_MUX &= ~SAR2_RTC_FORCE(31) */
+    movi    a9, 0x7FFFFFFF
+    and     a8, a8, a9
+    s32i    a8, a4, 0x34
+    l32i    a8, a5, 0x38                    /* APB_ADC_ARB_CTRL &= ~(FIX_PRI(12)|GRANT_FORCE(5)) */
+    movi    a9, ~((1 << 12) | (1 << 5))
+    and     a8, a8, a9
+    s32i    a8, a5, 0x38
+
+    /* Disable ADC filter: FILTER_CHANNEL0[23:19]=0xD, FILTER_CHANNEL1[18:14]=0xD */
+    l32i    a8, a5, 0x3C
+    movi    a9, ~0x00FFC000
+    and     a8, a8, a9
+    movi    a9, 0x006B4000
+    or      a8, a8, a9
+    s32i    a8, a5, 0x3C
+
+    /* Start APB_SARADC sampling timer (TIMER_EN bit 24) */
+    l32i    a8, a5, 0x04
+    movi    a9, (1 << 24)
+    or      a8, a8, a9
+    s32i    a8, a5, 0x04
+    memw
+
+    /* Select internal test voltage via REGI2C 0x69 reg 7 bits [4:0]:
+     * ENCAL_REF(4)=1, ENT_RTC(3)=0, ENT_TSENS(2)=1, DTEST_RTC(1:0)=0 -> 0x14 */
+    movi    a10, 0x69
+    movi    a11, 1
+    movi    a12, 7
+    movi    a13, 4
+    movi    a14, 0
+    movi    a15, 0x14
+    call8   _s3_i2c_write_mask_safe
+    retw.n
+    .size _s3_rng_sar_enable, .-_s3_rng_sar_enable
+
+    .align 4
+    .type _s3_rng_sar_disable, @function
+_s3_rng_sar_disable:
+    entry   sp, 32
+    /* Clear internal REGI2C test switches (reg 7 bits [4:0] = 0) */
+    movi    a10, 0x69
+    movi    a11, 1
+    movi    a12, 7
+    movi    a13, 4
+    movi    a14, 0
+    movi    a15, 0
+    call8   _s3_i2c_write_mask_safe
+
+    /* Stop APB_SARADC timer & gate digital ADC clock */
+    movi    a5, APB_SARADC_BASE
+    l32i    a8, a5, 0x04
+    movi    a9, ~(1 << 24)                  /* clear TIMER_EN */
+    and     a8, a8, a9
+    s32i    a8, a5, 0x04
+    l32i    a8, a5, 0x70
+    movi    a9, ~(1 << 20)                  /* clear APB_SARADC_CLK_EN */
+    and     a8, a8, a9
+    s32i    a8, a5, 0x70
+
+    /* Return ADC1 to RTC controller & power down SAR FORCE_XPD_SAR */
+    movi    a4, SENS_SAR_BASE
+    l32i    a8, a4, 0x10
+    movi    a9, 0x7FFFFFFF                  /* clear SENS_SAR1_DIG_FORCE */
+    and     a8, a8, a9
+    s32i    a8, a4, 0x10
+    l32i    a8, a4, 0x3C
+    movi    a9, ~(3 << 29)                  /* FORCE_XPD_SAR = 0 */
+    and     a8, a8, a9
+    s32i    a8, a4, 0x3C
+    memw
+    retw.n
+    .size _s3_rng_sar_disable, .-_s3_rng_sar_disable
+
+/* ----------------------------------------------------------------------------
  * void hal_rng_fill(u8 *buf, u32 len)
+ *   ESP-IDF hw_random.c parity:
+ *     - Ensures SYSTEM_WIFI_CLK_RNG_EN (0x60026014[15]) & RTC_CNTL_DIG_CLK8M_EN
+ *       (0x60008074[10]) are enabled.
+ *     - When 2.4 GHz RF is off (g_s3_phy_up == 0 or g_s3_rf_asleep != 0),
+ *       enables SAR ADC disconnected-channel entropy for the duration of the
+ *       fill and restores SAR ADC cleanly on exit.
+ *     - Waits >= APB_CYCLE_WAIT_NUM (1778) APB cycles between 32-bit samples
+ *       using CCOUNT scaled by ets_get_cpu_frequency(), XOR-accumulating
+ *       intermediate WDEV_RND_REG reads across the wait window.
  * ---------------------------------------------------------------------------- */
     .align 4
     .global hal_rng_fill
     .type hal_rng_fill, @function
 hal_rng_fill:
-    entry   sp, 16
+    entry   sp, 48
     beqz    a2, .Lrng_done
     beqz    a3, .Lrng_done
 
@@ -289,27 +702,89 @@ hal_rng_fill:
     j       .Lrng_sim
 
 .Lrng_hw:
-    movi    a4, WDEV_RND_REG
-.Lrng_loop:
-    beqz    a3, .Lrng_done
-    movi    a8, 16
-.Lrng_dly:
-    addi    a8, a8, -1
-    bnez    a8, .Lrng_dly
-
-    l32i    a5, a4, 0
+    /* 1. Ensure RNG clock & 8M RC digital clock entropy source are enabled */
+    movi    a4, SYSCON_WIFI_CLK_EN_RF
+    l32i    a8, a4, 0
+    movi    a9, (1 << 15)                   /* SYSTEM_WIFI_CLK_RNG_EN */
+    or      a8, a8, a9
+    s32i    a8, a4, 0
+    movi    a4, RTC_CNTL_BASE_RF
+    l32i    a8, a4, RTC_CNTL_CLK_CONF_OFF   /* 0x60008074 */
+    movi    a9, (1 << 10)                   /* RTC_CNTL_DIG_CLK8M_EN */
+    or      a8, a8, a9
+    s32i    a8, a4, RTC_CNTL_CLK_CONF_OFF
     memw
 
-    movi    a6, 4
+    /* 2. If 2.4 GHz RF is not actively awake, enable SAR ADC entropy source */
+    movi    a7, 0                           /* sar_enabled = 0 */
+    movi    a8, g_s3_phy_up
+    beqz    a8, .Lrng_en_sar
+    l32i    a8, a8, 0
+    beqz    a8, .Lrng_en_sar
+    movi    a8, g_s3_rf_asleep
+    beqz    a8, .Lrng_calc_wait
+    l32i    a8, a8, 0
+    beqz    a8, .Lrng_calc_wait
+.Lrng_en_sar:
+    call8   _s3_rng_sar_enable
+    movi    a7, 1
+    /* Anchor last_ccount to now so even the first word waits a full 1778 APB cycles */
+    rsr     a8, ccount
+    movi    a9, g_s3_rng_last_ccount
+    s32i    a8, a9, 0
+
+.Lrng_calc_wait:
+    s32i    a7, sp, 0                       /* sp+0 = sar_enabled */
+    /* Compute cpu_to_apb_freq_ratio * 1778:
+     *   10/40/80 MHz CPU (ratio=1) -> 1778 cycles
+     *   160 MHz CPU / 80 MHz APB (ratio=2) -> 3556 cycles
+     *   240 MHz CPU / 80 MHz APB (ratio=3) -> 5334 cycles */
+    movi    a8, ROM_ETS_GET_CPU_FREQ_RF
+    callx8  a8                              /* a10 = cpu_mhz */
+    movi    a6, (RNG_APB_CYCLE_WAIT_NUM * 2)
+    beqz    a10, .Lrng_go                   /* fallback: 3556 cycles */
+    movi    a9, 80
+    bltu    a9, a10, 1f                     /* cpu_mhz > 80? */
+    movi    a6, RNG_APB_CYCLE_WAIT_NUM      /* <= 80 MHz: 1778 cycles */
+    j       .Lrng_go
+1:  movi    a9, 160
+    bgeu    a9, a10, .Lrng_go               /* 81..160 MHz: 3556 cycles */
+    movi    a6, (RNG_APB_CYCLE_WAIT_NUM * 3)/* > 160 MHz: 5334 cycles */
+
+.Lrng_go:
+    movi    a4, WDEV_RND_REG
+    movi    a7, g_s3_rng_last_ccount
+.Lrng_loop:
+    beqz    a3, .Lrng_hw_done
+    l32i    a8, a7, 0                       /* last_ccount */
+    movi    a5, 0                           /* result = 0 */
+.Lrng_wait:
+    rsr     a9, ccount
+    memw
+    l32i    a10, a4, 0
+    xor     a5, a5, a10
+    sub     a11, a9, a8
+    bltu    a11, a6, .Lrng_wait
+    s32i    a9, a7, 0                       /* last_ccount = ccount */
+    memw
+    l32i    a10, a4, 0
+    xor     a5, a5, a10                     /* result ^ WDEV_RND_REG */
+
+    movi    a10, 4
 .Lrng_byte:
-    beqz    a3, .Lrng_done
+    beqz    a3, .Lrng_hw_done
     s8i     a5, a2, 0
     srli    a5, a5, 8
     addi    a2, a2, 1
     addi    a3, a3, -1
-    addi    a6, a6, -1
-    bnez    a6, .Lrng_byte
+    addi    a10, a10, -1
+    bnez    a10, .Lrng_byte
     j       .Lrng_loop
+
+.Lrng_hw_done:
+    l32i    a7, sp, 0
+    beqz    a7, .Lrng_done
+    call8   _s3_rng_sar_disable
 
 .Lrng_done:
     retw.n
@@ -330,7 +805,7 @@ hal_rng_fill:
     .global hal_read_batt_mv
     .type hal_read_batt_mv, @function
 hal_read_batt_mv:
-    entry   sp, 48
+    entry   sp, 64
 
     movi    a4, g_esp_sim_flash_ptr
     l32i    a4, a4, 0
@@ -444,14 +919,16 @@ hal_read_batt_mv:
     call8   hal_delay_ms
 
 .Lbatt_adc_cfg:
-    /* Run one-time ADC/eFuse/REGI2C/SENS init only once (at boot before Wi-Fi PHY!) */
+    /* Cache immutable eFuse cal_code/init_code & GPIO analog routing once,
+     * but ALWAYS re-assert analog I2C (0x6000E044/48, REGI2C 0x69) and SENS_SAR
+     * on every call so Wi-Fi/BLE PHY bringup or SAR RNG can never drift VBAT! */
     movi    a4, g_batt_cal_code
     l32i    a6, a4, 0
     beqz    a6, .Lbatt_init_once
     s32i    a6, sp, 8
-    movi    a4, SENS_SAR_BASE
-    l32i    a5, sp, 4               /* ch (0..9) */
-    j       .Lbatt_sample
+    movi    a4, g_batt_init_code
+    l32i    a5, a4, 0
+    j       .Lbatt_reassert_hw
 
 .Lbatt_init_once:
     /* 1. Enable APB_SARADC clock (bit 28) & clear reset in SYSTEM_PERIP_CLK_EN0/RST_EN0 */
@@ -473,6 +950,16 @@ hal_read_batt_mv:
     movi    a9, 0xC0000000          /* IOMUX_CLK_EN(31) | SARADC_CLK_EN(30) */
     or      a8, a8, a9
     s32i    a8, a4, 0x104
+    memw
+    /* One-time SAR_SARADC_RESET(30) pulse to clear any stuck boot RTC FSM */
+    l32i    a8, a4, 0x108
+    movi    a9, (1 << 30)
+    or      a8, a8, a9
+    s32i    a8, a4, 0x108
+    memw
+    movi    a9, ~(1 << 30)
+    and     a8, a8, a9
+    s32i    a8, a4, 0x108
     memw
 
     l32i    a5, sp, 0               /* pin (1..20) */
@@ -558,8 +1045,23 @@ hal_read_batt_mv:
     movi    a6, 1100
 .Lbatt_ef_ok:
     s32i    a6, sp, 8               /* sp+8 = cal_code */
+    movi    a8, g_batt_init_code
+    s32i    a5, a8, 0
+    movi    a8, g_batt_cal_code
+    s32i    a6, a8, 0
 
-    /* 4. Apply SAR1/SAR2 DREF=4 & initial_code via ROM I2C (REGI2C_SAR_I2C = 0x69, host=1) */
+.Lbatt_reassert_hw:
+    /* 4. Re-assert APB_SARADC clock + analog I2C + REGI2C 0x69 DREF/init_code on every call */
+    movi    a4, SYSTEM_BASE_RF
+    movi    a9, (1 << 28)
+    l32i    a8, a4, 0x18
+    or      a8, a8, a9
+    s32i    a8, a4, 0x18
+    l32i    a8, a4, 0x20
+    movi    a10, -1
+    xor     a9, a9, a10
+    and     a8, a8, a9
+    s32i    a8, a4, 0x20
     movi    a4, 0x60008034          /* RTC_CNTL_ANA_CONF: power up I2C_RESET_POR & SAR_I2C_PU */
     l32i    a8, a4, 0
     movi    a9, 0xFFFBFFFF          /* clear bit 18 (I2C_RESET_POR_FORCE_PD) */
@@ -596,6 +1098,7 @@ hal_read_batt_mv:
     movi    a14, 4
     movi    a15, 4
     call8   _s3_i2c_write_mask_safe
+    bnez    a10, .Lbatt_i2c_busy
     extui   a15, a5, 8, 4
     movi    a10, 0x69
     movi    a11, 1
@@ -603,6 +1106,7 @@ hal_read_batt_mv:
     movi    a13, 3
     movi    a14, 0
     call8   _s3_i2c_write_mask_safe
+    bnez    a10, .Lbatt_i2c_busy
     extui   a15, a5, 0, 8
     movi    a10, 0x69
     movi    a11, 1
@@ -610,6 +1114,7 @@ hal_read_batt_mv:
     movi    a13, 7
     movi    a14, 0
     call8   _s3_i2c_write_mask_safe
+    bnez    a10, .Lbatt_i2c_busy
     /* Ensure internal GND calibration switch is off (reg 7, bit 5 for SAR1 / bit 7 for SAR2) */
     movi    a10, 0x69
     movi    a11, 1
@@ -620,22 +1125,14 @@ hal_read_batt_mv:
 2:  mov     a14, a13
     movi    a15, 0
     call8   _s3_i2c_write_mask_safe
+    bnez    a10, .Lbatt_i2c_busy
 
-    /* 5. Configure SENS (0x60008800) for RTC SW ADC1/ADC2 oneshot @ 11dB attenuation */
+    /* 5. Re-assert SENS (0x60008800) for RTC SW ADC1/ADC2 oneshot @ 11dB attenuation */
     movi    a4, SENS_SAR_BASE
     l32i    a8, a4, 0x104           /* SAR_PERI_CLK_GATE_CONF |= SARADC_CLK_EN(30) */
     movi    a9, (1 << 30)
     or      a8, a8, a9
     s32i    a8, a4, 0x104
-    memw
-    l32i    a8, a4, 0x108           /* Pulse SAR_SARADC_RESET(30) to clear any stuck RTC FSM */
-    or      a8, a8, a9
-    s32i    a8, a4, 0x108
-    memw
-    movi    a9, ~(1 << 30)
-    and     a8, a8, a9
-    s32i    a8, a4, 0x108
-    memw
     l32i    a8, a4, 0x3C            /* SAR_POWER_XPD_SAR |= SARCLK_EN(31)|FORCE_XPD_SAR=3(30:29) */
     movi    a9, 0xE0000000
     or      a8, a8, a9
@@ -703,9 +1200,6 @@ hal_read_batt_mv:
 
 .Lbatt_save_cal:
     memw
-    movi    a8, g_batt_cal_code
-    l32i    a9, sp, 8
-    s32i    a9, a8, 0
 
 .Lbatt_sample:
     /* 6. Take 16 oneshot samples and average (sum >> 4) */
@@ -901,6 +1395,22 @@ hal_read_batt_mv:
     s32i    a6, sp, 16
     j       .Lbatt_en_ctrl
 
+.Lbatt_i2c_busy:
+    /* BLE RFPLL I2C host-1 remained busy: turn off divider switch & return cached voltage */
+    l32i    a5, sp, 12
+    l32i    a6, sp, 16
+    movi    a8, 0xFF
+    beq     a5, a8, 1f
+    mov     a10, a5
+    movi    a8, 1
+    xor     a11, a6, a8
+    call8   hal_gpio_write
+1:  movi    a4, g_batt_rep_mv
+    l32i    a2, a4, 0
+    bnez    a2, 2f
+    movi    a2, 3850
+2:  retw.n
+
 .Lbatt_nom:
     movi    a2, 3850
     retw.n
@@ -940,37 +1450,86 @@ hal_is_sim:
 1:  retw.n
     .size hal_is_sim, .-hal_is_sim
 
+/* ----------------------------------------------------------------------------
+ * void hal_s3_cpu_drop_xtal40(void)
+ *   Indirection for s3_ble_ctrl_stop() -> hal_cpu_set_xtal40() so coex unit
+ *   tests (which link app_common.o without wdt_clk.o) keep weak resolution.
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_s3_cpu_drop_xtal40, "ax", @progbits
+    .align 4
+    .literal_position
+    .global hal_s3_cpu_drop_xtal40
+    .type hal_s3_cpu_drop_xtal40, @function
+hal_s3_cpu_drop_xtal40:
+    entry   sp, 32
+    movi    a8, hal_cpu_set_xtal40
+    beqz    a8, 1f
+    callx8  a8
+1:  retw.n
+    .size hal_s3_cpu_drop_xtal40, .-hal_s3_cpu_drop_xtal40
+
     .text
 
 /* ----------------------------------------------------------------------------
- * RF-5: _s3_i2c_write_mask_safe(block, host, reg, msb, lsb, val)
- *   When BLE HW auto-hop is active (g_s3_ble_running != 0), masks Level-1 BLE
- *   IRQs and pauses HW auto-hop (0x6000E0C4 bit 25) around I2C host-1 writes.
+ * RF-5 / B21: u32 _s3_i2c_write_mask_safe(block, host, reg, msb, lsb, val)
+ *   Returns 0 on success, 1 if BLE HW RFPLL auto-hop / ET slot stayed busy
+ *   (bails cleanly WITHOUT touching I2C host-1 or corrupting BLE hopping).
+ *   When BLE is active (g_s3_ble_running != 0):
+ *     1. Waits briefly (up to ~2 ms, unmasking IRQs between retries) for
+ *        _s3_et_is_active() == 0 under rsil 3.
+ *     2. Pauses HW auto-hop (0x6000E0C4 bit 25), waits for 0x6000E168[31]==0;
+ *        on timeout, restores exact 0x6000E0C4 & PS.INTLEVEL and returns 1!
+ *     3. Performs ROM_I2C_WRITE_MASK, restores 0x6000E0C4 & PS.INTLEVEL -> 0.
  * ---------------------------------------------------------------------------- */
     .section .text._s3_i2c_write_mask_safe, "ax", @progbits
     .align 4
     .literal_position
     .type _s3_i2c_write_mask_safe, @function
 _s3_i2c_write_mask_safe:
-    entry   sp, 32
+    entry   sp, 48
     movi    a8, g_s3_ble_running
     beqz    a8, .Li2cs_direct
     l32i    a8, a8, 0
     beqz    a8, .Li2cs_direct
 
+    /* Wait for an idle RWBLE Exchange Table window (matching s3_bt_track_rfpll) */
+    movi    a9, 40
+    s32i    a9, sp, 8               /* retries = 40 (~2 ms max) */
+.Li2cs_try:
     rsil    a8, 3                   /* mask Level-1 BLE IRQs 12/13 */
-    s32i    a8, sp, 0
-    movi    a9, 0
-    s32i    a9, sp, 4               /* paused = 0 */
+    s32i    a8, sp, 0               /* saved PS */
+    movi    a8, _s3_et_is_active
+    beqz    a8, .Li2cs_pause
+    callx8  a8
+    beqz    a10, .Li2cs_pause       /* ET & RFPLL idle under IRQ mask! */
+    /* Active BLE slot: restore PS.INTLEVEL so RWBLE ISR can finish cleanly */
+    l32i    a8, sp, 0
+    extui   a8, a8, 0, 4
+    rsr     a9, ps
+    movi    a10, ~0xF
+    and     a9, a9, a10
+    or      a9, a9, a8
+    wsr     a9, ps
+    rsync
+    l32i    a9, sp, 8
+    addi    a9, a9, -1
+    beqz    a9, .Li2cs_busy_out
+    s32i    a9, sp, 8
+    movi    a10, 50
+    movi    a8, ROM_ETS_DELAY_US_RF
+    callx8  a8
+    j       .Li2cs_try
+
+.Li2cs_pause:
     movi    a8, 0x6000E0C4
     l32i    a9, a8, 0
-    bbsi    a9, 25, .Li2cs_call
+    s32i    a9, sp, 4               /* save exact old 0x6000E0C4 */
+    bbsi    a9, 25, .Li2cs_wait_hw
     movi    a10, 0x02000000         /* set bit 25 (disable HW auto-hop) */
     or      a9, a9, a10
     s32i    a9, a8, 0
     memw
-    movi    a9, 1
-    s32i    a9, sp, 4               /* paused = 1 */
+.Li2cs_wait_hw:
     movi    a8, 0x6000E168          /* wait until HW freq-set busy (bit 31) clears */
     movi    a10, 2000
 1:  memw
@@ -978,6 +1537,22 @@ _s3_i2c_write_mask_safe:
     bgez    a9, .Li2cs_call
     addi    a10, a10, -1
     bnez    a10, 1b
+    /* Timed out while HW sequencer busy -> restore exact 0x6000E0C4 & bail cleanly! */
+    movi    a8, 0x6000E0C4
+    l32i    a9, sp, 4
+    s32i    a9, a8, 0
+    memw
+    l32i    a8, sp, 0
+    extui   a8, a8, 0, 4
+    rsr     a9, ps
+    movi    a10, ~0xF
+    and     a9, a9, a10
+    or      a9, a9, a8
+    wsr     a9, ps
+    rsync
+.Li2cs_busy_out:
+    movi    a2, 1
+    retw.n
 
 .Li2cs_call:
     mov     a10, a2
@@ -989,15 +1564,11 @@ _s3_i2c_write_mask_safe:
     movi    a8, ROM_I2C_WRITE_MASK
     callx8  a8
 
-    l32i    a9, sp, 4
-    beqz    a9, 2f
     movi    a8, 0x6000E0C4
-    l32i    a9, a8, 0
-    movi    a10, 0xFDFFFFFF         /* clear bit 25 (resume HW auto-hop) */
-    and     a9, a9, a10
+    l32i    a9, sp, 4               /* restore exact 0x6000E0C4 */
     s32i    a9, a8, 0
     memw
-2:  l32i    a8, sp, 0
+    l32i    a8, sp, 0
     extui   a8, a8, 0, 4            /* restore ONLY PS.INTLEVEL[3:0] */
     rsr     a9, ps
     movi    a10, ~0xF
@@ -1005,6 +1576,7 @@ _s3_i2c_write_mask_safe:
     or      a9, a9, a8
     wsr     a9, ps
     rsync
+    movi    a2, 0
     retw.n
 
 .Li2cs_direct:
@@ -1016,6 +1588,7 @@ _s3_i2c_write_mask_safe:
     mov     a15, a7
     movi    a8, ROM_I2C_WRITE_MASK
     callx8  a8
+    movi    a2, 0
     retw.n
     .size _s3_i2c_write_mask_safe, .-_s3_i2c_write_mask_safe
 
@@ -1105,6 +1678,7 @@ hal_read_temp_dC:
     movi    a14, 0
     movi    a15, 0xF
     call8   _s3_i2c_write_mask_safe
+    bnez    a10, .Lts_inv           /* bail cleanly if BLE RFPLL stayed busy */
 
 .Lts_measure:
     movi    a4, SENS_SAR_BASE
@@ -1122,9 +1696,29 @@ hal_read_temp_dC:
     s32i    a8, a4, 0x50
     memw
 
-    /* Wait 1 ms (>300 us recommended by ESP-IDF) for analog bias to settle */
+    /* Wait >= 1 ms (>300 us recommended by ESP-IDF) for analog bias to settle.
+     * While BLE is active, pump hal_ble_poll() instead of blind busy-waiting. */
+    movi    a8, g_s3_ble_running
+    beqz    a8, .Lts_delay_plain
+    l32i    a8, a8, 0
+    beqz    a8, .Lts_delay_plain
+    movi    a8, hal_ble_poll
+    beqz    a8, .Lts_delay_plain
+    call8   hal_millis
+    mov     a7, a10                 /* a7 = start_ms */
+.Lts_settle_lp:
+    call8   hal_millis
+    mov     a6, a10
+    mov     a10, a6
+    movi    a8, hal_ble_poll
+    callx8  a8
+    sub     a8, a6, a7
+    bltui   a8, 2, .Lts_settle_lp
+    j       .Lts_trig_dump
+.Lts_delay_plain:
     movi    a10, 1
     call8   hal_delay_ms
+.Lts_trig_dump:
 
     /* Trigger DUMP_OUT (bit 24) and poll READY (bit 8) */
     movi    a8, 0x01C18000
@@ -1401,11 +1995,24 @@ esp_fops_read:
     .type esp_fops_write, @function
 esp_fops_write:
     entry   sp, 32
-    mov     a10, a3
+    beqz    a5, .Lxfow_ok
+    /* Refuse real-flash writes into bootloader / partition table (0x0000..0x8FFF) */
+    movi    a8, g_esp_sim_flash_ptr
+    l32i    a8, a8, 0
+    bnez    a8, 1f
+    movi    a8, 0x9000
+    bltu    a3, a8, .Lxfow_err
+1:  mov     a10, a3
     mov     a11, a4
     mov     a12, a5
     call8   hal_flash_write
     mov     a2, a10
+    retw.n
+.Lxfow_ok:
+    movi    a2, 0
+    retw.n
+.Lxfow_err:
+    movi    a2, 1
     retw.n
     .size esp_fops_write, .-esp_fops_write
 
@@ -1415,17 +2022,33 @@ esp_fops_erase:
     /* a2=ctx, a3=addr, a4=len -> 0=ok, non-zero=err */
     entry   sp, 32
     beqz    a4, .Lxfoe_ok
-    add     a5, a3, a4              /* end */
+    /* Refuse real-flash erases into bootloader / partition table (0x0000..0x8FFF) */
+    movi    a8, g_esp_sim_flash_ptr
+    l32i    a8, a8, 0
+    bnez    a8, 1f
+    movi    a8, 0x9000
+    bltu    a3, a8, .Lxfoe_deny
+1:  add     a5, a3, a4              /* end */
+    bltu    a5, a3, .Lxfoe_deny
 .Lxfoe_loop:
     bgeu    a3, a5, .Lxfoe_ok
     mov     a10, a3
     call8   hal_flash_erase_sector
     bnez    a10, .Lxfoe_err
-    movi    a8, 4096
+    movi    a8, g_esp_sim_flash_ptr
+    l32i    a8, a8, 0
+    bnez    a8, 2f
+    movi    a8, hal_wdt_feed
+    beqz    a8, 2f
+    callx8  a8
+2:  movi    a8, 4096
     add     a3, a3, a8
     j       .Lxfoe_loop
 .Lxfoe_ok:
     movi    a2, 0
+    retw.n
+.Lxfoe_deny:
+    movi    a2, 1
     retw.n
 .Lxfoe_err:
     mov     a2, a10
@@ -1488,6 +2111,62 @@ _esp_parse_entry:
     retw.n
     .size _esp_parse_entry, .-_esp_parse_entry
 
+/* Internal: u32 _esp_ranges_overlap(b1=a2, s1=a3, b2=a4, s2=a5) -> 1=overlap, 0=disjoint */
+    .align 4
+    .type _esp_ranges_overlap, @function
+_esp_ranges_overlap:
+    entry   sp, 16
+    beqz    a3, .Lxro_no
+    beqz    a5, .Lxro_no
+    add     a6, a2, a3              /* e1 */
+    bltu    a6, a2, .Lxro_yes       /* overflow -> conservative overlap */
+    add     a7, a4, a5              /* e2 */
+    bltu    a7, a4, .Lxro_yes
+    bgeu    a4, a6, .Lxro_no        /* b2 >= e1 -> disjoint */
+    bgeu    a2, a7, .Lxro_no        /* b1 >= e2 -> disjoint */
+.Lxro_yes:
+    movi    a2, 1
+    retw.n
+.Lxro_no:
+    movi    a2, 0
+    retw.n
+    .size _esp_ranges_overlap, .-_esp_ranges_overlap
+
+/* Internal: u32 _esp_overlaps_ota(base=a2, size=a3, ota0_b=a4, ota0_s=a5, ota1_b=a6, ota1_s=a7)
+ * Returns 1 if [base, base+size) overlaps <0x10000, otadata, ota_0, or ota_1; else 0. */
+    .align 4
+    .type _esp_overlaps_ota, @function
+_esp_overlaps_ota:
+    entry   sp, 32
+    beqz    a3, .Lxoo_yes
+    movi    a8, 0x10000
+    bltu    a2, a8, .Lxoo_yes       /* never touch bootloader / pt / otadata region */
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    mov     a13, a5
+    call8   _esp_ranges_overlap
+    bnez    a10, .Lxoo_yes
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a6
+    mov     a13, a7
+    call8   _esp_ranges_overlap
+    bnez    a10, .Lxoo_yes
+    movi    a8, g_esp_otadata_base
+    l32i    a12, a8, 0
+    movi    a13, 0x2000
+    mov     a10, a2
+    mov     a11, a3
+    call8   _esp_ranges_overlap
+    bnez    a10, .Lxoo_yes
+    movi    a2, 0
+    retw.n
+.Lxoo_yes:
+    movi    a2, 1
+    retw.n
+    .size _esp_overlaps_ota, .-_esp_overlaps_ota
+
 /* ============================================================================
  * u32 hal_esp_ota_init(void) -> booted_slot (0 or 1)
  * ============================================================================ */
@@ -1495,8 +2174,12 @@ _esp_parse_entry:
     .global hal_esp_ota_init
     .type hal_esp_ota_init, @function
 hal_esp_ota_init:
-    entry   sp, 96
-    /* sp+0..31: e0 / pt entry, sp+32..63: e1 */
+    entry   sp, 128
+    /* sp+0..31: e0 / pt entry, sp+32..63: e1, sp+64: fb_base, sp+68: fb_size */
+    movi    a8, 0
+    s32i    a8, sp, 64              /* fb_base = 0 */
+    s32i    a8, sp, 68              /* fb_size = 0 */
+
     movi    a8, DEF_OTADATA_BASE
     movi    a9, g_esp_otadata_base
     s32i    a8, a9, 0
@@ -1513,6 +2196,8 @@ hal_esp_ota_init:
     movi    a5, DEF8_OTA1_SIZE
     movi    a8, DEF8_MC_BASE
     movi    a9, g_esp_mc_base;   s32i a8, a9, 0
+    movi    a8, DEF_MC_SIZE
+    movi    a9, g_esp_mc_size;   s32i a8, a9, 0
     movi    a8, DEF8_COMP_BASE
     movi    a9, g_esp_comp_base; s32i a8, a9, 0
     movi    a8, DEF8_COMP_SIZE
@@ -1525,6 +2210,8 @@ hal_esp_ota_init:
     movi    a5, DEF16_OTA1_SIZE
     movi    a8, DEF16_MC_BASE
     movi    a9, g_esp_mc_base;   s32i a8, a9, 0
+    movi    a8, DEF_MC_SIZE
+    movi    a9, g_esp_mc_size;   s32i a8, a9, 0
     movi    a8, DEF16_COMP_BASE
     movi    a9, g_esp_comp_base; s32i a8, a9, 0
     movi    a8, DEF16_COMP_SIZE
@@ -1537,6 +2224,8 @@ hal_esp_ota_init:
     movi    a5, DEF4_OTA1_SIZE
     movi    a8, DEF4_MC_BASE
     movi    a9, g_esp_mc_base;   s32i a8, a9, 0
+    movi    a8, DEF_MC_SIZE
+    movi    a9, g_esp_mc_size;   s32i a8, a9, 0
     movi    a8, DEF4_COMP_BASE
     movi    a9, g_esp_comp_base; s32i a8, a9, 0
     movi    a8, DEF4_COMP_SIZE
@@ -1594,21 +2283,37 @@ hal_esp_ota_init:
     bnez    a14, 3f
     movi    a14, g_esp_mc_base
     s32i    a10, a14, 0
+    movi    a14, g_esp_mc_size
+    s32i    a11, a14, 0
     j       .Lxeoi_next
 3:
     movi    a14, 0x706D6F63         /* "comp" */
-    bne     a12, a14, .Lxeoi_next
+    bne     a12, a14, 4f
     movi    a14, 0x6F696E61         /* "anio" */
-    bne     a13, a14, .Lxeoi_next
+    bne     a13, a14, 4f
     l8ui    a14, sp, 20
     movi    a15, 0x6E               /* 'n' */
-    bne     a14, a15, .Lxeoi_next
+    bne     a14, a15, 4f
     l8ui    a14, sp, 21
-    bnez    a14, .Lxeoi_next
+    bnez    a14, 4f
     movi    a14, g_esp_comp_base
     s32i    a10, a14, 0
     movi    a14, g_esp_comp_size
     s32i    a11, a14, 0
+    j       .Lxeoi_next
+4:
+    /* Record largest FAT(0x81)/SPIFFS(0x82)/LittleFS(0x83) data partition as safe
+     * fallback if default meshcore/companion offsets collide with ota_0/ota_1. */
+    movi    a14, 0x81
+    bltu    a9, a14, .Lxeoi_next
+    movi    a14, 0x83
+    bltu    a14, a9, .Lxeoi_next
+    movi    a14, DEF_MC_SIZE
+    bltu    a11, a14, .Lxeoi_next
+    l32i    a14, sp, 68
+    bgeu    a14, a11, .Lxeoi_next
+    s32i    a10, sp, 64             /* fb_base */
+    s32i    a11, sp, 68             /* fb_size */
 
 .Lxeoi_next:
     addi    a6, a6, 32
@@ -1616,6 +2321,91 @@ hal_esp_ota_init:
     j       .Lxeoi_pt
 
 .Lxeoi_pt_done:
+    /* Validate fallback data partition doesn't overlap ota_0 / ota_1 / otadata */
+    l32i    a10, sp, 64
+    l32i    a11, sp, 68
+    beqz    a11, .Lxeoi_chk_mc
+    mov     a12, a2
+    mov     a13, a3
+    mov     a14, a4
+    mov     a15, a5
+    call8   _esp_overlaps_ota
+    beqz    a10, .Lxeoi_chk_mc
+    movi    a8, 0
+    s32i    a8, sp, 64
+    s32i    a8, sp, 68
+
+.Lxeoi_chk_mc:
+    /* Guard g_esp_mc_base/size against overlapping ota_0 / ota_1 (C5) */
+    movi    a8, g_esp_mc_base
+    l32i    a10, a8, 0
+    movi    a9, g_esp_mc_size
+    l32i    a11, a9, 0
+    mov     a12, a2
+    mov     a13, a3
+    mov     a14, a4
+    mov     a15, a5
+    call8   _esp_overlaps_ota
+    beqz    a10, .Lxeoi_chk_comp
+
+    /* Collision! Relocate meshcore (64 KiB) into safe spiffs/littlefs fallback if available,
+     * otherwise zero both base & size so firmware NEVER overwrites ota_0/ota_1. */
+    l32i    a6, sp, 64              /* fb_base */
+    l32i    a7, sp, 68              /* fb_size */
+    movi    a8, DEF_MC_SIZE
+    bltu    a7, a8, .Lxeoi_zero_mc
+    movi    a9, g_esp_mc_base;  s32i a6, a9, 0
+    movi    a9, g_esp_mc_size;  s32i a8, a9, 0
+    add     a6, a6, a8
+    sub     a7, a7, a8
+    s32i    a6, sp, 64
+    s32i    a7, sp, 68
+    j       .Lxeoi_chk_comp
+.Lxeoi_zero_mc:
+    movi    a8, 0
+    movi    a9, g_esp_mc_base;  s32i a8, a9, 0
+    movi    a9, g_esp_mc_size;  s32i a8, a9, 0
+
+.Lxeoi_chk_comp:
+    /* Guard g_esp_comp_base/size against overlapping ota_0 / ota_1 / meshcore (C5) */
+    movi    a8, g_esp_comp_base
+    l32i    a10, a8, 0
+    movi    a9, g_esp_comp_size
+    l32i    a11, a9, 0
+    mov     a12, a2
+    mov     a13, a3
+    mov     a14, a4
+    mov     a15, a5
+    call8   _esp_overlaps_ota
+    bnez    a10, .Lxeoi_reloc_comp
+    movi    a8, g_esp_comp_base
+    l32i    a10, a8, 0
+    movi    a9, g_esp_comp_size
+    l32i    a11, a9, 0
+    movi    a8, g_esp_mc_base
+    l32i    a12, a8, 0
+    movi    a9, g_esp_mc_size
+    l32i    a13, a9, 0
+    call8   _esp_ranges_overlap
+    beqz    a10, .Lxeoi_rd_ota
+
+.Lxeoi_reloc_comp:
+    l32i    a6, sp, 64              /* remaining fb_base */
+    l32i    a7, sp, 68              /* remaining fb_size */
+    movi    a8, DEF_MC_SIZE
+    bltu    a7, a8, .Lxeoi_zero_comp
+    movi    a8, FB_COMP_MAX_SIZE
+    bgeu    a8, a7, 1f
+    mov     a7, a8
+1:  movi    a9, g_esp_comp_base; s32i a6, a9, 0
+    movi    a9, g_esp_comp_size; s32i a7, a9, 0
+    j       .Lxeoi_rd_ota
+.Lxeoi_zero_comp:
+    movi    a8, 0
+    movi    a9, g_esp_comp_base; s32i a8, a9, 0
+    movi    a9, g_esp_comp_size; s32i a8, a9, 0
+
+.Lxeoi_rd_ota:
     movi    a8, g_esp_otadata_base
     l32i    a6, a8, 0
     mov     a10, a6
@@ -1785,6 +2575,11 @@ hal_esp_ota_boot_trial:
     entry   sp, 96
     movi    a8, g_esp_mc_base
     l32i    a2, a8, 0
+    beqz    a2, .Lxebt_norm
+    movi    a8, g_esp_mc_size
+    l32i    a8, a8, 0
+    movi    a9, 0xA000
+    bltu    a8, a9, .Lxebt_norm
     movi    a8, 0x8000
     add     a2, a2, a8              /* addr0 */
     movi    a8, 0x1000
@@ -1902,6 +2697,11 @@ hal_esp_ota_confirm:
     entry   sp, 96
     movi    a8, g_esp_mc_base
     l32i    a2, a8, 0
+    beqz    a2, .Lxec_ota
+    movi    a8, g_esp_mc_size
+    l32i    a8, a8, 0
+    movi    a9, 0xA000
+    bltu    a8, a9, .Lxec_ota
     movi    a8, 0x8000
     add     a2, a2, a8
     movi    a8, 0x1000
@@ -2015,7 +2815,13 @@ esp_vt_erase:
     mov     a10, a5
     call8   hal_flash_erase_sector
     bnez    a10, .Lxvte_err
-    movi    a8, 4096
+    movi    a8, g_esp_sim_flash_ptr
+    l32i    a8, a8, 0
+    bnez    a8, 1f
+    movi    a8, hal_wdt_feed
+    beqz    a8, 1f
+    callx8  a8
+1:  movi    a8, 4096
     add     a5, a5, a8
     j       .Lxvte_loop
 .Lxvte_ok:
@@ -2110,6 +2916,11 @@ esp_vt_activate:
 
     movi    a8, g_esp_mc_base
     l32i    a5, a8, 0
+    beqz    a5, .Lxvta_err
+    movi    a8, g_esp_mc_size
+    l32i    a8, a8, 0
+    movi    a9, 0xA000
+    bltu    a8, a9, .Lxvta_err
     movi    a8, 0x8000
     add     a5, a5, a8              /* addr0 */
     movi    a8, 0x1000

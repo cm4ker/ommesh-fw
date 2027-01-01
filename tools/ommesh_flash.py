@@ -256,7 +256,63 @@ def _parse_esp_partitions(table_bytes: bytes) -> dict[str, dict]:
             "ESP partition table at 0x8000 does not contain an ota_0 partition — "
             "use --mode merged to install bootloader and partition table"
         )
+    _validate_esp_ommesh_partitions(parts)
     return parts
+
+
+def _esp_ranges_overlap(off_a: int, size_a: int, off_b: int, size_b: int) -> bool:
+    if size_a <= 0 or size_b <= 0:
+        return False
+    return off_a < (off_b + size_b) and off_b < (off_a + size_a)
+
+
+def _validate_esp_ommesh_partitions(parts: dict[str, dict]) -> None:
+    """Verify the device has ommesh-fw's meshcore/companion layout with no OTA overlap.
+
+    Refuses --mode app on stock Arduino/ESP-IDF tables (e.g. default_16MB.csv with
+    ota_0/ota_1/spiffs) where fallback storage addresses would collide with ota_0/ota_1.
+    """
+    mc = parts.get("meshcore")
+    comp = parts.get("companion")
+    missing = []
+    if mc is None or mc.get("type") != 1 or mc.get("size", 0) < 0x10000:
+        missing.append("meshcore")
+    if comp is None or comp.get("type") != 1 or comp.get("size", 0) < 0x10000:
+        missing.append("companion")
+    if missing:
+        found_names = ", ".join(k for k in parts if not k.startswith("__")) or "(none)"
+        stock_hint = ""
+        if any(k in parts for k in ("spiffs", "littlefs", "ffat", "coredump")):
+            stock_hint = " (looks like a stock non-ommesh layout such as default_16MB.csv)"
+        raise RuntimeError(
+            f"ESP partition table at 0x8000 is missing ommesh-fw data partition(s) {', '.join(missing)}"
+            f" [found: {found_names}]{stock_hint} — refusing --mode app to avoid storage/OTA collision; "
+            "re-run with --mode merged for a clean install"
+        )
+
+    protected = [
+        ("boot/pt", {"offset": 0, "size": 0x10000}),
+        ("ota_0", parts["__ota_0__"]),
+    ]
+    if "__ota_1__" in parts:
+        protected.append(("ota_1", parts["__ota_1__"]))
+    if "__otadata__" in parts:
+        protected.append(("otadata", parts["__otadata__"]))
+
+    for st_name, st_rec in (("meshcore", mc), ("companion", comp)):
+        for p_name, p_rec in protected:
+            if _esp_ranges_overlap(st_rec["offset"], st_rec["size"], p_rec["offset"], p_rec["size"]):
+                raise RuntimeError(
+                    f"ESP partition '{st_name}' (0x{st_rec['offset']:x}+0x{st_rec['size']:x}) overlaps "
+                    f"'{p_name}' (0x{p_rec['offset']:x}+0x{p_rec['size']:x}) — refusing --mode app; "
+                    "re-run with --mode merged for a clean install"
+                )
+    if _esp_ranges_overlap(mc["offset"], mc["size"], comp["offset"], comp["size"]):
+        raise RuntimeError(
+            f"ESP partitions 'meshcore' (0x{mc['offset']:x}+0x{mc['size']:x}) and "
+            f"'companion' (0x{comp['offset']:x}+0x{comp['size']:x}) overlap — refusing --mode app; "
+            "re-run with --mode merged for a clean install"
+        )
 
 
 def _select_esp_active_slot(parts: dict[str, dict], otadata_bytes: bytes | None) -> tuple[str, int, int]:

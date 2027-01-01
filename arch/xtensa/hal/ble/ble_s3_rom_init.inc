@@ -95,6 +95,10 @@
     .weak mc_wifi_rt_is_awake
     .weak hal_cpu_boost_enter
     .weak hal_cpu_boost_exit
+    .weak hal_s3_cpu_drop_xtal40
+    .weak g_s3_phy_up
+    .weak g_s3_phy_funs
+    .weak g_esp_sim_flash_ptr
 
 /* --- Static BSS State & Cooperative Pool for ROM BLE Controller --- */
     .section .bss.s3_ble_ctrl, "aw", @nobits
@@ -115,6 +119,7 @@ g_s3_llm_act_cfg0:      .space 64           /* legacy adv set 0 param block for 
 g_s3_int_nest_sp:       .space 4            /* critical section PS nesting depth */
 g_s3_int_nest_ps:       .space 64           /* up to 16 nested PS saves */
 g_s3_prng_state:        .space 4
+g_s3_osi_rand_ccount:   .space 4
 g_s3_ble_sched_pend:    .space 4            /* cooperative r_rwip_schedule pending flag */
 g_s3_ble_adv_em_buf:    .space 4            /* EM offset of current ADV data buffer */
 g_s3_ble_srsp_em_buf:   .space 4            /* EM offset of current SCAN_RSP buffer */
@@ -185,7 +190,7 @@ g_s3_bt_cfg:
     .word 0                         /* +24 hci_tl_funcs = NULL */
     .byte 0                         /* +28 txant_dft = 0 */
     .byte 0                         /* +29 rxant_dft = 0 */
-    .byte 12                        /* +30 txpwr_dft = +9 dBm */
+    .byte 11                        /* +30 txpwr_dft = +9 dBm (ESP_PWR_LVL_P9) */
     .byte 0                         /* +31 pad */
     .word 0x00000001                /* +32 cfg_mask */
     .byte 0                         /* +36 scan_duplicate_mode */
@@ -457,18 +462,41 @@ s3_osi_srand:
 
     .align 4
 s3_osi_rand:
-    entry   sp, 16
-    /* The controller takes session key and IV parts from here: mix in the hardware generator,
-     * which has full entropy while the radio is on. The state only smooths fast reads. */
-    movi    a4, 0x6003507C          /* WDEV_RND_REG */
+    entry   sp, 32
+    /* The controller takes session key and IV parts from here: enforce ESP-IDF
+     * APB_CYCLE_WAIT_NUM (1778 APB cycles, ~22.2 us @ 80 MHz APB) spacing via
+     * CCOUNT + XOR accumulation so consecutive calls never drain WDEV_RND_REG. */
+    movi    a8, 0x40001A40          /* ets_get_cpu_frequency() -> MHz */
+    callx8  a8
+    movi    a6, 3556                /* default: 160 MHz CPU / 80 MHz APB */
+    beqz    a10, 1f
+    movi    a9, 80
+    bltu    a9, a10, 2f
+    movi    a6, 1778                /* <= 80 MHz CPU */
+    j       1f
+2:  movi    a9, 160
+    bgeu    a9, a10, 1f
+    movi    a6, 5334                /* > 160 MHz CPU */
+1:  movi    a4, 0x6003507C          /* WDEV_RND_REG */
+    movi    a7, g_s3_osi_rand_ccount
+    l32i    a8, a7, 0               /* last_ccount */
+    movi    a5, 0                   /* result = 0 */
+3:  rsr     a9, ccount
     memw
-    l32i    a5, a4, 0
+    l32i    a10, a4, 0
+    xor     a5, a5, a10
+    sub     a11, a9, a8
+    bltu    a11, a6, 3b
+    s32i    a9, a7, 0               /* last_ccount = ccount */
+    memw
+    l32i    a10, a4, 0
+    xor     a5, a5, a10
     movi    a4, g_s3_prng_state
     l32i    a2, a4, 0
     xor     a2, a2, a5
-    bnez    a2, 1f
+    bnez    a2, 4f
     movi    a2, 0x5A3C9617
-1:  slli    a5, a2, 13; xor a2, a2, a5
+4:  slli    a5, a2, 13; xor a2, a2, a5
     srli    a5, a2, 17; xor a2, a2, a5
     slli    a5, a2, 5;  xor a2, a2, a5
     s32i    a2, a4, 0
@@ -1593,11 +1621,14 @@ s3_ble_ctrl_stop:
     movi    a4, 0x6002600C
     l32i    a5, a4, 0; movi a6, 2; or a5, a5, a6; s32i a5, a4, 0
     memw
-    /* If Wi-Fi STA was active before BLE, immediately re-tune RFPLL & wake WMAC! */
+    /* If Wi-Fi STA was active before BLE, immediately re-tune RFPLL & wake WMAC!
+     * Otherwise (g_s3_wifi_up == 0), power down BT digital domain, shared 2.4 GHz
+     * RF/PHY analog rails, Wi-Fi/BT modem clocks (preserving RNG/I2C/USB), clear
+     * g_s3_phy_up, and drop CPU base clock back to 40 MHz XTAL (B20). */
     movi    a4, g_s3_wifi_up
-    beqz    a4, 1f
+    beqz    a4, .Ls3stp_pd
     l32i    a5, a4, 0
-    beqz    a5, 1f
+    beqz    a5, .Ls3stp_pd
     movi    a8, hal_wifi_rf_wake
     beqz    a8, 1f
     movi    a4, g_s3_wifi_ch
@@ -1607,6 +1638,90 @@ s3_ble_ctrl_stop:
 2:  callx8  a8
     /* Do NOT arm Wi-Fi TXQ0 here via s3_wifi_flush_pending_tx: watchdog recovery
      * immediately follows stop->start, and normal Wi-Fi polls flush pending TX. */
+    j       1f
+
+.Ls3stp_pd:
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, .Ls3stp_hw_pd
+    l32i    a5, a4, 0
+    bnez    a5, .Ls3stp_pd_state
+.Ls3stp_hw_pd:
+    /* 1. Disconnect PHY front-end route & force PBUS OFF cleanly (mirrors hal_wifi_rf_sleep) */
+    movi    a4, 0x6002600C
+    l32i    a5, a4, 0; movi a6, -4; and a5, a5, a6; s32i a5, a4, 0; memw
+    movi    a7, 0
+    movi    a4, g_s3_phy_funs
+    beqz    a4, .Ls3stp_nopb
+    l32i    a7, a4, 0
+    beqz    a7, .Ls3stp_nopb
+    l32i    a8, a7, 0x1B0; beqz a8, 4f; callx8 a8          /* rom_pbus_debugmode */
+4:  l32i    a8, a7, 0x1A8; beqz a8, 5f                     /* rom_pbus_force_test(1,1,0) */
+    movi    a10, 1; movi a11, 1; movi a12, 0; callx8 a8
+5:  l32i    a8, a7, 0x1B4; beqz a8, .Ls3stp_nopb; callx8 a8/* rom_pbus_workmode */
+.Ls3stp_nopb:
+    /* 2. Power down RF analog rails & XPD while preserving SAR_I2C_PU(22) & POR(19) */
+    movi    a4, 0x60008034                  /* RTC_CNTL_ANA_CONF */
+    l32i    a5, a4, 0; movi a6, 0x27FFFFFF; and a5, a5, a6; s32i a5, a4, 0; memw
+    movi    a4, 0x600061C0                  /* FE/RF XPD power-down = 0x5555 */
+    l32i    a5, a4, 0; movi a6, 0xFFFF0000; and a5, a5, a6
+    movi    a6, 0x5555; or a5, a5, a6; s32i a5, a4, 0; memw
+
+    /* 3. ram_phy_close_rf tail: bias_reg_set(0), BBTOP clk off (103[2]=6), g_phyFuns[0x240](1) */
+    movi    a6, 0x40005CDC                  /* ROM_S3_I2C_WRITE_REG */
+    beqz    a7, .Ls3stp_i2c
+    l32i    a8, a7, 0x190
+    beqz    a8, .Ls3stp_i2c
+    mov     a6, a8
+.Ls3stp_i2c:
+    movi    a10, 106; movi a11, 0; movi a12, 0; movi a13, 119; callx8 a6
+    movi    a10, 106; movi a11, 0; movi a12, 1; movi a13, 119; callx8 a6
+    movi    a10, 103; movi a11, 1; movi a12, 2; movi a13, 6;   callx8 a6
+    beqz    a7, .Ls3stp_n240
+    l32i    a8, a7, 0x240
+    beqz    a8, .Ls3stp_n240
+    movi    a10, 1
+    callx8  a8
+.Ls3stp_n240:
+    movi    a10, 2
+    movi    a8, 0x40000600                  /* ets_delay_us(2) */
+    callx8  a8
+
+    /* 4. Isolate (DIG_ISO bit 22=1, bit 23=0) then power down BT digital domain
+     *    (DIG_PWC bit 11=1, bit 12=0) — exact reverse of s3_bt_power_clocks_init */
+    movi    a4, 0x60008094                  /* RTC_CNTL_DIG_ISO */
+    l32i    a5, a4, 0
+    movi    a6, ~(1 << 23)                  /* clear BT_FORCE_NOISO */
+    and     a5, a5, a6
+    movi    a6, (1 << 22)                   /* set BT_FORCE_ISO */
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+    movi    a4, 0x60008090                  /* RTC_CNTL_DIG_PWC */
+    l32i    a5, a4, 0
+    movi    a6, ~(1 << 12)                  /* clear BT_FORCE_PU */
+    and     a5, a5, a6
+    movi    a6, (1 << 11)                   /* set BT_FORCE_PD */
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+
+    /* 5. Gate Wi-Fi/BT/PHY modem clocks (0x0078078F | BIT(11) | BIT(16) | BIT(17) = 0x007B0F8F),
+     *    strictly preserving SYSTEM_WIFI_CLK_RNG_EN(15), I2C_CLK_EN(5), and USB clocks */
+    movi    a4, 0x60026014                  /* APB_CTRL_WIFI_CLK_EN */
+    l32i    a5, a4, 0
+    movi    a6, ~0x007B0F8F
+    and     a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+
+.Ls3stp_pd_state:
+    movi    a4, g_s3_phy_up
+    beqz    a4, 6f
+    movi    a5, 0
+    s32i    a5, a4, 0
+6:  movi    a8, hal_s3_cpu_drop_xtal40
+    beqz    a8, 1f
+    callx8  a8
 1:  retw.n
     .size s3_ble_ctrl_stop, .-s3_ble_ctrl_stop
 
