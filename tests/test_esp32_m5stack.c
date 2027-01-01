@@ -61,6 +61,7 @@ static u32 s_fem_rx_cnt = 0u;
 static u32 s_fem_tx_cnt = 0u;
 static u32 s_dio2_seen = 0u;
 static u8  s_dio2_val = 0xFFu;
+static u8  s_chip_mode = 2u;
 
 void hal_radio_fem_mode(u32 mode) {
     s_fem_last = mode;
@@ -78,10 +79,19 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
             rx[4] = 0x14u;
             rx[5] = 0x24u;
         }
+    } else if (op == SX1262_CMD_SET_STANDBY) {
+        s_chip_mode = 2u;
+    } else if (op == SX1262_CMD_SET_RX) {
+        s_chip_mode = 5u;
+    } else if (op == SX1262_CMD_SET_TX) {
+        s_chip_mode = 6u;
+    } else if (op == 0xC0u && len >= 2u && rx) {
+        rx[1] = (u8)((s_chip_mode << 4) | 0x02u);
     } else if (op == SX1262_CMD_SET_DIO2_RF_SWITCH && len >= 2u) {
         s_dio2_seen++;
         s_dio2_val = tx[1];
     } else if (op == SX1262_CMD_GET_IRQ_STATUS && len >= 4u && rx) {
+        rx[1] = (u8)((s_chip_mode << 4) | 0x02u);
         rx[2] = 0x00u;
         rx[3] = 0x01u; /* TX_DONE */
     }

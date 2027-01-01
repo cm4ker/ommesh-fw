@@ -81,17 +81,20 @@ u32 hal_radio_irq(void) {
 extern u32  mock_cmd_count, mock_reset_count, mock_last_fem, mock_next_irq;
 extern u32  mock_rf_freq, mock_reg_rxgain, mock_reg_ocp, mock_tx_len, mock_rx_len;
 extern u32  mock_pkt_rssi, mock_pkt_snr, mock_reg_rx_crc;
-extern u8   mock_tx_buf[256], mock_rx_buf[256], mock_reg_sw[4];
-extern u8   mock_last_mod[4], mock_tx_mod[4], mock_last_txp[2], mock_status_byte;
+extern u8   mock_tx_buf[256], mock_rx_buf[256], mock_reg_sw[4], mock_reg_tx_mod;
+extern u8   mock_last_mod[4], mock_tx_mod[4], mock_last_pa[4], mock_last_txp[2];
+extern u8   mock_status_byte, mock_status_force_zero, mock_chip_mode, mock_pkt_type;
 extern u32  mock_mod_writes, mock_pa_writes, mock_txp_writes, mock_status_left;
-extern u32  mock_tx_count, mock_set_rx_count;
+extern u32  mock_tx_count, mock_set_rx_count, mock_fem_rx_while_tx;
 extern u32  sx1262_init(const void *cfg);
 extern u32  sx1262_set_rx(void);
 extern u32  sx1262_tx(const u8 *buf, u32 len);
 extern u32  sx1262_tx_cr(const u8 *buf, u32 len, u8 cr);
 extern i32  sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
-extern i32 sx1262_idle_rssi(u32 now_ms);
+extern i32  sx1262_idle_rssi(u32 now_ms);
+extern u32  sx1262_is_receiving(u32 now_ms);
 extern u32  sx1262_cad(void);
+extern u32  sx1262_cad_timeout_ms(const void *cfg);
 #endif
 
 static ALIGN4 u8 g_node[NODE_STRUCT_SIZE];
@@ -801,7 +804,7 @@ int test_main(void) {
     mock_next_irq = SX1262_IRQ_CAD_DONE | SX1262_IRQ_CAD_DETECTED;
     CHECK_EQ(sx1262_cad(), 1, "sx1262_cad_busy");
 
-    /* 1. TX-power-only re-init updates PA/TX params without hardware reset */
+    /* 1. TX-power-only re-init updates PA/TX params (RadioLib 7.7.1 paOptimizedTable) without reset */
     {
         u8 rp_tx[RCFG_STRUCT_SIZE];
         memcpy(rp_tx, g_node + NODE_OFF_RADIO, RCFG_STRUCT_SIZE);
@@ -812,8 +815,35 @@ int test_main(void) {
         CHECK_EQ(sx1262_init(rp_tx), 0u, "sx1262_txp_fast_ok");
         CHECK_EQ(mock_reset_count, rst0, "sx1262_txp_fast_no_reset");
         CHECK_EQ(mock_txp_writes, txp0 + 1u, "sx1262_txp_fast_wrote_txp");
-        CHECK_EQ(mock_last_txp[0], 18u, "sx1262_txp_fast_val_18");
+        /* paOptimizedTable[18+9=27] = {paDuty=2, hpMax=5, paVal=22} */
+        CHECK_EQ(mock_last_pa[0], 2u, "sx1262_pa18_duty");
+        CHECK_EQ(mock_last_pa[1], 5u, "sx1262_pa18_hpmax");
+        CHECK_EQ(mock_last_pa[2], 0u, "sx1262_pa18_devsel");
+        CHECK_EQ(mock_last_pa[3], 1u, "sx1262_pa18_lut");
+        CHECK_EQ(mock_last_txp[0], 22u, "sx1262_txp_fast_val_18");
         CHECK_EQ(mock_set_rx_count, rx0 + 1u, "sx1262_txp_fast_rearmed_rx");
+
+        /* Heltec V4 default 10 dBm -> paOptimizedTable[19] = {1, 2, 0, 1} + SetTxParams(22, 0x04) */
+        rp_tx[RCFG_OFF_TX_POWER] = (u8)10;
+        CHECK_EQ(sx1262_init(rp_tx), 0u, "sx1262_txp10_fast_ok");
+        CHECK_EQ(mock_last_pa[0], 1u, "sx1262_pa10_duty");
+        CHECK_EQ(mock_last_pa[1], 2u, "sx1262_pa10_hpmax");
+        CHECK_EQ(mock_last_txp[0], 22u, "sx1262_txp10_val");
+        CHECK_EQ(mock_last_txp[1], 0x04u, "sx1262_txp10_ramp");
+        CHECK_EQ(mock_reg_ocp, 0x38u, "sx1262_txp10_ocp");
+
+        /* Boundary entries: -9 dBm -> {2, 2, -5}, +22 dBm -> {4, 7, 22} */
+        rp_tx[RCFG_OFF_TX_POWER] = (u8)(i8)-9;
+        CHECK_EQ(sx1262_init(rp_tx), 0u, "sx1262_txp_neg9_ok");
+        CHECK_EQ(mock_last_pa[0], 2u, "sx1262_pa_neg9_duty");
+        CHECK_EQ(mock_last_pa[1], 2u, "sx1262_pa_neg9_hpmax");
+        CHECK_EQ(mock_last_txp[0], (u8)(i8)-5, "sx1262_txp_neg9_val");
+
+        rp_tx[RCFG_OFF_TX_POWER] = (u8)22;
+        CHECK_EQ(sx1262_init(rp_tx), 0u, "sx1262_txp22_ok");
+        CHECK_EQ(mock_last_pa[0], 4u, "sx1262_pa22_duty");
+        CHECK_EQ(mock_last_pa[1], 7u, "sx1262_pa22_hpmax");
+        CHECK_EQ(mock_last_txp[0], 22u, "sx1262_txp22_val");
 
         /* 2. If fast path observes STDBY_RC after SetRx, falls back to full reset + init */
         mock_status_byte = 0x20u; /* ChipMode=STDBY_RC */
@@ -821,22 +851,108 @@ int test_main(void) {
         rp_tx[RCFG_OFF_TX_POWER] = (u8)14;
         CHECK_EQ(sx1262_init(rp_tx), 0u, "sx1262_txp_fallback_ok");
         CHECK(mock_reset_count > rst0, "sx1262_txp_fallback_reset");
-        CHECK_EQ(mock_last_txp[0], 14u, "sx1262_txp_fallback_val_14");
+        /* paOptimizedTable[14+9=23] = {paDuty=1, hpMax=4, paVal=20} */
+        CHECK_EQ(mock_last_pa[0], 1u, "sx1262_pa14_duty");
+        CHECK_EQ(mock_last_pa[1], 4u, "sx1262_pa14_hpmax");
+        CHECK_EQ(mock_last_txp[0], 20u, "sx1262_txp_fallback_val_14");
 
-        /* 3. Persistent CMD_EXEC_FAIL status fails sx1262_init cleanly */
+        /* 3. Persistent CMD_EXEC_FAIL, dead SPI (0x00/0xFF), and non-RX modes fail sx1262_init */
         mock_status_byte = 0x5Au; /* ChipMode=RX(5), CmdStatus=EXEC_FAIL(5) */
         mock_status_left = 0u;
         CHECK_EQ(sx1262_init(g_node + NODE_OFF_RADIO), 2u, "sx1262_init_cmd_err_fails");
+        mock_status_byte = 0xFFu; /* Dead SPI (MISO stuck HIGH) */
+        CHECK_EQ(sx1262_init(g_node + NODE_OFF_RADIO), 2u, "sx1262_init_spi_ff_fails");
+        mock_status_byte = 0x42u; /* ChipMode=FS(4), not RX(5) */
+        CHECK_EQ(sx1262_init(g_node + NODE_OFF_RADIO), 2u, "sx1262_init_fs_mode_fails");
         mock_status_byte = 0u;
+        mock_status_force_zero = 1u; /* Dead SPI (MISO stuck LOW -> 0x00) */
+        CHECK_EQ(sx1262_init(g_node + NODE_OFF_RADIO), 2u, "sx1262_init_spi_00_fails");
+        mock_status_force_zero = 0u;
         CHECK_EQ(sx1262_init(g_node + NODE_OFF_RADIO), 0u, "sx1262_reinit_after_err");
 
-        /* 4. sx1262_poll_rx self-heals if chip unexpectedly dropped to STDBY_RC */
+        /* 4. sx1262_poll_rx self-heals dropped SetRx (LoRa intact) vs brownout/POR (GFSK) vs dead SPI */
         u32 rx1 = mock_set_rx_count;
+        u32 rst1 = mock_reset_count;
         mock_next_irq = 0u;
-        mock_status_byte = 0x20u; /* ChipMode=STDBY_RC */
+        mock_pkt_type = 1u;       /* Still LoRa */
+        mock_status_byte = 0x22u; /* ChipMode=STDBY_RC */
         mock_status_left = 1u;
         CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), 0, "sx1262_poll_stdby_ret0");
         CHECK_EQ(mock_set_rx_count, rx1 + 1u, "sx1262_poll_stdby_rearms_rx");
+        CHECK_EQ(mock_reset_count, rst1, "sx1262_poll_stdby_no_reset");
+
+        /* Brownout/POR reset: STDBY_RC + PacketType reset to 0x00 (GFSK) -> full re-init */
+        mock_pkt_type = 0u;
+        mock_status_byte = 0x22u;
+        mock_status_left = 1u;
+        CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), 0, "sx1262_poll_por_ret0");
+        CHECK(mock_reset_count > rst1, "sx1262_poll_por_reinit");
+        CHECK_EQ(mock_pkt_type, 1u, "sx1262_poll_por_restored_lora");
+
+        /* Dead SPI (0xFF / 0xFFFF): returns -3 (NOT -1 CRC_ERR) and does not reset-spam */
+        u32 rst2 = mock_reset_count;
+        mock_status_byte = 0xFFu;
+        mock_status_left = 0u;
+        mock_next_irq = 0xFFFFu;
+        CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), -3, "sx1262_poll_dead_spi_ff");
+        CHECK(mock_reset_count > rst2, "sx1262_poll_dead_spi_tried_reinit");
+        u32 rst3 = mock_reset_count;
+        CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), -3, "sx1262_poll_dead_spi_no_spam_ret");
+        CHECK_EQ(mock_reset_count, rst3, "sx1262_poll_dead_spi_no_reset_spam");
+        mock_status_byte = 0u;
+        mock_next_irq = 0u;
+        CHECK_EQ(sx1262_init(g_node + NODE_OFF_RADIO), 0u, "sx1262_reinit_after_dead_spi");
+
+        /* 5. [C2] 4-symbol CAD timeout covers >= 5*T_sym + 30ms across SF8..SF12 & narrow BW */
+        u8 rp_cad[RCFG_STRUCT_SIZE];
+        memcpy(rp_cad, g_node + NODE_OFF_RADIO, RCFG_STRUCT_SIZE);
+        wr_le32(rp_cad + RCFG_OFF_BW_HZ, 62500u);  rp_cad[RCFG_OFF_SF] = 8u;
+        CHECK_EQ(sx1262_cad_timeout_ms(rp_cad), 50u, "sx1262_cad_to_sf8_62k5");
+        wr_le32(rp_cad + RCFG_OFF_BW_HZ, 125000u); rp_cad[RCFG_OFF_SF] = 11u;
+        CHECK_EQ(sx1262_cad_timeout_ms(rp_cad), 111u, "sx1262_cad_to_sf11_125k");
+        wr_le32(rp_cad + RCFG_OFF_BW_HZ, 125000u); rp_cad[RCFG_OFF_SF] = 12u;
+        CHECK_EQ(sx1262_cad_timeout_ms(rp_cad), 193u, "sx1262_cad_to_sf12_125k");
+        wr_le32(rp_cad + RCFG_OFF_BW_HZ, 62500u);  rp_cad[RCFG_OFF_SF] = 12u;
+        CHECK_EQ(sx1262_cad_timeout_ms(rp_cad), 357u, "sx1262_cad_to_sf12_62k5");
+        wr_le32(rp_cad + RCFG_OFF_BW_HZ, 7812u);   rp_cad[RCFG_OFF_SF] = 12u;
+        CHECK_EQ(sx1262_cad_timeout_ms(rp_cad), 2651u, "sx1262_cad_to_sf12_7k8");
+
+        /* 6. [B5] Errata 15.1 TxModulation (0x0889 bit 2): clear for BW=500kHz, set otherwise */
+        u8 rp_bw[RCFG_STRUCT_SIZE];
+        memcpy(rp_bw, g_node + NODE_OFF_RADIO, RCFG_STRUCT_SIZE);
+        wr_le32(rp_bw + RCFG_OFF_BW_HZ, 500000u);
+        CHECK_EQ(sx1262_init(rp_bw), 0u, "sx1262_init_bw500");
+        CHECK_EQ(mock_reg_tx_mod, 0x09u, "sx1262_errata15_1_bw500_clr");
+        mock_reg_tx_mod = 0x0Du; /* Force stale bit 2 before TX -> sx_tx_common clears it */
+        mock_next_irq = SX1262_IRQ_TX_DONE;
+        CHECK_EQ(sx1262_tx(tx_msg, sizeof(tx_msg)), 0u, "sx1262_tx_bw500_ok");
+        CHECK_EQ(mock_reg_tx_mod, 0x09u, "sx1262_errata15_1_tx_bw500_clr");
+
+        wr_le32(rp_bw + RCFG_OFF_BW_HZ, 62500u);
+        CHECK_EQ(sx1262_init(rp_bw), 0u, "sx1262_init_bw62k5");
+        CHECK_EQ(mock_reg_tx_mod, 0x0Du, "sx1262_errata15_1_bw62k5_set");
+        mock_reg_tx_mod = 0x09u; /* Force cleared bit 2 before TX -> sx_tx_common sets it */
+        mock_next_irq = SX1262_IRQ_TX_DONE;
+        CHECK_EQ(sx1262_tx(tx_msg, sizeof(tx_msg)), 0u, "sx1262_tx_bw62k5_ok");
+        CHECK_EQ(mock_reg_tx_mod, 0x0Du, "sx1262_errata15_1_tx_bw62k5_set");
+
+        /* 7. [B6] Safe FEM TX->RX switch strictly AFTER SetStandby on TX timeout & set_rx */
+        mock_fem_rx_while_tx = 0u;
+        mock_next_irq = SX1262_IRQ_TIMEOUT; /* TX timeout without TX_DONE */
+        CHECK_EQ(sx1262_tx(tx_msg, sizeof(tx_msg)), 2u, "sx1262_tx_timeout_ret2");
+        CHECK_EQ(mock_fem_rx_while_tx, 0u, "sx1262_tx_timeout_standby_before_fem_rx");
+        CHECK_EQ(mock_last_fem, 1u, "sx1262_tx_timeout_fem_rx");
+        mock_chip_mode = 6u; /* Simulate active TX before sx1262_set_rx() */
+        CHECK_EQ(sx1262_set_rx(), 0u, "sx1262_set_rx_from_tx");
+        CHECK_EQ(mock_fem_rx_while_tx, 0u, "sx1262_set_rx_standby_before_fem_rx");
+
+        /* 8. Dynamic CR 4/8 payload timeout: SF8/BW62.5/CR5 must NOT expire at 2150 ms */
+        mock_next_irq = SX1262_IRQ_HEADER_VALID;
+        CHECK_EQ(sx1262_is_receiving(1000u), 1u, "sx1262_rx_hdr_start");
+        CHECK_EQ(sx1262_is_receiving(3150u), 1u, "sx1262_rx_hdr_dyncr8_alive_2150ms");
+        CHECK_EQ(sx1262_is_receiving(3700u), 0u, "sx1262_rx_hdr_dyncr8_expires");
+        mock_next_irq = 0u;
+        CHECK_EQ(sx1262_init(g_node + NODE_OFF_RADIO), 0u, "sx1262_restore_default_cfg");
     }
     t_pass("radio_sx1262_mock_init_tx_rx_cad");
 #endif

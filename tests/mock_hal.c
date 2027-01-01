@@ -302,14 +302,20 @@ u32 mock_reg_rxgain;
 u32 mock_reg_ocp;
 u32 mock_reg_patch;
 u32 mock_reg_rx_crc = 0x10;
+u8  mock_reg_tx_mod = 0x0Du;
 u8  mock_last_mod[4];
 u8  mock_tx_mod[4];
+u8  mock_last_pa[4];
 u32 mock_mod_writes;
 u32 mock_pa_writes;
 u32 mock_txp_writes;
 u8  mock_last_txp[2];
 u8  mock_status_byte;
+u8  mock_status_force_zero;
 u32 mock_status_left;
+u8  mock_chip_mode = 2u;
+u8  mock_pkt_type;
+u32 mock_fem_rx_while_tx;
 u32 mock_tx_count;
 u32 mock_set_rx_count;
 u32 mock_tx_len;
@@ -337,15 +343,21 @@ void mock_hal_reset_state(void) {
     mock_reg_ocp = 0;
     mock_reg_patch = 0;
     mock_reg_rx_crc = 0x10;
+    mock_reg_tx_mod = 0x0Du;
     memset(mock_last_mod, 0, sizeof(mock_last_mod));
     memset(mock_tx_mod, 0, sizeof(mock_tx_mod));
+    memset(mock_last_pa, 0, sizeof(mock_last_pa));
     mock_mod_writes = 0u;
     mock_pa_writes = 0u;
     mock_txp_writes = 0u;
     mock_last_txp[0] = 0u;
     mock_last_txp[1] = 0u;
     mock_status_byte = 0u;
+    mock_status_force_zero = 0u;
     mock_status_left = 0u;
+    mock_chip_mode = 2u;
+    mock_pkt_type = 0u;
+    mock_fem_rx_while_tx = 0u;
     mock_tx_count = 0u;
     mock_set_rx_count = 0u;
     mock_tx_len = 0;
@@ -355,12 +367,42 @@ void mock_hal_reset_state(void) {
     mock_millis = 0;
 }
 
-void hal_radio_reset(u32 level) { (void)level; mock_reset_count++; }
+void hal_radio_reset(u32 level) {
+    if (level == 0u) {
+        mock_chip_mode = 2u;
+        mock_pkt_type = 0u;
+        mock_reg_tx_mod = 0x0Du;
+    }
+    mock_reset_count++;
+}
 u32  hal_radio_busy(void) { return 0; }
-void hal_radio_fem_mode(u32 mode) { mock_last_fem = mode; mock_fem_calls++; }
+void hal_radio_fem_mode(u32 mode) {
+    if (mode == 1u && mock_chip_mode == 6u) mock_fem_rx_while_tx++;
+    mock_last_fem = mode;
+    mock_fem_calls++;
+}
 __attribute__((weak)) void hal_delay_ms(u32 ms) { mock_millis += ms; }
 __attribute__((weak)) u32  hal_millis(void) { return mock_millis; }
 __attribute__((weak)) u32  hal_read_batt_mv(void) { return 0; }
+
+static u8 sx_mock_next_status(void) {
+    if (mock_status_force_zero != 0u) {
+        if (mock_status_left > 0u) {
+            mock_status_left--;
+            if (mock_status_left == 0u) mock_status_force_zero = 0u;
+        }
+        return 0x00u;
+    }
+    if (mock_status_byte != 0u) {
+        u8 st = mock_status_byte;
+        if (mock_status_left > 0u) {
+            mock_status_left--;
+            if (mock_status_left == 0u) mock_status_byte = 0u;
+        }
+        return st;
+    }
+    return (u8)((mock_chip_mode << 4) | 0x02u);
+}
 
 void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
     if (len == 0) return;
@@ -383,6 +425,8 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
                 rx[4] = (u8)mock_reg_patch;
             } else if (reg == SX1262_REG_RX_HEADER_CRC) {
                 rx[4] = (u8)mock_reg_rx_crc;
+            } else if (reg == 0x0889u) {
+                rx[4] = mock_reg_tx_mod;
             }
         }
         break;
@@ -398,7 +442,24 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
                 mock_reg_ocp = tx[3];
             } else if (reg == SX1262_REG_HELTEC_V4_PATCH) {
                 mock_reg_patch = tx[3];
+            } else if (reg == 0x0889u) {
+                mock_reg_tx_mod = tx[3];
             }
+        }
+        break;
+    case SX1262_CMD_SET_STANDBY:
+        mock_chip_mode = (len >= 2 && tx[1] == 0x01u) ? 3u : 2u;
+        break;
+    case SX1262_CMD_SET_SLEEP:
+        mock_chip_mode = 0u;
+        break;
+    case SX1262_CMD_SET_PACKET_TYPE:
+        if (len >= 2) mock_pkt_type = tx[1];
+        break;
+    case 0x11: /* GetPacketType */
+        if (rx && len >= 3) {
+            rx[1] = (u8)((mock_chip_mode << 4) | 0x02u);
+            rx[2] = mock_pkt_type;
         }
         break;
     case SX1262_CMD_SET_RF_FREQUENCY:
@@ -411,6 +472,7 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
         }
         break;
     case SX1262_CMD_SET_PA_CONFIG:
+        if (len >= 5) memcpy(mock_last_pa, tx + 1, 4);
         mock_pa_writes++;
         break;
     case SX1262_CMD_SET_TX_PARAMS:
@@ -422,21 +484,20 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
         break;
     case 0xC0: /* GetStatus */
         if (rx && len >= 2) {
-            if (mock_status_left > 0u) {
-                rx[1] = mock_status_byte;
-                mock_status_left--;
-                if (mock_status_left == 0u) mock_status_byte = 0u;
-            } else {
-                rx[1] = mock_status_byte;
-            }
+            rx[1] = sx_mock_next_status();
         }
         break;
     case SX1262_CMD_SET_TX:
+        mock_chip_mode = 6u;
         memcpy(mock_tx_mod, mock_last_mod, 4);
         mock_tx_count++;
         break;
     case SX1262_CMD_SET_RX:
+        mock_chip_mode = 5u;
         mock_set_rx_count++;
+        break;
+    case SX1262_CMD_SET_CAD:
+        mock_chip_mode = 5u;
         break;
     case SX1262_CMD_CALIBRATE_IMAGE:
         if (len >= 3) { mock_img_cal[0] = tx[1]; mock_img_cal[1] = tx[2]; }
@@ -455,13 +516,10 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
         break;
     case SX1262_CMD_GET_IRQ_STATUS:
         if (rx && len >= 4) {
-            if (mock_status_left > 0u) {
-                rx[1] = mock_status_byte;
-                mock_status_left--;
-                if (mock_status_left == 0u) mock_status_byte = 0u;
-            } else {
-                rx[1] = mock_status_byte;
+            if (mock_chip_mode == 6u && (mock_next_irq & SX1262_IRQ_TX_DONE)) {
+                mock_chip_mode = 2u; /* SX1262 auto-returns to STDBY_RC after TX_DONE */
             }
+            rx[1] = sx_mock_next_status();
             rx[2] = (u8)(mock_next_irq >> 8);
             rx[3] = (u8)mock_next_irq;
         }
