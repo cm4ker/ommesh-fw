@@ -18,37 +18,37 @@
 | `hal` | `ble/ble_c6_host.inc` | — | 1137 | — |
 | `hal` | `ble/ble_c6_ll.inc` | — | 2299 | — |
 | `hal` | `ble/ble_s3_bb.inc` | — | — | 658 |
-| `hal` | `ble/ble_s3_hci.inc` | — | — | 2934 |
+| `hal` | `ble/ble_s3_hci.inc` | — | — | 2953 |
 | `hal` | `ble/ble_s3_rf_freq.inc` | — | — | 602 |
-| `hal` | `ble/ble_s3_rom_init.inc` | — | — | 3707 |
+| `hal` | `ble/ble_s3_rom_init.inc` | — | — | 3842 |
 | `hal` | `ble/ble_s3_rom_tbl.inc` | — | — | 963 |
 | `hal` | `ble_c6.S` | — | 20 | — |
 | `hal` | `ble_s3.S` | — | — | 28 |
 | `hal` | `clock_rtc.S` | 524 | — | — |
 | `hal` | `gpio_spi2.S` | — | 517 | 870 |
 | `hal` | `gpio_spim.S` | 763 | — | — |
-| `hal` | `gps_uart.S` | — | — | 416 |
+| `hal` | `gps_uart.S` | — | — | 446 |
 | `hal` | `gps_uarte.S` | 441 | — | — |
 | `hal` | `i2c_c6.S` | — | 531 | — |
-| `hal` | `i2c_display.S` | — | — | 1438 |
-| `hal` | `i2c_s3.S` | — | — | 580 |
+| `hal` | `i2c_display.S` | — | — | 1530 |
+| `hal` | `i2c_s3.S` | — | — | 829 |
 | `hal` | `nvmc_rng.S` | 724 | — | — |
 | `hal` | `ota_sram.S` | 138 | — | — |
 | `hal` | `qspi.S` | 384 | — | — |
-| `hal` | `rng_flash.S` | — | 1534 | 3007 |
+| `hal` | `rng_flash.S` | — | 1534 | 3271 |
 | `hal` | `sd/sd_ble_alert_notify.inc` | 105 | — | — |
 | `hal` | `sd/sd_ble_init.inc` | 846 | — | — |
 | `hal` | `sd/sd_ble_poll.inc` | 970 | — | — |
 | `hal` | `sd/sd_soc.inc` | 819 | — | — |
 | `hal` | `softdevice_svc.S` | 9 | — | — |
-| `hal` | `startup.S` | 247 | 259 | 454 |
+| `hal` | `startup.S` | 247 | 259 | 487 |
 | `hal` | `twim_display.S` | 1628 | — | — |
 | `hal` | `uart_usb.S` | 1219 | — | — |
-| `hal` | `uart_usb_jtag.S` | — | — | 481 |
+| `hal` | `uart_usb_jtag.S` | — | — | 472 |
 | `hal` | `usb_jtag.S` | — | 192 | — |
-| `hal` | `wdt_clk.S` | — | 909 | 1930 |
+| `hal` | `wdt_clk.S` | — | 909 | 2273 |
 | `hal` | `wifi_c6.S` | — | 2270 | — |
-| `hal` | `wifi_s3.S` | — | — | 3521 |
+| `hal` | `wifi_s3.S` | — | — | 3645 |
 | `hal_esp32` | `ble_stub.S` | — | — | 102 |
 | `hal_esp32` | `display_ili9342.S` | — | — | 425 |
 | `hal_esp32` | `gpio_vspi.S` | — | — | 895 |
@@ -119,10 +119,11 @@
 | `UARTE0_UART0_IRQHandler` | func | `gps_uarte.S:L176-L210` (35L) | — | — |
 | `USBD_IRQHandler` | func | `uart_usb.S:L422-L863` (442L) | — | — |
 | `_isr_vector` | func | `startup.S:L21-L96` (76L) | — | — |
-| `_s3_et_is_active` | func | — | — | `ble/ble_s3_rom_init.inc:L1739-L1777` (39L) |
+| `_s3_et_is_active` | func | — | — | `ble/ble_s3_rom_init.inc:L1746-L1784` (39L) |
+| `_s3_txq0_abort` | func | — | — | `wifi_s3.S:L462-L499` (38L) |
 | `_sram_nvmc_apply_app` | func | `ota_sram.S:L66-L138` (73L) | — | — |
 | `_sram_switch_to_installer` | func | `ota_sram.S:L22-L54` (33L) | — | — |
-| `_start` | func | — | `startup.S:L198-L259` (62L) | `startup.S:L387-L454` (68L) |
+| `_start` | func | — | `startup.S:L198-L259` (62L) | `startup.S:L397-L487` (91L) |
 | `_trap_vector` | func | — | `startup.S:L46-L186` (141L) | — |
 | `_xt_vecbase` | func | — | — | `startup.S:L38-L131` (94L) |
 | `c6_ble_mac_isr` | func | — | `ble/ble_c6_ll.inc:L1276-L1651` (376L) | — |
@@ -134,58 +135,63 @@
 | `g_c6_phy_up` | data | — | `wifi_c6.S:L138` | — |
 | `g_c6_wifi_ch` | data | — | `wifi_c6.S:L135` | — |
 | `g_c6_wifi_up` | data | — | `wifi_c6.S:L132` | — |
-| `g_epd_panel` | data | — | — | `i2c_display.S:L846` |
+| `g_epd_panel` | data | — | — | `i2c_display.S:L922` |
 | `g_esp_app_desc` | data | — | `startup.S:L10` | `startup.S:L10` |
-| `g_esp_booted_slot` | data | — | `rng_flash.S:L98` | `rng_flash.S:L131` |
-| `g_esp_comp_base` | data | — | `rng_flash.S:L94` | `rng_flash.S:L127` |
-| `g_esp_comp_size` | data | — | `rng_flash.S:L96` | `rng_flash.S:L129` |
-| `g_esp_flash_ops` | data | — | `rng_flash.S:L109` | `rng_flash.S:L153` |
-| `g_esp_mc_base` | data | — | `rng_flash.S:L92` | `rng_flash.S:L123` |
-| `g_esp_mc_size` | data | — | — | `rng_flash.S:L125` |
-| `g_esp_ota_reboot_req` | data | — | `rng_flash.S:L104` | `rng_flash.S:L137` |
-| `g_esp_ota_vt` | data | — | `rng_flash.S:L117` | `rng_flash.S:L161` |
-| `g_esp_otadata_base` | data | — | `rng_flash.S:L82` | `rng_flash.S:L113` |
-| `g_esp_run_base` | data | — | `rng_flash.S:L84` | `rng_flash.S:L115` |
-| `g_esp_run_size` | data | — | `rng_flash.S:L86` | `rng_flash.S:L117` |
-| `g_esp_sim_flash_ptr` | data | — | `rng_flash.S:L76` | `rng_flash.S:L99` |
-| `g_esp_sim_flash_size` | data | — | `rng_flash.S:L78` | `rng_flash.S:L101` |
-| `g_esp_tgt_base` | data | — | `rng_flash.S:L88` | `rng_flash.S:L119` |
-| `g_esp_tgt_size` | data | — | `rng_flash.S:L90` | `rng_flash.S:L121` |
+| `g_esp_booted_slot` | data | — | `rng_flash.S:L98` | `rng_flash.S:L133` |
+| `g_esp_comp_base` | data | — | `rng_flash.S:L94` | `rng_flash.S:L129` |
+| `g_esp_comp_size` | data | — | `rng_flash.S:L96` | `rng_flash.S:L131` |
+| `g_esp_flash_ops` | data | — | `rng_flash.S:L109` | `rng_flash.S:L155` |
+| `g_esp_mc_base` | data | — | `rng_flash.S:L92` | `rng_flash.S:L125` |
+| `g_esp_mc_size` | data | — | — | `rng_flash.S:L127` |
+| `g_esp_ota_reboot_req` | data | — | `rng_flash.S:L104` | `rng_flash.S:L139` |
+| `g_esp_ota_vt` | data | — | `rng_flash.S:L117` | `rng_flash.S:L163` |
+| `g_esp_otadata_base` | data | — | `rng_flash.S:L82` | `rng_flash.S:L115` |
+| `g_esp_run_base` | data | — | `rng_flash.S:L84` | `rng_flash.S:L117` |
+| `g_esp_run_size` | data | — | `rng_flash.S:L86` | `rng_flash.S:L119` |
+| `g_esp_sim_flash_ptr` | data | — | `rng_flash.S:L76` | `rng_flash.S:L100` |
+| `g_esp_sim_flash_size` | data | — | `rng_flash.S:L78` | `rng_flash.S:L102` |
+| `g_esp_tgt_base` | data | — | `rng_flash.S:L88` | `rng_flash.S:L121` |
+| `g_esp_tgt_size` | data | — | `rng_flash.S:L90` | `rng_flash.S:L123` |
 | `g_fem_kind` | data | — | — | `gpio_spi2.S:L59` |
 | `g_fem_lna_en` | data | `gpio_spim.S:L66` | — | `gpio_spi2.S:L64` |
 | `g_rv_gpio_wake_mask` | data | — | `startup.S:L191` | — |
-| `g_s3_base_mhz` | data | — | — | `wdt_clk.S:L109` |
+| `g_s3_base_mhz` | data | — | — | `wdt_clk.S:L129` |
+| `g_s3_ble_host` | data | — | — | `ble/ble_s3_hci.inc:L213` |
 | `g_s3_ble_running` | data | — | — | `ble/ble_s3_rom_init.inc:L157` |
-| `g_s3_ble_wedge_cnt` | data | — | — | `ble/ble_s3_hci.inc:L175` |
-| `g_s3_boost_count` | data | — | — | `wdt_clk.S:L113` |
-| `g_s3_boost_depth` | data | — | — | `wdt_clk.S:L111` |
+| `g_s3_ble_wedge_cnt` | data | — | — | `ble/ble_s3_hci.inc:L177` |
+| `g_s3_boost_count` | data | — | — | `wdt_clk.S:L133` |
+| `g_s3_boost_depth` | data | — | — | `wdt_clk.S:L131` |
 | `g_s3_coex_et_skips` | data | — | — | `ble/ble_s3_rom_init.inc:L142` |
-| `g_s3_coex_grants` | data | — | — | `ble/ble_s3_rom_init.inc:L1798` |
-| `g_s3_coex_llcp_hold_ms` | data | — | — | `ble/ble_s3_hci.inc:L142` |
-| `g_s3_coex_llcp_holds` | data | — | — | `ble/ble_s3_hci.inc:L144` |
+| `g_s3_coex_grants` | data | — | — | `ble/ble_s3_rom_init.inc:L1806` |
+| `g_s3_coex_llcp_hold_ms` | data | — | — | `ble/ble_s3_hci.inc:L144` |
+| `g_s3_coex_llcp_holds` | data | — | — | `ble/ble_s3_hci.inc:L146` |
 | `g_s3_coex_phase` | data | — | — | `ble/ble_s3_rom_init.inc:L131` |
+| `g_s3_coex_shared` | data | — | — | `ble/ble_s3_rom_init.inc:L2124` |
 | `g_s3_coex_tx_aborts` | data | — | — | `ble/ble_s3_rom_init.inc:L136` |
-| `g_s3_conn_intv_ms` | data | — | — | `ble/ble_s3_hci.inc:L138` |
-| `g_s3_hci_conn_valid` | data | — | — | `ble/ble_s3_hci.inc:L110` |
-| `g_s3_link_epoch` | data | — | — | `ble/ble_s3_hci.inc:L140` |
-| `g_s3_phy_funs` | data | — | — | `wifi_s3.S:L110` |
-| `g_s3_phy_param` | data | — | — | `wifi_s3.S:L121` |
-| `g_s3_phy_up` | data | — | — | `wifi_s3.S:L112` |
-| `g_s3_rf_asleep` | data | — | — | `wifi_s3.S:L141` |
+| `g_s3_conn_intv_ms` | data | — | — | `ble/ble_s3_hci.inc:L140` |
+| `g_s3_flash_nest` | data | — | — | `ble/ble_s3_rom_init.inc:L1812` |
+| `g_s3_flash_paused_adv` | data | — | — | `ble/ble_s3_rom_init.inc:L1814` |
+| `g_s3_hci_conn_valid` | data | — | — | `ble/ble_s3_hci.inc:L112` |
+| `g_s3_link_epoch` | data | — | — | `ble/ble_s3_hci.inc:L142` |
+| `g_s3_phy_funs` | data | — | — | `wifi_s3.S:L112` |
+| `g_s3_phy_param` | data | — | — | `wifi_s3.S:L123` |
+| `g_s3_phy_up` | data | — | — | `wifi_s3.S:L114` |
+| `g_s3_rf_asleep` | data | — | — | `wifi_s3.S:L143` |
 | `g_s3_rf_track_timeouts` | data | — | — | `ble/ble_s3_rf_freq.inc:L28` |
-| `g_s3_short_us` | data | — | — | `ble/ble_s3_rom_init.inc:L1800` |
-| `g_s3_supervision_ms` | data | — | — | `ble/ble_s3_hci.inc:L131` |
-| `g_s3_tdm_cadence` | data | — | — | `ble/ble_s3_hci.inc:L136` |
-| `g_s3_tdm_p0_grace` | data | — | — | `ble/ble_s3_rom_init.inc:L1802` |
+| `g_s3_short_us` | data | — | — | `ble/ble_s3_rom_init.inc:L1808` |
+| `g_s3_supervision_ms` | data | — | — | `ble/ble_s3_hci.inc:L133` |
+| `g_s3_tdm_cadence` | data | — | — | `ble/ble_s3_hci.inc:L138` |
+| `g_s3_tdm_p0_grace` | data | — | — | `ble/ble_s3_rom_init.inc:L1810` |
 | `g_s3_tdm_p0_len` | data | — | — | `ble/ble_s3_rom_init.inc:L149` |
-| `g_s3_tx_cw` | data | — | — | `wifi_s3.S:L118` |
-| `g_s3_wifi_ch` | data | — | — | `wifi_s3.S:L105` |
-| `g_s3_wifi_ch_pend` | data | — | — | `wifi_s3.S:L138` |
-| `g_s3_wifi_queue_stats` | data | — | — | `wifi_s3.S:L133` |
-| `g_s3_wifi_rx_quiesced` | data | — | — | `wifi_s3.S:L144` |
-| `g_s3_wifi_up` | data | — | — | `wifi_s3.S:L103` |
-| `g_ui_ble_pin` | data | `sd/sd_soc.inc:L151` | — | `ble/ble_s3_hci.inc:L155` |
-| `g_ui_ble_pin_active` | data | `sd/sd_soc.inc:L153` | — | `ble/ble_s3_hci.inc:L157` |
+| `g_s3_tx_cw` | data | — | — | `wifi_s3.S:L120` |
+| `g_s3_txq_tail` | data | — | — | `ble/ble_s3_hci.inc:L203` |
+| `g_s3_wifi_ch` | data | — | — | `wifi_s3.S:L107` |
+| `g_s3_wifi_ch_pend` | data | — | — | `wifi_s3.S:L140` |
+| `g_s3_wifi_queue_stats` | data | — | — | `wifi_s3.S:L135` |
+| `g_s3_wifi_rx_quiesced` | data | — | — | `wifi_s3.S:L146` |
+| `g_s3_wifi_up` | data | — | — | `wifi_s3.S:L105` |
+| `g_ui_ble_pin` | data | `sd/sd_soc.inc:L151` | — | `ble/ble_s3_hci.inc:L157` |
+| `g_ui_ble_pin_active` | data | `sd/sd_soc.inc:L153` | — | `ble/ble_s3_hci.inc:L159` |
 | `g_ui_ble_redraw` | data | `sd/sd_soc.inc:L155` | — | — |
 | `g_xt_irq12_arg` | data | — | — | `startup.S:L148` |
 | `g_xt_irq12_fn` | data | — | — | `startup.S:L147` |
@@ -197,53 +203,52 @@
 | `g_xt_irq_rwble_us` | data | — | — | `startup.S:L136` |
 | `gps_rx_head` | data | `gps_uarte.S:L82` | — | — |
 | `gps_rx_tail` | data | `gps_uarte.S:L84` | — | — |
-| `hal_batt_ema_reset` | func | `nvmc_rng.S:L604-L612` (9L) | `rng_flash.S:L212-L214` (3L) | `rng_flash.S:L1428-L1436` (9L) |
+| `hal_batt_ema_reset` | func | `nvmc_rng.S:L604-L612` (9L) | `rng_flash.S:L212-L214` (3L) | `rng_flash.S:L1507-L1515` (9L) |
 | `hal_ble_alert_has_link` | func | `sd/sd_ble_alert_notify.inc:L68-L71` (4L) | — | — |
-| `hal_ble_diag` | func | `sd/sd_ble_poll.inc:L935-L969` (35L) | `ble/ble_c6_host.inc:L1099-L1137` (39L) | `ble/ble_s3_hci.inc:L2751-L2780` (30L) |
-| `hal_ble_is_connected` | func | `sd/sd_ble_poll.inc:L263-L266` (4L) | `ble/ble_c6_host.inc:L980-L982` (3L) | `ble/ble_s3_hci.inc:L2607-L2612` (6L) |
-| `hal_ble_log` | func | — | — | `ble/ble_s3_hci.inc:L2890-L2934` (45L) |
-| `hal_ble_poll` | func | `sd/sd_ble_poll.inc:L309-L312` (4L) | `ble/ble_c6_host.inc:L664-L833` (170L) | `ble/ble_s3_hci.inc:L2230-L2420` (191L) |
-| `hal_ble_recv_frame` | func | `sd/sd_ble_poll.inc:L62-L65` (4L) | `ble/ble_c6_host.inc:L841-L880` (40L) | `ble/ble_s3_hci.inc:L2449-L2478` (30L) |
-| `hal_ble_send_frame` | func | `sd/sd_ble_poll.inc:L182-L185` (4L) | `ble/ble_c6_host.inc:L888-L946` (59L) | `ble/ble_s3_hci.inc:L2484-L2531` (48L) |
-| `hal_ble_set_pin` | func | `sd/sd_ble_init.inc:L409-L412` (4L) | `ble/ble_c6_host.inc:L987-L996` (10L) | `ble/ble_s3_hci.inc:L2618-L2630` (13L) |
-| `hal_ble_start` | func | `sd/sd_ble_init.inc:L513-L516` (4L) | `ble/ble_c6_host.inc:L474-L615` (142L) | `ble/ble_s3_hci.inc:L2000-L2138` (139L) |
-| `hal_ble_stop` | func | `sd/sd_ble_init.inc:L823-L826` (4L) | `ble/ble_c6_host.inc:L647-L656` (10L) | `ble/ble_s3_hci.inc:L2144-L2224` (81L) |
-| `hal_ble_take_bonds_dirty` | func | `sd/sd_ble_poll.inc:L280-L283` (4L) | `ble/ble_c6_host.inc:L1023-L1094` (72L) | `ble/ble_s3_hci.inc:L2692-L2741` (50L) |
+| `hal_ble_diag` | func | `sd/sd_ble_poll.inc:L935-L969` (35L) | `ble/ble_c6_host.inc:L1099-L1137` (39L) | `ble/ble_s3_hci.inc:L2770-L2799` (30L) |
+| `hal_ble_is_connected` | func | `sd/sd_ble_poll.inc:L263-L266` (4L) | `ble/ble_c6_host.inc:L980-L982` (3L) | `ble/ble_s3_hci.inc:L2626-L2631` (6L) |
+| `hal_ble_log` | func | — | — | `ble/ble_s3_hci.inc:L2909-L2953` (45L) |
+| `hal_ble_poll` | func | `sd/sd_ble_poll.inc:L309-L312` (4L) | `ble/ble_c6_host.inc:L664-L833` (170L) | `ble/ble_s3_hci.inc:L2239-L2439` (201L) |
+| `hal_ble_recv_frame` | func | `sd/sd_ble_poll.inc:L62-L65` (4L) | `ble/ble_c6_host.inc:L841-L880` (40L) | `ble/ble_s3_hci.inc:L2468-L2497` (30L) |
+| `hal_ble_send_frame` | func | `sd/sd_ble_poll.inc:L182-L185` (4L) | `ble/ble_c6_host.inc:L888-L946` (59L) | `ble/ble_s3_hci.inc:L2503-L2550` (48L) |
+| `hal_ble_set_pin` | func | `sd/sd_ble_init.inc:L409-L412` (4L) | `ble/ble_c6_host.inc:L987-L996` (10L) | `ble/ble_s3_hci.inc:L2637-L2649` (13L) |
+| `hal_ble_start` | func | `sd/sd_ble_init.inc:L513-L516` (4L) | `ble/ble_c6_host.inc:L474-L615` (142L) | `ble/ble_s3_hci.inc:L2009-L2147` (139L) |
+| `hal_ble_stop` | func | `sd/sd_ble_init.inc:L823-L826` (4L) | `ble/ble_c6_host.inc:L647-L656` (10L) | `ble/ble_s3_hci.inc:L2153-L2233` (81L) |
+| `hal_ble_take_bonds_dirty` | func | `sd/sd_ble_poll.inc:L280-L283` (4L) | `ble/ble_c6_host.inc:L1023-L1094` (72L) | `ble/ble_s3_hci.inc:L2711-L2760` (50L) |
 | `hal_ble_try_notify` | func | `sd/sd_ble_alert_notify.inc:L10-L13` (4L) | — | — |
-| `hal_ble_tx_has_room` | func | `sd/sd_ble_poll.inc:L237-L240` (4L) | `ble/ble_c6_host.inc:L954-L975` (22L) | `ble/ble_s3_hci.inc:L2572-L2601` (30L) |
-| `hal_ble_update_name` | func | `sd/sd_ble_init.inc:L473-L476` (4L) | `ble/ble_c6_host.inc:L1001-L1018` (18L) | `ble/ble_s3_hci.inc:L2636-L2663` (28L) |
+| `hal_ble_tx_has_room` | func | `sd/sd_ble_poll.inc:L237-L240` (4L) | `ble/ble_c6_host.inc:L954-L975` (22L) | `ble/ble_s3_hci.inc:L2591-L2620` (30L) |
+| `hal_ble_update_name` | func | `sd/sd_ble_init.inc:L473-L476` (4L) | `ble/ble_c6_host.inc:L1001-L1018` (18L) | `ble/ble_s3_hci.inc:L2655-L2682` (28L) |
 | `hal_btn_read` | func | `gpio_spim.S:L187-L199` (13L) | `gpio_spi2.S:L477-L495` (19L) | `gpio_spi2.S:L422-L436` (15L) |
 | `hal_btn_wake_arm` | func | `gpio_spim.S:L276-L300` (25L) | — | — |
 | `hal_c6_phy_init` | func | — | `wifi_c6.S:L775-L1216` (442L) | — |
 | `hal_clock_init` | func | `clock_rtc.S:L78-L170` (93L) | — | — |
-| `hal_cpu_boost_enter` | func | — | — | `wdt_clk.S:L560-L611` (52L) |
-| `hal_cpu_boost_exit` | func | — | — | `wdt_clk.S:L618-L658` (41L) |
-| `hal_cpu_diag` | func | — | — | `wdt_clk.S:L728-L750` (23L) |
-| `hal_cpu_freq_mhz` | func | — | — | `wdt_clk.S:L671-L721` (51L) |
-| `hal_cpu_power_init` | func | — | `wdt_clk.S:L338-L372` (35L) | `wdt_clk.S:L768-L880` (113L) |
-| `hal_cpu_restore_clock` | func | — | — | `wdt_clk.S:L1040-L1060` (21L) |
-| `hal_cpu_set_pll160` | func | — | `wdt_clk.S:L456-L476` (21L) | `wdt_clk.S:L519-L547` (29L) |
-| `hal_cpu_set_pll80` | func | — | — | `wdt_clk.S:L486-L514` (29L) |
-| `hal_cpu_set_xtal10` | func | — | — | `wdt_clk.S:L969-L1029` (61L) |
+| `hal_cpu_boost_enter` | func | — | — | `wdt_clk.S:L650-L701` (52L) |
+| `hal_cpu_boost_exit` | func | — | — | `wdt_clk.S:L708-L748` (41L) |
+| `hal_cpu_diag` | func | — | — | `wdt_clk.S:L818-L840` (23L) |
+| `hal_cpu_freq_mhz` | func | — | — | `wdt_clk.S:L761-L811` (51L) |
+| `hal_cpu_power_init` | func | — | `wdt_clk.S:L338-L372` (35L) | `wdt_clk.S:L858-L986` (129L) |
+| `hal_cpu_restore_clock` | func | — | — | `wdt_clk.S:L1229-L1249` (21L) |
+| `hal_cpu_set_pll160` | func | — | `wdt_clk.S:L456-L476` (21L) | `wdt_clk.S:L609-L637` (29L) |
+| `hal_cpu_set_pll80` | func | — | — | `wdt_clk.S:L576-L604` (29L) |
+| `hal_cpu_set_xtal10` | func | — | — | `wdt_clk.S:L1138-L1218` (81L) |
 | `hal_cpu_set_xtal20` | func | — | `wdt_clk.S:L418-L446` (29L) | — |
-| `hal_cpu_set_xtal40` | func | — | `wdt_clk.S:L382-L408` (27L) | `wdt_clk.S:L453-L481` (29L) |
-| `hal_dbg_ch` | func | — | — | `uart_usb_jtag.S:L389-L398` (10L) |
-| `hal_deep_sleep_sec` | func | `gpio_spim.S:L434-L573` (140L) | `wdt_clk.S:L823-L909` (87L) | `wdt_clk.S:L1713-L1930` (218L) |
-| `hal_delay_ms` | func | `clock_rtc.S:L265-L284` (20L) | `wdt_clk.S:L286-L307` (22L) | `wdt_clk.S:L261-L272` (12L) |
-| `hal_display_blit_1bit` | func | `twim_display.S:L1078-L1396` (319L) | `gpio_spi2.S:L505-L507` (3L) | `i2c_display.S:L881-L1256` (376L) |
-| `hal_display_init` | func | `twim_display.S:L864-L1060` (197L) | `gpio_spi2.S:L502-L504` (3L) | `i2c_display.S:L575-L827` (253L) |
-| `hal_display_off` | func | `twim_display.S:L1469-L1550` (82L) | `gpio_spi2.S:L508-L513` (6L) | `i2c_display.S:L1366-L1438` (73L) |
-| `hal_display_poll` | func | `twim_display.S:L1410-L1454` (45L) | `gpio_spi2.S:L514-L517` (4L) | `i2c_display.S:L1267-L1356` (90L) |
+| `hal_cpu_set_xtal40` | func | — | `wdt_clk.S:L382-L408` (27L) | `wdt_clk.S:L543-L571` (29L) |
+| `hal_deep_sleep_sec` | func | `gpio_spim.S:L434-L573` (140L) | `wdt_clk.S:L823-L909` (87L) | `wdt_clk.S:L2125-L2273` (149L) |
+| `hal_delay_ms` | func | `clock_rtc.S:L265-L284` (20L) | `wdt_clk.S:L286-L307` (22L) | `wdt_clk.S:L344-L355` (12L) |
+| `hal_display_blit_1bit` | func | `twim_display.S:L1078-L1396` (319L) | `gpio_spi2.S:L505-L507` (3L) | `i2c_display.S:L957-L1335` (379L) |
+| `hal_display_init` | func | `twim_display.S:L864-L1060` (197L) | `gpio_spi2.S:L502-L504` (3L) | `i2c_display.S:L637-L903` (267L) |
+| `hal_display_off` | func | `twim_display.S:L1469-L1550` (82L) | `gpio_spi2.S:L508-L513` (6L) | `i2c_display.S:L1445-L1530` (86L) |
+| `hal_display_poll` | func | `twim_display.S:L1410-L1454` (45L) | `gpio_spi2.S:L514-L517` (4L) | `i2c_display.S:L1346-L1435` (90L) |
 | `hal_enter_uf2_bootloader` | func | `uart_usb.S:L875-L891` (17L) | — | — |
-| `hal_esp_ota_boot_trial` | func | — | `rng_flash.S:L1092-L1216` (125L) | `rng_flash.S:L2582-L2696` (115L) |
-| `hal_esp_ota_confirm` | func | — | `rng_flash.S:L1226-L1306` (81L) | `rng_flash.S:L2704-L2779` (76L) |
-| `hal_esp_ota_crc32` | func | — | `rng_flash.S:L739-L759` (21L) | `rng_flash.S:L2065-L2087` (23L) |
-| `hal_esp_ota_init` | func | — | `rng_flash.S:L798-L993` (196L) | `rng_flash.S:L2176-L2499` (324L) |
-| `hal_esp_ota_select_slot` | func | — | `rng_flash.S:L1001-L1083` (83L) | `rng_flash.S:L2507-L2574` (68L) |
+| `hal_esp_ota_boot_trial` | func | — | `rng_flash.S:L1092-L1216` (125L) | `rng_flash.S:L2846-L2960` (115L) |
+| `hal_esp_ota_confirm` | func | — | `rng_flash.S:L1226-L1306` (81L) | `rng_flash.S:L2968-L3043` (76L) |
+| `hal_esp_ota_crc32` | func | — | `rng_flash.S:L739-L759` (21L) | `rng_flash.S:L2330-L2352` (23L) |
+| `hal_esp_ota_init` | func | — | `rng_flash.S:L798-L993` (196L) | `rng_flash.S:L2441-L2764` (324L) |
+| `hal_esp_ota_select_slot` | func | — | `rng_flash.S:L1001-L1083` (83L) | `rng_flash.S:L2772-L2838` (67L) |
 | `hal_flash_erase_page` | func | `nvmc_rng.S:L234-L277` (44L) | — | — |
-| `hal_flash_erase_sector` | func | `nvmc_rng.S:L230-L233` (4L) | `rng_flash.S:L656-L691` (36L) | `rng_flash.S:L1940-L1979` (40L) |
-| `hal_flash_read` | func | `nvmc_rng.S:L190-L229` (40L) | `rng_flash.S:L459-L544` (86L) | `rng_flash.S:L1786-L1848` (63L) |
-| `hal_flash_write` | func | `nvmc_rng.S:L278-L385` (108L) | `rng_flash.S:L552-L648` (97L) | `rng_flash.S:L1856-L1932` (77L) |
+| `hal_flash_erase_sector` | func | `nvmc_rng.S:L230-L233` (4L) | `rng_flash.S:L656-L691` (36L) | `rng_flash.S:L2145-L2188` (44L) |
+| `hal_flash_read` | func | `nvmc_rng.S:L190-L229` (40L) | `rng_flash.S:L459-L544` (86L) | `rng_flash.S:L1979-L2041` (63L) |
+| `hal_flash_write` | func | `nvmc_rng.S:L278-L385` (108L) | `rng_flash.S:L552-L648` (97L) | `rng_flash.S:L2049-L2137` (89L) |
 | `hal_gpio_cfg_in` | func | `gpio_spim.S:L137-L153` (17L) | `gpio_spi2.S:L450-L471` (22L) | `gpio_spi2.S:L336-L387` (52L) |
 | `hal_gpio_cfg_out` | func | `gpio_spim.S:L117-L136` (20L) | `gpio_spi2.S:L423-L444` (22L) | `gpio_spi2.S:L318-L326` (9L) |
 | `hal_gpio_read` | func | `gpio_spim.S:L154-L170` (17L) | `gpio_spi2.S:L407-L417` (11L) | `gpio_spi2.S:L285-L308` (24L) |
@@ -251,24 +256,25 @@
 | `hal_gpio_set_output` | func | — | — | `gpio_spi2.S:L133-L175` (43L) |
 | `hal_gpio_spi2_init` | func | — | `gpio_spi2.S:L74-L155` (82L) | — |
 | `hal_gpio_write` | func | `gpio_spim.S:L98-L116` (19L) | `gpio_spi2.S:L390-L401` (12L) | `gpio_spi2.S:L242-L276` (35L) |
-| `hal_gps_init` | func | `gps_uarte.S:L222-L276` (55L) | — | `gps_uart.S:L80-L218` (139L) |
-| `hal_gps_read_byte` | func | `gps_uarte.S:L376-L392` (17L) | — | `gps_uart.S:L357-L375` (19L) |
-| `hal_gps_set_power` | func | `gps_uarte.S:L288-L365` (78L) | — | `gps_uart.S:L230-L345` (116L) |
-| `hal_gps_write` | func | `gps_uarte.S:L404-L440` (37L) | — | `gps_uart.S:L387-L416` (30L) |
-| `hal_i2c0_hw_reset` | func | — | — | `i2c_s3.S:L80-L153` (74L) |
-| `hal_i2c_init` | func | `twim_display.S:L229-L232` (4L) | `i2c_c6.S:L216-L288` (73L) | `i2c_s3.S:L258-L331` (74L) |
-| `hal_i2c_probe` | func | `twim_display.S:L507-L510` (4L) | `i2c_c6.S:L297-L330` (34L) | `i2c_s3.S:L390-L439` (50L) |
-| `hal_i2c_read` | func | `twim_display.S:L368-L371` (4L) | `i2c_c6.S:L398-L449` (52L) | `i2c_s3.S:L449-L500` (52L) |
-| `hal_i2c_write` | func | `twim_display.S:L308-L311` (4L) | `i2c_c6.S:L339-L389` (51L) | `i2c_s3.S:L341-L378` (38L) |
-| `hal_i2c_write_read` | func | `twim_display.S:L429-L432` (4L) | `i2c_c6.S:L458-L531` (74L) | `i2c_s3.S:L510-L580` (71L) |
-| `hal_idle_ms` | func | — | — | `wdt_clk.S:L927-L957` (31L) |
-| `hal_idle_sleep_ms` | func | `clock_rtc.S:L394-L397` (4L) | `wdt_clk.S:L493-L683` (191L) | `wdt_clk.S:L1078-L1373` (296L) |
-| `hal_idle_yield_ms` | func | `clock_rtc.S:L398-L401` (4L) | `wdt_clk.S:L490-L492` (3L) | `wdt_clk.S:L1075-L1077` (3L) |
-| `hal_is_ext_powered` | func | `uart_usb.S:L984-L989` (6L) | `usb_jtag.S:L141-L143` (3L) | `uart_usb_jtag.S:L419-L421` (3L) |
-| `hal_is_sim` | func | `nvmc_rng.S:L386-L395` (10L) | `rng_flash.S:L220-L225` (6L) | `rng_flash.S:L1443-L1451` (9L) |
+| `hal_gps_init` | func | `gps_uarte.S:L222-L276` (55L) | — | `gps_uart.S:L80-L242` (163L) |
+| `hal_gps_read_byte` | func | `gps_uarte.S:L376-L392` (17L) | — | `gps_uart.S:L387-L405` (19L) |
+| `hal_gps_set_power` | func | `gps_uarte.S:L288-L365` (78L) | — | `gps_uart.S:L254-L375` (122L) |
+| `hal_gps_write` | func | `gps_uarte.S:L404-L440` (37L) | — | `gps_uart.S:L417-L446` (30L) |
+| `hal_i2c0_hw_reset` | func | — | — | `i2c_s3.S:L267-L272` (6L) |
+| `hal_i2c_init` | func | `twim_display.S:L229-L232` (4L) | `i2c_c6.S:L216-L288` (73L) | `i2c_s3.S:L457-L559` (103L) |
+| `hal_i2c_probe` | func | `twim_display.S:L507-L510` (4L) | `i2c_c6.S:L297-L330` (34L) | `i2c_s3.S:L622-L680` (59L) |
+| `hal_i2c_read` | func | `twim_display.S:L368-L371` (4L) | `i2c_c6.S:L398-L449` (52L) | `i2c_s3.S:L690-L745` (56L) |
+| `hal_i2c_set_bus` | func | — | — | `i2c_s3.S:L325-L341` (17L) |
+| `hal_i2c_write` | func | `twim_display.S:L308-L311` (4L) | `i2c_c6.S:L339-L389` (51L) | `i2c_s3.S:L569-L610` (42L) |
+| `hal_i2c_write_read` | func | `twim_display.S:L429-L432` (4L) | `i2c_c6.S:L458-L531` (74L) | `i2c_s3.S:L755-L829` (75L) |
+| `hal_idle_ms` | func | — | — | `wdt_clk.S:L1094-L1126` (33L) |
+| `hal_idle_sleep_ms` | func | `clock_rtc.S:L394-L397` (4L) | `wdt_clk.S:L493-L683` (191L) | `wdt_clk.S:L1267-L1562` (296L) |
+| `hal_idle_yield_ms` | func | `clock_rtc.S:L398-L401` (4L) | `wdt_clk.S:L490-L492` (3L) | `wdt_clk.S:L1264-L1266` (3L) |
+| `hal_is_ext_powered` | func | `uart_usb.S:L984-L989` (6L) | `usb_jtag.S:L141-L143` (3L) | `uart_usb_jtag.S:L405-L407` (3L) |
+| `hal_is_sim` | func | `nvmc_rng.S:L386-L395` (10L) | `rng_flash.S:L220-L225` (6L) | `rng_flash.S:L1522-L1530` (9L) |
 | `hal_led_set` | func | `gpio_spim.S:L171-L186` (16L) | `gpio_spi2.S:L361-L381` (21L) | `gpio_spi2.S:L397-L412` (16L) |
-| `hal_millis` | func | `clock_rtc.S:L238-L255` (18L) | `wdt_clk.S:L226-L276` (51L) | `wdt_clk.S:L229-L251` (23L) |
-| `hal_power_off` | func | `gpio_spim.S:L313-L420` (108L) | `wdt_clk.S:L696-L811` (116L) | `wdt_clk.S:L1479-L1667` (189L) |
+| `hal_millis` | func | `clock_rtc.S:L238-L255` (18L) | `wdt_clk.S:L226-L276` (51L) | `wdt_clk.S:L312-L334` (23L) |
+| `hal_power_off` | func | `gpio_spim.S:L313-L420` (108L) | `wdt_clk.S:L696-L811` (116L) | `wdt_clk.S:L1973-L2078` (106L) |
 | `hal_qspi_erase_sector` | func | `qspi.S:L354-L384` (31L) | — | — |
 | `hal_qspi_init` | func | `qspi.S:L71-L170` (100L) | — | — |
 | `hal_qspi_read` | func | `qspi.S:L181-L261` (81L) | — | — |
@@ -279,22 +285,22 @@
 | `hal_radio_gpio_spi_init` | func | `gpio_spim.S:L210-L266` (57L) | — | — |
 | `hal_radio_irq` | func | `gpio_spim.S:L721-L729` (9L) | `gpio_spi2.S:L331-L339` (9L) | `gpio_spi2.S:L718-L730` (13L) |
 | `hal_radio_reset` | func | `gpio_spim.S:L704-L712` (9L) | `gpio_spi2.S:L293-L305` (13L) | `gpio_spi2.S:L694-L701` (8L) |
-| `hal_read_batt_mv` | func | `nvmc_rng.S:L406-L593` (188L) | `rng_flash.S:L203-L206` (4L) | `rng_flash.S:L807-L1417` (611L) |
-| `hal_read_temp_dC` | func | `nvmc_rng.S:L629-L703` (75L) | `rng_flash.S:L237-L360` (124L) | `rng_flash.S:L1607-L1778` (172L) |
-| `hal_reboot` | func | `nvmc_rng.S:L715-L724` (10L) | `wdt_clk.S:L317-L325` (9L) | `wdt_clk.S:L282-L292` (11L) |
-| `hal_rng_fill` | func | `nvmc_rng.S:L73-L162` (90L) | `rng_flash.S:L147-L197` (51L) | `rng_flash.S:L682-L791` (110L) |
-| `hal_s3_ble_diag_coex` | func | — | — | `ble/ble_s3_hci.inc:L2788-L2799` (12L) |
-| `hal_s3_ble_diag_err` | func | — | — | `ble/ble_s3_hci.inc:L2808-L2878` (71L) |
-| `hal_s3_ble_flash_quiet` | func | — | — | `ble/ble_s3_hci.inc:L1949-L1993` (45L) |
-| `hal_s3_ble_link_info` | func | — | — | `ble/ble_s3_hci.inc:L2538-L2565` (28L) |
-| `hal_s3_ble_mark_bonds_dirty` | func | — | — | `ble/ble_s3_hci.inc:L2680-L2686` (7L) |
-| `hal_s3_ble_rearm_idle` | func | — | — | `ble/ble_s3_hci.inc:L2426-L2443` (18L) |
-| `hal_s3_ble_snapshot_bonds` | func | — | — | `ble/ble_s3_hci.inc:L2669-L2675` (7L) |
-| `hal_s3_cpu_drop_xtal40` | func | — | — | `rng_flash.S:L1463-L1469` (7L) |
-| `hal_s3_phy_bringup` | func | — | — | `wifi_s3.S:L1076-L1534` (459L) |
-| `hal_s3_wifi_reset_wmac` | func | — | — | `wifi_s3.S:L2875-L2893` (19L) |
+| `hal_read_batt_mv` | func | `nvmc_rng.S:L406-L593` (188L) | `rng_flash.S:L203-L206` (4L) | `rng_flash.S:L809-L1496` (688L) |
+| `hal_read_temp_dC` | func | `nvmc_rng.S:L629-L703` (75L) | `rng_flash.S:L237-L360` (124L) | `rng_flash.S:L1705-L1971` (267L) |
+| `hal_reboot` | func | `nvmc_rng.S:L715-L724` (10L) | `wdt_clk.S:L317-L325` (9L) | `wdt_clk.S:L365-L375` (11L) |
+| `hal_rng_fill` | func | `nvmc_rng.S:L73-L162` (90L) | `rng_flash.S:L147-L197` (51L) | `rng_flash.S:L684-L793` (110L) |
+| `hal_s3_ble_diag_coex` | func | — | — | `ble/ble_s3_hci.inc:L2807-L2818` (12L) |
+| `hal_s3_ble_diag_err` | func | — | — | `ble/ble_s3_hci.inc:L2827-L2897` (71L) |
+| `hal_s3_ble_flash_quiet` | func | — | — | `ble/ble_s3_hci.inc:L1958-L2002` (45L) |
+| `hal_s3_ble_link_info` | func | — | — | `ble/ble_s3_hci.inc:L2557-L2584` (28L) |
+| `hal_s3_ble_mark_bonds_dirty` | func | — | — | `ble/ble_s3_hci.inc:L2699-L2705` (7L) |
+| `hal_s3_ble_rearm_idle` | func | — | — | `ble/ble_s3_hci.inc:L2445-L2462` (18L) |
+| `hal_s3_ble_snapshot_bonds` | func | — | — | `ble/ble_s3_hci.inc:L2688-L2694` (7L) |
+| `hal_s3_cpu_drop_xtal40` | func | — | — | `rng_flash.S:L1542-L1548` (7L) |
+| `hal_s3_phy_bringup` | func | — | — | `wifi_s3.S:L1079-L1539` (461L) |
+| `hal_s3_wifi_reset_wmac` | func | — | — | `wifi_s3.S:L2924-L2942` (19L) |
 | `hal_serial_init` | func | `uart_usb.S:L897-L901` (5L) | `usb_jtag.S:L39-L46` (8L) | `uart_usb_jtag.S:L57-L89` (33L) |
-| `hal_serial_poll` | func | `uart_usb.S:L907-L910` (4L) | `usb_jtag.S:L133-L135` (3L) | `uart_usb_jtag.S:L410-L413` (4L) |
+| `hal_serial_poll` | func | `uart_usb.S:L907-L910` (4L) | `usb_jtag.S:L133-L135` (3L) | `uart_usb_jtag.S:L396-L399` (4L) |
 | `hal_serial_read_byte` | func | `uart_usb.S:L1139-L1155` (17L) | `usb_jtag.S:L113-L123` (11L) | `uart_usb_jtag.S:L353-L384` (32L) |
 | `hal_serial_try_write` | func | `uart_usb.S:L1001-L1004` (4L) | `usb_jtag.S:L58-L60` (3L) | `uart_usb_jtag.S:L246-L248` (3L) |
 | `hal_serial_write` | func | `uart_usb.S:L1005-L1129` (125L) | `usb_jtag.S:L61-L103` (43L) | `uart_usb_jtag.S:L249-L343` (95L) |
@@ -308,44 +314,45 @@
 | `hal_twim_read` | func | `twim_display.S:L372-L419` (48L) | — | — |
 | `hal_twim_write` | func | `twim_display.S:L312-L359` (48L) | — | — |
 | `hal_twim_write_read` | func | `twim_display.S:L433-L498` (66L) | — | — |
-| `hal_usb_host_active` | func | `uart_usb.S:L970-L977` (8L) | `usb_jtag.S:L144-L192` (49L) | `uart_usb_jtag.S:L422-L481` (60L) |
+| `hal_usb_host_active` | func | `uart_usb.S:L970-L977` (8L) | `usb_jtag.S:L144-L192` (49L) | `uart_usb_jtag.S:L408-L472` (65L) |
 | `hal_usbd_poll` | func | `uart_usb.S:L911-L963` (53L) | — | — |
-| `hal_wdt_arm_20s` | func | `clock_rtc.S:L312-L325` (14L) | `wdt_clk.S:L134-L159` (26L) | `wdt_clk.S:L185-L203` (19L) |
-| `hal_wdt_disable` | func | `clock_rtc.S:L332-L334` (3L) | `wdt_clk.S:L92-L122` (31L) | `wdt_clk.S:L125-L174` (50L) |
-| `hal_wdt_feed` | func | `clock_rtc.S:L294-L299` (6L) | `wdt_clk.S:L165-L179` (15L) | `wdt_clk.S:L208-L219` (12L) |
-| `hal_wifi_deinit` | func | — | `wifi_c6.S:L2140-L2203` (64L) | `wifi_s3.S:L3366-L3452` (87L) |
-| `hal_wifi_diag` | func | — | `wifi_c6.S:L2208-L2240` (33L) | `wifi_s3.S:L3459-L3494` (36L) |
-| `hal_wifi_init` | func | — | `wifi_c6.S:L1221-L1287` (67L) | `wifi_s3.S:L1746-L1794` (49L) |
-| `hal_wifi_last_rssi` | func | — | `wifi_c6.S:L2265-L2270` (6L) | `wifi_s3.S:L3515-L3521` (7L) |
-| `hal_wifi_poll_rx` | func | — | `wifi_c6.S:L1747-L1893` (147L) | `wifi_s3.S:L1804-L1994` (191L) |
-| `hal_wifi_read_mac` | func | — | `wifi_c6.S:L155-L166` (12L) | `wifi_s3.S:L368-L380` (13L) |
-| `hal_wifi_recover` | func | — | `wifi_c6.S:L2046-L2128` (83L) | `wifi_s3.S:L2959-L3031` (73L) |
-| `hal_wifi_rf_sleep` | func | — | — | `wifi_s3.S:L3126-L3220` (95L) |
-| `hal_wifi_rf_wake` | func | — | — | `wifi_s3.S:L3227-L3356` (130L) |
-| `hal_wifi_set_bssid` | func | — | `wifi_c6.S:L175-L225` (51L) | `wifi_s3.S:L620-L660` (41L) |
-| `hal_wifi_set_channel` | func | — | `wifi_c6.S:L320-L467` (148L) | `wifi_s3.S:L804-L1064` (261L) |
-| `hal_wifi_set_tx_rate` | func | — | `wifi_c6.S:L2255-L2260` (6L) | `wifi_s3.S:L3501-L3508` (8L) |
+| `hal_wdt_arm_20s` | func | `clock_rtc.S:L312-L325` (14L) | `wdt_clk.S:L134-L159` (26L) | `wdt_clk.S:L252-L286` (35L) |
+| `hal_wdt_disable` | func | `clock_rtc.S:L332-L334` (3L) | `wdt_clk.S:L92-L122` (31L) | `wdt_clk.S:L146-L201` (56L) |
+| `hal_wdt_feed` | func | `clock_rtc.S:L294-L299` (6L) | `wdt_clk.S:L165-L179` (15L) | `wdt_clk.S:L291-L302` (12L) |
+| `hal_wifi_deinit` | func | — | `wifi_c6.S:L2140-L2203` (64L) | `wifi_s3.S:L3457-L3576` (120L) |
+| `hal_wifi_diag` | func | — | `wifi_c6.S:L2208-L2240` (33L) | `wifi_s3.S:L3583-L3618` (36L) |
+| `hal_wifi_init` | func | — | `wifi_c6.S:L1221-L1287` (67L) | `wifi_s3.S:L1780-L1828` (49L) |
+| `hal_wifi_last_rssi` | func | — | `wifi_c6.S:L2265-L2270` (6L) | `wifi_s3.S:L3639-L3645` (7L) |
+| `hal_wifi_poll_rx` | func | — | `wifi_c6.S:L1747-L1893` (147L) | `wifi_s3.S:L1838-L2028` (191L) |
+| `hal_wifi_read_mac` | func | — | `wifi_c6.S:L155-L166` (12L) | `wifi_s3.S:L370-L382` (13L) |
+| `hal_wifi_recover` | func | — | `wifi_c6.S:L2046-L2128` (83L) | `wifi_s3.S:L3008-L3082` (75L) |
+| `hal_wifi_rf_sleep` | func | — | — | `wifi_s3.S:L3177-L3271` (95L) |
+| `hal_wifi_rf_wake` | func | — | — | `wifi_s3.S:L3278-L3447` (170L) |
+| `hal_wifi_set_bssid` | func | — | `wifi_c6.S:L175-L225` (51L) | `wifi_s3.S:L623-L663` (41L) |
+| `hal_wifi_set_channel` | func | — | `wifi_c6.S:L320-L467` (148L) | `wifi_s3.S:L807-L1067` (261L) |
+| `hal_wifi_set_tx_rate` | func | — | `wifi_c6.S:L2255-L2260` (6L) | `wifi_s3.S:L3625-L3632` (8L) |
 | `hal_wifi_supports_ofdm_tx` | func | — | `wifi_c6.S:L2245-L2250` (6L) | — |
-| `hal_wifi_tx_raw` | func | — | `wifi_c6.S:L1903-L2032` (130L) | `wifi_s3.S:L2700-L2790` (91L) |
-| `hal_wifi_tx_wait_ack` | func | — | — | `wifi_s3.S:L2802-L2866` (65L) |
+| `hal_wifi_tx_raw` | func | — | `wifi_c6.S:L1903-L2032` (130L) | `wifi_s3.S:L2741-L2839` (99L) |
+| `hal_wifi_tx_wait_ack` | func | — | — | `wifi_s3.S:L2851-L2915` (65L) |
 | `hal_wifi_wmac_init` | func | — | `wifi_c6.S:L1542-L1736` (195L) | — |
-| `hal_woke_from_low_batt` | func | `clock_rtc.S:L341-L344` (4L) | `wdt_clk.S:L185-L188` (4L) | `wdt_clk.S:L1679-L1699` (21L) |
+| `hal_woke_from_low_batt` | func | `clock_rtc.S:L341-L344` (4L) | `wdt_clk.S:L185-L188` (4L) | `wdt_clk.S:L2090-L2110` (21L) |
 | `s3_bt_rf_hw_freq_init` | func | — | — | `ble/ble_s3_rf_freq.inc:L268-L434` (167L) |
 | `s3_bt_track_rfpll` | func | — | — | `ble/ble_s3_rf_freq.inc:L452-L602` (151L) |
-| `s3_coex_force_bt` | func | — | — | `ble/ble_s3_rom_init.inc:L3448-L3455` (8L) |
-| `s3_coex_prepare_flash` | func | — | — | `ble/ble_s3_rom_init.inc:L2406-L2448` (43L) |
-| `s3_coex_route_bt` | func | — | — | `ble/ble_s3_rom_init.inc:L2311-L2336` (26L) |
-| `s3_coex_wifi_allowed` | func | — | — | `ble/ble_s3_rom_init.inc:L2483-L2554` (72L) |
-| `s3_coex_wifi_lock` | func | — | — | `ble/ble_s3_rom_init.inc:L2357-L2395` (39L) |
-| `s3_coex_yield_bt` | func | — | — | `ble/ble_s3_rom_init.inc:L3460-L3505` (46L) |
-| `s3_hci_on_rx_from_ctrl` | func | — | — | `ble/ble_s3_hci.inc:L569-L1553` (985L) |
+| `s3_coex_force_bt` | func | — | — | `ble/ble_s3_rom_init.inc:L3583-L3590` (8L) |
+| `s3_coex_prepare_flash` | func | — | — | `ble/ble_s3_rom_init.inc:L2424-L2547` (124L) |
+| `s3_coex_release_flash` | func | — | — | `ble/ble_s3_rom_init.inc:L2556-L2583` (28L) |
+| `s3_coex_route_bt` | func | — | — | `ble/ble_s3_rom_init.inc:L2324-L2349` (26L) |
+| `s3_coex_wifi_allowed` | func | — | — | `ble/ble_s3_rom_init.inc:L2618-L2689` (72L) |
+| `s3_coex_wifi_lock` | func | — | — | `ble/ble_s3_rom_init.inc:L2370-L2408` (39L) |
+| `s3_coex_yield_bt` | func | — | — | `ble/ble_s3_rom_init.inc:L3595-L3640` (46L) |
+| `s3_hci_on_rx_from_ctrl` | func | — | — | `ble/ble_s3_hci.inc:L573-L1557` (985L) |
 | `s3_osi_int_disable` | func | — | — | `ble/ble_s3_rom_init.inc:L363-L377` (15L) |
-| `s3_osi_int_restore` | func | — | — | `ble/ble_s3_rom_init.inc:L378-L1738` (1361L) |
-| `s3_set_chan_freq_sw_start` | func | — | — | `wifi_s3.S:L674-L792` (119L) |
-| `s3_wifi_flush_pending_tx` | func | — | — | `wifi_s3.S:L2617-L2690` (74L) |
-| `s3_wifi_quiesce_rf` | func | — | — | `wifi_s3.S:L2907-L2944` (38L) |
-| `s3_wifi_short_done` | func | — | — | `wifi_s3.S:L2486-L2549` (64L) |
-| `s3_wifi_short_pending` | func | — | — | `wifi_s3.S:L2008-L2049` (42L) |
+| `s3_osi_int_restore` | func | — | — | `ble/ble_s3_rom_init.inc:L378-L1745` (1368L) |
+| `s3_set_chan_freq_sw_start` | func | — | — | `wifi_s3.S:L677-L795` (119L) |
+| `s3_wifi_flush_pending_tx` | func | — | — | `wifi_s3.S:L2658-L2731` (74L) |
+| `s3_wifi_quiesce_rf` | func | — | — | `wifi_s3.S:L2956-L2993` (38L) |
+| `s3_wifi_short_done` | func | — | — | `wifi_s3.S:L2527-L2590` (64L) |
+| `s3_wifi_short_pending` | func | — | — | `wifi_s3.S:L2042-L2083` (42L) |
 | `sd_ble_alert_has_link` | func | `sd/sd_ble_alert_notify.inc:L72-L81` (10L) | — | — |
 | `sd_ble_alert_reset_rx` | func | `sd/sd_ble_alert_notify.inc:L92-L103` (12L) | — | — |
 | `sd_ble_enable` | func | `sd/sd_soc.inc:L376-L379` (4L) | — | — |
