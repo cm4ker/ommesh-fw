@@ -51,11 +51,19 @@ SURF_GEOM = {
 class SerialLink:
     def __init__(self, port: str, baud: int = 115200):
         import serial
+        import serial.tools.list_ports
+        port_vid = None
+        for p in serial.tools.list_ports.comports():
+            if p.device.upper() == port.upper():
+                port_vid = p.vid
+                break
         self.ser = serial.Serial()
         self.ser.port = port
         self.ser.baudrate = baud
         self.ser.timeout = 0.2
-        self.ser.dtr = True
+        # Native nRF52840 USB CDC needs DTR=True; Espressif USB-Serial/JTAG (0x303A)
+        # & UART bridges keep DTR=False, RTS=False so opening never reboots the board.
+        self.ser.dtr = port_vid in (0x239A, 0x1915)
         self.ser.rts = False
         self.ser.open()
         time.sleep(0.15)

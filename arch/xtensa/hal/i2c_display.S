@@ -62,7 +62,15 @@
 .equ I2C_CMD_STOP,              (2 << 11)
 /* ESP32-S3 I2C_INT_RAW completion & error masks */
 .equ I2C_INT_DONE_MASK,         0x65A0  /* TRANS_COMPLETE(7)|NACK(10)|TO(8)|ARB(5)|SCL_ST_TO(13)|SCL_MAIN_ST_TO(14) */
-.equ I2C_INT_ERR_MASK,          0x6520  /* NACK(10)|TO(8)|ARB(5)|SCL_ST_TO(13)|SCL_MAIN_ST_TO(14) */
+.equ I2C_INT_FAULT_MASK,        0x6120  /* TO(8)|ARB(5)|SCL_ST_TO(13)|SCL_MAIN_ST_TO(14) (excludes ordinary NACK) */
+
+/* g_xt_disp_state values:
+ *   0 = cold / uninitialized / faulted / EPD deep-slept (needs hal_display_init)
+ *   1 = awake & Display ON (0xAF sent; hash dedup active)
+ *   2 = initialized & sleeping via 0xAE (VEXT still ON, GDDRAM intact -> fast 0xAF wake) */
+.equ DISP_ST_COLD,              0
+.equ DISP_ST_AWAKE,             1
+.equ DISP_ST_SLEEP,             2
 
 .equ GPIO_BASE,                 0x60004000
 .equ IO_MUX_BASE,               0x60009000
@@ -219,18 +227,72 @@ i2c0_send_block:
     j       .Li2c_err
 
 .Li2c_check:
-    movi    a10, I2C_INT_ERR_MASK
+    movi    a10, I2C_INT_FAULT_MASK
     and     a11, a8, a10
     bnez    a11, .Li2c_err
+    bbci    a8, 10, .Li2c_ok
+
+    /* Ordinary NACK: wait bounded for STOP (BUS_BUSY bit 4 == 0), clear ints & FIFOs only */
+    movi    a9, 5000
+.Li2c_nack_w:
+    l32i    a10, a6, I2C_SR_OFF
+    bbci    a10, 4, .Li2c_nack_clr
+    addi    a9, a9, -1
+    bnez    a9, .Li2c_nack_w
+    j       .Li2c_err
+.Li2c_nack_clr:
+    movi    a8, -1
+    s32i    a8, a6, I2C_INT_CLR_OFF
+    movi    a8, 0x7101
+    s32i    a8, a6, I2C_FIFO_CONF_OFF
+    memw
+    movi    a8, 0x4101
+    s32i    a8, a6, I2C_FIFO_CONF_OFF
+    movi    a8, I2C_CTR_MASTER_VAL | (1 << 11)
+    s32i    a8, a6, I2C_CTR_OFF
+    memw
+    movi    a2, 0
+    retw.n
+
+.Li2c_ok:
     movi    a2, 1
     retw.n
 
 .Li2c_err:
-    /* ESP32-S3 silicon erratum: FSM_RST (bit 10) wedges I2C0; do peripheral reset + reinit */
+    /* Real bus fault (timeout/arb/stuck): reset I2C0 + 9-clock & STOP recovery */
     call8   hal_i2c0_hw_reset
     movi    a2, 0
     retw.n
     .size i2c0_send_block, .-i2c0_send_block
+
+/* Internal helper: _s3_oled_delay_poll(u32 ms)
+ * Delays ms milliseconds in 1 ms steps, pumping hal_ble_poll() when BLE runs
+ * so cold OLED hardware reset waits never starve BLE/Wi-Fi TDM. */
+    .section .text._s3_oled_delay_poll, "ax", @progbits
+    .align 4
+    .type _s3_oled_delay_poll, @function
+_s3_oled_delay_poll:
+    entry   sp, 32
+    mov     a4, a2
+.Lodp_lp:
+    beqz    a4, .Lodp_done
+    movi    a10, 1
+    call8   hal_delay_ms
+    movi    a8, g_s3_ble_running
+    beqz    a8, .Lodp_next
+    l32i    a8, a8, 0
+    beqz    a8, .Lodp_next
+    movi    a8, hal_ble_poll
+    beqz    a8, .Lodp_next
+    call8   hal_millis
+    movi    a8, hal_ble_poll
+    callx8  a8
+.Lodp_next:
+    addi    a4, a4, -1
+    j       .Lodp_lp
+.Lodp_done:
+    retw.n
+    .size _s3_oled_delay_poll, .-_s3_oled_delay_poll
 #endif /* XTS_DISP_HAS_OLED */
 
 #if XTS_DISP_HAS_EPD
@@ -590,7 +652,7 @@ hal_display_init:
     s32i    a7, a6, 0
 
     /* === SSD1306 OLED over I2C0 (0x60013000) === */
-    /* Hardware reset pulse on pin_disp_rst (10 ms LOW -> 10 ms HIGH) */
+    /* Hardware reset pulse on pin_disp_rst (10 ms LOW -> 10 ms HIGH, yielding to BLE) */
     l8ui    a6, a4, BDESC_DISP_RST
     mov     a10, a6
     movi    a11, 0
@@ -598,12 +660,12 @@ hal_display_init:
     mov     a10, a6
     call8   hal_gpio_set_output
     movi    a10, 10
-    call8   hal_delay_ms
+    call8   _s3_oled_delay_poll
     mov     a10, a6
     movi    a11, 1
     call8   hal_gpio_write
     movi    a10, 10
-    call8   hal_delay_ms
+    call8   _s3_oled_delay_poll
 
     /* Route I2C0 SCL & SDA via GPIO Matrix (open-drain + internal pullup + OE enabled) */
     movi    a4, g_board_desc
@@ -676,7 +738,7 @@ hal_display_init:
     call8   i2c0_send_block
     bnez    a10, .Lssd_init_ok
     movi    a10, 15
-    call8   hal_delay_ms
+    call8   _s3_oled_delay_poll
     mov     a10, a6
     movi    a11, 0x00
     movi    a12, .Lssd1306_init_seq
@@ -702,11 +764,25 @@ hal_display_init:
     call8   i2c0_send_block
     beqz    a10, .Loled_init_failed
     addi    a5, a5, -1
-    bnez    a5, .Lssd_clr_ram
+    beqz    a5, .Lssd_clr_done
+    /* Yield to BLE/TDM every 8 blocks (~3.5 ms) so cold init never starves BLE */
+    extui   a8, a5, 0, 3
+    bnez    a8, .Lssd_clr_ram
+    movi    a8, g_s3_ble_running
+    beqz    a8, .Lssd_clr_ram
+    l32i    a8, a8, 0
+    beqz    a8, .Lssd_clr_ram
+    movi    a8, hal_ble_poll
+    beqz    a8, .Lssd_clr_ram
+    call8   hal_millis
+    movi    a8, hal_ble_poll
+    callx8  a8
+    j       .Lssd_clr_ram
+.Lssd_clr_done:
 
-    /* Leave Display OFF (0xAE, g_xt_disp_state = 1 INITED_DARK) until first hal_display_blit_1bit */
+    /* Leave Display OFF (0xAE, DISP_ST_SLEEP = 2) until first hal_display_blit_1bit */
     movi    a4, g_xt_disp_state
-    movi    a5, 1
+    movi    a5, DISP_ST_SLEEP
     s32i    a5, a4, 0
     movi    a4, g_oled_fault_pend
     movi    a5, 0
@@ -818,7 +894,7 @@ hal_display_init:
     movi    a5, 0
     s32i    a5, a4, 0
     movi    a4, g_xt_disp_state
-    movi    a5, 1
+    movi    a5, DISP_ST_SLEEP
     s32i    a5, a4, 0
 #endif /* XTS_DISP_HAS_EPD */
 
@@ -933,16 +1009,6 @@ hal_display_blit_1bit:
     movi    a9, 1
     or      a8, a8, a9
 
-    movi    a6, g_xt_disp_state
-    l32i    a7, a6, 0
-    movi    a9, g_xt_disp_hash
-    movi    a10, 2
-    bne     a7, a10, 4f
-    l32i    a7, a9, 0
-    beq     a7, a8, .Ldb_done
-4:
-    mov     a3, a8
-
     /* Resolve SSD1306 8-bit write address from g_board_desc[BDESC_DISP_I2C_ADDR] << 1 */
     movi    a4, g_board_desc
     l8ui    a5, a4, BDESC_DISP_I2C_ADDR
@@ -950,7 +1016,19 @@ hal_display_blit_1bit:
     bnez    a5, 5f
     movi    a5, SSD1306_I2C_ADDR_W_DEF
 5:
-    /* Set full window & stream 64 x 16B */
+    mov     a3, a8                  /* save new DJB2 hash (always odd, != 0) */
+    movi    a6, g_xt_disp_state
+    l32i    a7, a6, 0
+    movi    a9, g_xt_disp_hash
+    l32i    a9, a9, 0
+    bne     a9, a3, 4f
+    /* Frame matches GDDRAM: if awake -> no-op; if sleeping (0xAE) -> fast 0xAF wake (<0.1ms)! */
+    movi    a10, DISP_ST_AWAKE
+    beq     a7, a10, .Ldb_done
+    movi    a10, DISP_ST_SLEEP
+    beq     a7, a10, .Loled_fast_wake
+4:
+    /* Set full window & stream 64 x 16B (skips 20ms HW reset when waking from DISP_ST_SLEEP!) */
     mov     a10, a5
     movi    a11, 0x00
     movi    a12, .Lssd1306_full_win
@@ -987,8 +1065,9 @@ hal_display_blit_1bit:
 
     movi    a6, g_xt_disp_state
     l32i    a7, a6, 0
-    movi    a8, 2
+    movi    a8, DISP_ST_AWAKE
     beq     a7, a8, .Loled_commit
+.Loled_fast_wake:
     mov     a10, a5
     movi    a11, 0x00
     movi    a12, .Lssd1306_disp_on
@@ -996,7 +1075,7 @@ hal_display_blit_1bit:
     call8   i2c0_send_block
     beqz    a10, .Loled_blit_failed
     movi    a6, g_xt_disp_state
-    movi    a8, 2
+    movi    a8, DISP_ST_AWAKE
     s32i    a8, a6, 0
 .Loled_commit:
     movi    a9, g_xt_disp_hash
@@ -1044,7 +1123,7 @@ hal_display_blit_1bit:
     movi    a6, g_xt_disp_state
     l32i    a7, a6, 0
     movi    a9, g_xt_disp_hash
-    movi    a10, 2
+    movi    a10, DISP_ST_AWAKE
     bne     a7, a10, .Ldb_esave_h
     l32i    a7, a9, 0
     beq     a7, a8, .Ldb_done
@@ -1248,7 +1327,7 @@ hal_display_blit_1bit:
 
 .Ldb_epd_done:
     movi    a6, g_xt_disp_state
-    movi    a8, 2
+    movi    a8, DISP_ST_AWAKE
     s32i    a8, a6, 0
 #endif /* XTS_DISP_HAS_EPD */
 .Ldb_done:
@@ -1371,12 +1450,8 @@ hal_display_off:
     s32i    a5, a4, 0
 #endif
     movi    a4, g_xt_disp_state
-    l32i    a5, a4, 0
-    beqz    a5, .Ldoff_done
-    movi    a5, 0
-    s32i    a5, a4, 0
-    movi    a4, g_xt_disp_hash
-    s32i    a5, a4, 0
+    l32i    a6, a4, 0
+    beqz    a6, .Ldoff_done
 
     movi    a4, g_board_desc
     l8ui    a5, a4, BDESC_DISP_TYPE
@@ -1386,7 +1461,12 @@ hal_display_off:
     beq     a5, a8, .Ldoff_epd
 #endif
 #if XTS_DISP_HAS_OLED
-    /* SSD1306 Display OFF (0xAE = first byte of .Lssd1306_init_seq) */
+    /* Already sleeping via 0xAE (VEXT still ON, GDDRAM intact): idempotent no-op */
+    movi    a8, DISP_ST_SLEEP
+    beq     a6, a8, .Ldoff_done
+
+    /* SSD1306 Display OFF (0xAE = first byte of .Lssd1306_init_seq); keep state=2
+     * and g_xt_disp_hash intact so next hal_display_blit_1bit wakes via 0xAF (<0.1ms). */
     l8ui    a10, a4, BDESC_DISP_I2C_ADDR
     slli    a10, a10, 1
     bnez    a10, 2f
@@ -1395,6 +1475,13 @@ hal_display_off:
     movi    a12, .Lssd1306_init_seq
     movi    a13, 1
     call8   i2c0_send_block
+    beqz    a10, .Ldoff_oled_fault
+    movi    a4, g_xt_disp_state
+    movi    a5, DISP_ST_SLEEP
+    s32i    a5, a4, 0
+    retw.n
+.Ldoff_oled_fault:
+    call8   oled_record_fault
     retw.n
 #else
     j       .Ldoff_done
@@ -1402,6 +1489,11 @@ hal_display_off:
 
 #if XTS_DISP_HAS_EPD
 .Ldoff_epd:
+    movi    a4, g_xt_disp_state
+    movi    a5, DISP_ST_COLD
+    s32i    a5, a4, 0
+    movi    a4, g_xt_disp_hash
+    s32i    a5, a4, 0
     /* Drain any in-flight async EPD refresh cleanly before entering deep sleep */
     movi    a4, g_epd_phase
     l32i    a6, a4, 0

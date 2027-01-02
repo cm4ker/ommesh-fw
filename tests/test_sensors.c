@@ -36,6 +36,14 @@ extern void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
 extern u32  mc_ed25519_key_exchange(const u8 *prv64, const u8 *peer_pub32, u8 *shared32);
 extern u32  mc_encrypt_then_mac(const u8 *secret32, u8 *out_buf, const u8 *plain, u32 plain_len);
 extern i32  mc_mac_then_decrypt(const u8 *secret32, u8 *out_plain, const u8 *in_buf, u32 in_len);
+extern u32  mc_gps_boot_probe_check(u32 now_ms, u32 nmea_seen);
+extern u32  mc_v119_gps_cli(void *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
+extern u8   g_gps_cli_cfg[24];
+extern u8   g_comp_gps_en;
+extern u8   g_comp_ts_dirty;
+extern u8   g_comp_gps_dirty;
+u8          g_ui_gps_valid;
+u8          mc_alert_config[7];
 
 /* ---------- Architecture board/HAL glue symbols ---------- */
 ALIGN4 u8 g_board_desc[BDESC_SIZE] = {
@@ -45,7 +53,10 @@ ALIGN4 u8 g_board_desc[BDESC_SIZE] = {
     [BDESC_I2C_SCL]   = 15u,
 };
 static u32 g_sim_delay_ms = 0;
+static u32 g_sim_ble_polls = 0;
 void hal_delay_ms(u32 ms) { g_sim_delay_ms += ms; }
+u32  hal_millis(void) { return g_sim_delay_ms; }
+void hal_ble_poll(u32 now_ms) { (void)now_ms; g_sim_ble_polls++; }
 u32  hal_is_sim(void) { return 0u; }
 u32  hal_read_batt_mv(void) { return 4120; }
 static i32 g_sim_temp_dc = 265; /* 26.5 C */
@@ -134,12 +145,19 @@ typedef struct {
     u32 ina226_pd_cnt;
 } SimI2cBus;
 
-static SimI2cBus g_bus;
+static SimI2cBus g_buses[2];
+static u32 g_sim_bus_idx = 0;
+static u32 g_bus1_select_cnt = 0;
+#define g_bus (g_buses[g_sim_bus_idx])
 
 static void sim_bus_reset(void) {
-    memset(&g_bus, 0, sizeof(g_bus));
-    g_bus.ina226_die = 0x2261u;
+    memset(g_buses, 0, sizeof(g_buses));
+    g_sim_bus_idx = 0;
+    g_bus1_select_cnt = 0;
+    g_buses[0].ina226_die = 0x2261u;
+    g_buses[1].ina226_die = 0x2261u;
     g_sim_delay_ms = 0;
+    g_sim_ble_polls = 0;
 }
 
 static int sim_addr_present(u32 addr) {
@@ -408,6 +426,19 @@ static u32 sim_i2c_wr_rd(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len)
 }
 
 /* ---------- Unified I2C HAL Transport Mock (all 3 ISAs) ---------- */
+u32 hal_i2c_set_bus(u32 bus) {
+    if (bus == 0u) {
+        g_sim_bus_idx = 0u;
+        return 1u;
+    }
+    if (bus == 1u && g_board_desc[BDESC_BOARD_ID] == BOARD_HELTEC_V4) {
+        g_sim_bus_idx = 1u;
+        g_bus1_select_cnt++;
+        return 1u;
+    }
+    g_sim_bus_idx = 0u;
+    return 0u;
+}
 void hal_i2c_init(void) {}
 static u32 scan_probes;
 u32  hal_i2c_probe(u32 addr) {
@@ -1022,6 +1053,128 @@ static void test_7_remote_telem_ota_lpp(void) {
     t_pass("repeater_air_telemetry_appends_live_i2c_lpp");
 }
 
+/* ============================================================================
+ * Test 8: Heltec V4 Secondary I2C1 (GPIO3/4), Piezo Guard & Non-Blocking BLE Pump
+ * ============================================================================ */
+static void test_8_heltec_v4_i2c1_piezo_and_ble_pump(void) {
+    u8 saved_bid = g_board_desc[BDESC_BOARD_ID];
+    memset(mc_alert_config, 0, sizeof(mc_alert_config));
+
+    /* 8a. Non-blocking BLE poll yields during AHTX0 (80ms) & INA226 (40ms) reads */
+    sim_bus_reset();
+    g_board_desc[BDESC_BOARD_ID] = 1u;
+    g_buses[0].en_aht = 1;
+    g_buses[0].ina226_addr = 0x41;
+    hal_sensors_init(g_node);
+    g_sim_ble_polls = 0u;
+    u8 lpp[64];
+    u32 n = hal_sensors_poll_lpp(lpp, sizeof(lpp), 0);
+    CHECK(n >= 16u, "ble_pump_lpp_nonempty");
+    CHECK(g_sim_ble_polls >= 120u, "ble_pumped_during_aht_and_ina226_waits");
+
+    /* 8b. Heltec V4 (V4.2/V4.3): I2C0 has unknown 0x55, I2C1 (GPIO3/4) has BME280 + SHT4X */
+    sim_bus_reset();
+    g_board_desc[BDESC_BOARD_ID] = BOARD_HELTEC_V4;
+    g_buses[0].en_unk_55 = 1;
+    g_buses[1].en_bme_76 = 1;
+    g_buses[1].sht4x_addr = 0x44;
+    hal_sensors_init(g_node);
+    CHECK(g_bus1_select_cnt > 0u, "v4_selected_i2c1");
+    CHECK_EQ(g_sim_bus_idx, 0u, "v4_restored_i2c0_after_init");
+
+    u8 scan[256];
+    memset(scan, 0, sizeof(scan));
+    u32 slen = hal_sensors_format_scan(scan, sizeof(scan) - 1);
+    CHECK(t_strfind((const char *)scan, slen, "BME280 0x76") >= 0, "v4_i2c1_scan_bme280");
+    CHECK(t_strfind((const char *)scan, slen, "SHT4X 0x44") >= 0, "v4_i2c1_scan_sht4x");
+    CHECK(t_strfind((const char *)scan, slen, "0x55") >= 0, "v4_i2c0_scan_unk_preserved");
+    CHECK_EQ(g_sim_bus_idx, 0u, "v4_restored_i2c0_after_scan");
+
+    u8 rdg[256];
+    memset(rdg, 0, sizeof(rdg));
+    u32 rlen = hal_sensors_format_readings(g_node, rdg, sizeof(rdg) - 1);
+    CHECK(t_strfind((const char *)rdg, rlen, "BME280:") >= 0, "v4_i2c1_rdg_bme280");
+    CHECK(t_strfind((const char *)rdg, rlen, "SHT4X:") >= 0, "v4_i2c1_rdg_sht4x");
+    CHECK_EQ(g_sim_bus_idx, 0u, "v4_restored_i2c0_after_rdg");
+
+    /* 8c. Piezo alert active on GPIO4 (mc_alert_config[1] != 0) MUST block I2C1! */
+    sim_bus_reset();
+    mc_alert_config[1] = 1u; /* single-ended piezo on GPIO4 */
+    g_buses[1].en_bme_76 = 1;
+    hal_sensors_init(g_node);
+    CHECK_EQ(g_bus1_select_cnt, 0u, "v4_piezo_blocks_i2c1_init");
+    memset(scan, 0, sizeof(scan));
+    slen = hal_sensors_format_scan(scan, sizeof(scan) - 1);
+    CHECK_EQ(g_bus1_select_cnt, 0u, "v4_piezo_blocks_i2c1_scan");
+    CHECK(t_strfind((const char *)scan, slen, "BME280") < 0, "v4_piezo_hides_i2c1_sensor");
+    mc_alert_config[1] = 0u;
+
+    /* 8d. Heltec V4 R8 (GPIO4 = TFT buzzer) MUST NEVER probe or use I2C1! */
+    sim_bus_reset();
+    g_board_desc[BDESC_BOARD_ID] = BOARD_HELTEC_V4_R8;
+    g_buses[1].en_bme_76 = 1;
+    hal_sensors_init(g_node);
+    CHECK_EQ(g_bus1_select_cnt, 0u, "v4_r8_never_uses_i2c1");
+
+    g_board_desc[BDESC_BOARD_ID] = saved_bid;
+    t_pass("heltec_v4_i2c1_piezo_guard_and_ble_pump");
+}
+
+/* ============================================================================
+ * Test 9: Companion GPS <=5s Boot Auto-Detect Probe (H7)
+ * ============================================================================ */
+static void test_9_gps_boot_probe(void) {
+    /* 9a. Silent GNSS module -> auto-disabled at 5000ms without dirtying flash */
+    memset(g_gps_cli_cfg, 0, 24u);
+    g_gps_cli_cfg[0] = 1u;    /* enabled */
+    g_gps_cli_cfg[1] = 1u;    /* hw_on */
+    g_gps_cli_cfg[2] = 0x10u; /* GPS_FLAG_BOOT_PROBE */
+    wr_le32(g_gps_cli_cfg + 12u, 1000u); /* win_start_ms = 1000 */
+    g_comp_gps_en    = 1u;
+    g_ui_gps_valid   = 0u;
+    g_comp_ts_dirty  = 0u;
+    g_comp_gps_dirty = 0u;
+
+    CHECK_EQ(mc_gps_boot_probe_check(5999u, 0u), 0u, "gps_probe_active_before_5s");
+    CHECK_EQ(g_gps_cli_cfg[0], 1u, "gps_still_on_at_4999ms");
+    CHECK_EQ(mc_gps_boot_probe_check(6000u, 0u), 2u, "gps_probe_timeout_at_5s");
+    CHECK_EQ(g_gps_cli_cfg[0], 0u, "gps_enabled_cleared_on_timeout");
+    CHECK_EQ(g_gps_cli_cfg[1], 0u, "gps_hw_on_cleared_on_timeout");
+    CHECK_EQ(g_gps_cli_cfg[2] & 0x10u, 0u, "gps_probe_flag_cleared");
+    CHECK_EQ(g_comp_gps_en, 0u, "gps_comp_en_cleared");
+    CHECK_EQ(g_ui_gps_valid, 0xFFu, "gps_ui_icon_hidden");
+    CHECK_EQ(g_comp_ts_dirty, 1u, "gps_ui_redraw_requested");
+    CHECK_EQ(g_comp_gps_dirty, 0u, "gps_probe_no_spurious_flash_write");
+
+    /* 9b. Valid NMEA arrives within 5s -> probe succeeds and GPS stays ON */
+    memset(g_gps_cli_cfg, 0, 24u);
+    g_gps_cli_cfg[0] = 1u;
+    g_gps_cli_cfg[1] = 1u;
+    g_gps_cli_cfg[2] = 0x10u;
+    wr_le32(g_gps_cli_cfg + 12u, 1000u);
+    g_comp_gps_en = 1u;
+    g_ui_gps_valid = 0u;
+    CHECK_EQ(mc_gps_boot_probe_check(2500u, 1u), 1u, "gps_probe_detected_nmea");
+    CHECK_EQ(g_gps_cli_cfg[2] & 0x10u, 0u, "gps_probe_flag_cleared_on_detect");
+    CHECK_EQ(mc_gps_boot_probe_check(9000u, 0u), 0u, "gps_stays_on_past_5s_after_detect");
+    CHECK_EQ(g_gps_cli_cfg[0], 1u, "gps_enabled_kept");
+    CHECK_EQ(g_gps_cli_cfg[1], 1u, "gps_hw_on_kept");
+
+    /* 9c. Explicit CLI `gps on` clears boot probe flag and stays ON */
+    memset(g_gps_cli_cfg, 0, 24u);
+    g_gps_cli_cfg[0] = 1u;
+    g_gps_cli_cfg[1] = 1u;
+    g_gps_cli_cfg[2] = 0x10u;
+    wr_le32(g_gps_cli_cfg + 12u, 1000u);
+    u8 resp[32];
+    CHECK(mc_v119_gps_cli(g_node, (const u8 *)"gps on", 6u, resp, sizeof(resp)) > 0u, "cli_gps_on_ok");
+    CHECK_EQ(g_gps_cli_cfg[2] & 0x10u, 0u, "cli_gps_on_clears_boot_probe");
+    CHECK_EQ(mc_gps_boot_probe_check(99000u, 0u), 0u, "cli_gps_on_never_auto_disabled");
+    CHECK_EQ(g_gps_cli_cfg[0], 1u, "cli_gps_on_stays_enabled");
+
+    t_pass("companion_gps_5s_boot_auto_probe");
+}
+
 void test_main(void) {
     t_puts("=== I2C Sensor Drivers & Calibration Suite ===\n");
     test_1_empty_bus();
@@ -1036,6 +1189,8 @@ void test_main(void) {
     test_t096_adc_prefs();
 #endif
     test_7_remote_telem_ota_lpp();
+    test_8_heltec_v4_i2c1_piezo_and_ble_pump();
+    test_9_gps_boot_probe();
     t_puts("=== ALL SENSOR DRIVER TESTS PASSED ===\n");
     sys_exit(0);
 }

@@ -25,6 +25,16 @@ extern u32 mc_lfs_read_upstream_key(const u8 *flash, u32 flash_len, u8 *out_pub3
 OtaSession g_ota_sess __attribute__((aligned(8)));
 FwState    g_fw_st    __attribute__((aligned(4)));
 
+/* Stop any active Companion piezo PWM / external alert LED before deep sleep or poweroff */
+static void app_plat_stop_alerts_hw(void) {
+#ifdef MC_ALERT_FEATURE
+    mc_alert_board_tone(0u, 0u);
+#ifdef MC_ALERT_EXT_LED
+    mc_alert_board_ext_led(0u);
+#endif
+#endif
+}
+
 #if defined(ARCH_ARM)
 /* ============================================================================
  * ARM Cortex-M4 (nRF52840): NVMC FlashOps, OTA Staging + SRAM Self-Updater
@@ -808,6 +818,7 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
 }
 
 static void _arm_shutdown_hw(void) {
+    app_plat_stop_alerts_hw();
     for (u32 i = 0u; i < 50u; i++) {
         hal_wdt_feed();
         hal_serial_poll();
@@ -1143,6 +1154,14 @@ u32 app_plat_boot_low_batt_check(u16 batt_mv) {
 #if defined(ARCH_XTENSA)
     if (g_esp_sim_flash_ptr == 0u && hal_woke_from_low_batt() != 0u &&
         mc_batt_resume_should_sleep(batt_mv, hal_is_ext_powered()) != 0u) {
+        app_plat_stop_alerts_hw();
+        hal_radio_fem_mode(0u);
+        {
+            void (*gpwr)(u32) = (void (*)(u32))mc_weak_ptr((void *)hal_gps_set_power);
+            if (gpwr) gpwr(0u);
+        }
+        hal_display_off();
+        hal_delay_ms(10u);
         (void)hal_deep_sleep_sec((u32)g_cli_prefs.batt_sleep_min * 60u);
         return 1u;
     }
@@ -1554,6 +1573,7 @@ void app_plat_low_batt_sleep(u32 sleep_s) {
         if (!APP_IS_REPEATER) (void)role_force_save(1u);
         return;
     }
+    app_plat_stop_alerts_hw();
     hal_delay_ms(500u);
     if (APP_IS_REPEATER) role_on_before_poweroff(0u);
     (void)mc_radio_sleep();
@@ -1592,6 +1612,7 @@ void app_plat_poweroff_hw(void) {
         }
         return;
     }
+    app_plat_stop_alerts_hw();
     if (APP_IS_REPEATER) {
         hal_delay_ms(500u);
         role_on_before_poweroff(0u);

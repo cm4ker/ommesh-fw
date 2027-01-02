@@ -151,12 +151,20 @@ hal_gps_init:
     call8   hal_gpio_set_output
 
 .Lginit_uart:
-    /* Enable UART1 + UART_MEM clocks and pulse UART1 peripheral reset */
+    /* Enable UART1 + UART_MEM clocks; pulse UART_CLK_CONF.RST_CORE (bit 23) around
+     * SYSTEM_PERIP_RST_EN0[5] (ESP-IDF SOC_UART_REQUIRE_CORE_RESET workaround). */
     movi    a5, SYSTEM_BASE
     l32i    a8, a5, SYSTEM_PERIP_CLK_EN0_OFF
     movi    a9, ((1 << 5) | (1 << 24))
     or      a8, a8, a9
     s32i    a8, a5, SYSTEM_PERIP_CLK_EN0_OFF
+    memw
+
+    movi    a6, UART1_BASE
+    l32i    a8, a6, UART_CLK_CONF_OFF
+    movi    a9, (1 << 23)           /* UART_RST_CORE = 1 */
+    or      a8, a8, a9
+    s32i    a8, a6, UART_CLK_CONF_OFF
     memw
 
     l32i    a8, a5, SYSTEM_PERIP_RST_EN0_OFF
@@ -170,15 +178,30 @@ hal_gps_init:
     s32i    a8, a5, SYSTEM_PERIP_RST_EN0_OFF
     memw
 
+    l32i    a8, a6, UART_CLK_CONF_OFF
+    movi    a9, ~(1 << 23)          /* UART_RST_CORE = 0 */
+    and     a8, a8, a9
+    s32i    a8, a6, UART_CLK_CONF_OFF
+    memw
+
     /* Configure UART1 @ 9600 8N1 from 40 MHz XTAL / 2 = 20 MHz */
-    movi    a5, UART1_BASE
+    mov     a5, a6
     movi    a8, UART1_CLK_CONF_VAL
     s32i    a8, a5, UART_CLK_CONF_OFF
     movi    a8, UART1_CLKDIV_9600
     s32i    a8, a5, UART_CLKDIV_OFF
     movi    a8, UART1_CONF0_FIFO_RST
     s32i    a8, a5, UART_CONF0_OFF
+    movi    a8, 0x80000500          /* HIGH_SPEED=0, REG_UPDATE=1 (latch FIFO_RST) */
+    s32i    a8, a5, UART_ID_OFF
     memw
+    movi    a9, 50000
+.Lginit_sync0:
+    l32i    a8, a5, UART_ID_OFF
+    bbci    a8, 31, .Lginit_cfg_norm
+    addi    a9, a9, -1
+    bnez    a9, .Lginit_sync0
+.Lginit_cfg_norm:
     movi    a8, UART1_CONF0_8N1
     s32i    a8, a5, UART_CONF0_OFF
     movi    a8, 0
@@ -194,10 +217,11 @@ hal_gps_init:
     bnez    a9, .Lginit_sync
 
 .Lginit_pins:
-    /* Route RX pin (input + pull-up) to SIG_U1RXD_IN (15) via GPIO Matrix */
+    /* Route RX pin to SIG_U1RXD_IN (15) via GPIO Matrix, but keep WPU OFF (pull=0)
+     * while GPS is powered OFF to prevent ~73 uA leakage into unpowered GNSS TXD. */
     l8ui    a6, a4, 0               /* rx_pin */
     mov     a10, a6
-    movi    a11, 1
+    movi    a11, 0
     call8   hal_gpio_set_input
     movi    a8, GPIO_BASE + GPIO_FUNC_IN_SEL_OFF + (SIG_U1RXD_IN * 4)
     movi    a9, (1 << 7)            /* SIG_IN_SEL = 1 (GPIO Matrix) */
@@ -246,7 +270,10 @@ hal_gps_set_power:
     beqz    a5, .Lgpow_off
 
     /* --- Power ON --- */
-    /* 1. Pre-drive TX idle HIGH and route TX pin to UART1 TX output */
+    /* 1. Re-enable WPU on RX pin and route TX idle HIGH to UART1 TX output */
+    l8ui    a10, a4, 0              /* rx_pin */
+    movi    a11, 1                  /* internal pull-up enabled while GNSS active */
+    call8   hal_gpio_set_input
     l8ui    a6, a4, 1               /* tx_pin */
     mov     a10, a6
     movi    a11, 1
@@ -335,8 +362,11 @@ hal_gps_set_power:
     xor     a11, a11, a8            /* inactive level */
     call8   hal_gpio_write
 
-    /* 3. Float TX pin (input, no pull) to avoid parasitic current */
-    l8ui    a10, a4, 1
+    /* 3. Float TX and RX pins (input, no pull) to eliminate parasitic leakage */
+    l8ui    a10, a4, 1              /* tx_pin */
+    movi    a11, 0
+    call8   hal_gpio_set_input
+    l8ui    a10, a4, 0              /* rx_pin: disable WPU (~73 uA leakage guard) */
     movi    a11, 0
     call8   hal_gpio_set_input
 

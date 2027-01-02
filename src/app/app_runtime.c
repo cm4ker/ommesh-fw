@@ -14,6 +14,8 @@
 #endif
 
 extern u32 g_ui_ble_pin_active __attribute__((weak));
+extern u32 mc_gps_boot_probe_check(u32 now_ms, u32 nmea_seen) __attribute__((weak));
+#define APP_GPS_FLAG_BOOT_PROBE 0x10u
 
 /* ============================================================================
  * Shared Application State (BSS)
@@ -46,6 +48,7 @@ u32           g_gps_rx_bytes;
 u32           g_gps_nmea_cnt;
 static u8     s_gps_hw_on;
 static u8     s_gps_cfg_sent;
+static u8     s_gps_probe_seen;
 static u32    s_gps_on_ms;
 static u8     s_gps_line_buf[128];
 static u32    s_gps_line_len;
@@ -272,13 +275,37 @@ static void app_rt_gps_sync_power(u32 on, u32 now_ms) {
     s_gps_line_len = 0u;
     if (want) {
         s_gps_cfg_sent = 0u;
+        s_gps_probe_seen = 0u;
         s_gps_on_ms = now_ms;
     } else {
         memset(&g_gps_st, 0, sizeof(g_gps_st));
         /* The next power window starts its RMC sequence at one again. */
         s_gps_applied_rmc_cnt = 0u;
+        s_gps_probe_seen = 0u;
         g_gps_rx_bytes = 0u;
         g_gps_nmea_cnt = 0u;
+    }
+}
+
+static u32 app_rt_nmea_has_valid_csum(const u8 *line, u32 len) {
+    if (!line || len < 6u || line[0] != '$' || line[len - 3u] != '*') return 0u;
+    u8 xsum = 0u;
+    for (u32 i = 1u; i < len - 3u; i++) {
+        if (line[i] == '*') return 0u;
+        xsum ^= line[i];
+    }
+    i32 hi = mc_hex_nibble(line[len - 2u]);
+    i32 lo = mc_hex_nibble(line[len - 1u]);
+    return (hi >= 0 && lo >= 0 && (u8)((hi << 4) | lo) == xsum) ? 1u : 0u;
+}
+
+static void app_rt_gps_check_boot_probe(u32 now_ms) {
+    u32 (*pfn)(u32, u32) = (u32 (*)(u32, u32))mc_weak_ptr((void *)mc_gps_boot_probe_check);
+    if (!pfn) return;
+    if (pfn(now_ms, (s_gps_probe_seen != 0u || g_gps_nmea_cnt != 0u) ? 1u : 0u) == 2u) {
+        app_rt_gps_sync_power(0u, now_ms);
+        g_ui_gps_valid = 0xFFu;
+        g_ui_gps_sats  = 0u;
     }
 }
 
@@ -308,6 +335,9 @@ static void app_rt_poll_gps(u32 now_ms) {
             if (s_gps_line_len > 0u && s_gps_line_buf[0] == '$') {
                 if (mc_gps_parse_nmea(&g_gps_st, s_gps_line_buf, s_gps_line_len, now_ms) != 0u) {
                     g_gps_nmea_cnt++;
+                    s_gps_probe_seen = 1u;
+                } else if (app_rt_nmea_has_valid_csum(s_gps_line_buf, s_gps_line_len) != 0u) {
+                    s_gps_probe_seen = 1u;
                 }
             }
             s_gps_line_len = 0u;
@@ -322,9 +352,11 @@ static void app_rt_poll_gps(u32 now_ms) {
             }
         }
     }
+    app_rt_gps_check_boot_probe(now_ms);
 }
 
 void app_rt_gps_1hz_tick(u32 now_ms) {
+    app_rt_gps_check_boot_probe(now_ms);
     u32 new_utc = mc_gps_consume_fresh_utc(&g_gps_st, now_ms, &s_gps_applied_rmc_cnt);
     u32 (*clk_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_timesync_get_clock_state);
     u32 trust = clk_fn ? clk_fn() : TIME_CLOCK_UNKNOWN;
@@ -567,11 +599,15 @@ static void app_rt_boot(void) {
 
     role_init_defaults(&g_node_state);
     app_plat_early_serial_init();
+    /* Arm 20s WDT early during boot so flash/radio/display hangs recover cleanly across all 3 ISAs */
+    hal_wdt_arm_20s();
 
     u32 guarded_loaded = 0u;
     u32 guarded = (!APP_IS_REPEATER) ? app_plat_promicro_guarded_boot(&g_node_state, &guarded_loaded) : 0u;
+    hal_wdt_feed();
 
     g_boot_trial = app_plat_trial_boot(g_frm_out, (u32)sizeof(g_frm_out));
+    hal_wdt_feed();
 
     mc_ota_init(&g_ota_sess, app_plat_ota_vt(), app_plat_ota_ctx());
     mc_ota_set_role(&g_ota_sess, APP_IS_REPEATER ? MCEP_ROLE_REPEATER : MCEP_ROLE_COMPANION);
@@ -581,25 +617,38 @@ static void app_rt_boot(void) {
     } else {
         (void)role_load_storage(&g_node_state, NULL, NULL);
     }
+    hal_wdt_feed();
     g_unix_ms = app_rt_sec_to_ms64(g_node_state.rtc_sec);
 
+    /* Check low-batt wake before initializing heavy peripherals (display/sensors/GPS/radio) */
+    g_node_state.batt_mv = (u16)hal_read_batt_mv();
+    if (app_plat_boot_low_batt_check(g_node_state.batt_mv) != 0u) {
+        hal_reboot();
+    }
     app_rt_sample_telemetry(1u, 0u);
-    (void)app_plat_boot_low_batt_check(g_node_state.batt_mv);
+    hal_wdt_feed();
     app_plat_display_init();
+    hal_wdt_feed();
     {
         void (*sinit)(NodeState *) = (void (*)(NodeState *))mc_weak_ptr((void *)hal_sensors_init);
         if (sinit) sinit(&g_node_state);
     }
+    hal_wdt_feed();
     {
         void (*ginit)(void) = (void (*)(void))mc_weak_ptr((void *)hal_gps_init);
         if (ginit) ginit();
+        if (app_plat_is_sim() || mc_weak_ptr((void *)hal_gps_read_byte) == NULL) {
+            g_gps_cli_cfg.flags &= (u8)~APP_GPS_FLAG_BOOT_PROBE;
+        }
         s_gps_hw_on = 0u;
         app_rt_gps_sync_power(g_gps_cli_cfg.hw_on, hal_millis());
     }
+    hal_wdt_feed();
 
     u32 tries = APP_IS_REPEATER ? app_plat_radio_init_tries() : 1u;
     u32 radio_ok = 0u;
     for (u32 t = tries; t > 0u; t--) {
+        hal_wdt_feed();
         if (mc_radio_init(&g_node_state.radio) == 0u) { radio_ok = 1u; break; }
         if (t > 1u) hal_delay_ms(50u);
     }
@@ -611,6 +660,7 @@ static void app_rt_boot(void) {
             mc_stats_note_err_event();
         }
     }
+    hal_wdt_feed();
 
     app_plat_sw_ble_init(&g_node_state);
 #if MC_HAS_DISPLAY
@@ -620,7 +670,9 @@ static void app_rt_boot(void) {
     mc_ui_apply_screen_prefs(&g_ui_st, g_cli_prefs.screen_timeout_s, g_cli_prefs.screen_home, 0u);
     g_ui_st.page_idx = g_ui_st.home_page;
 #endif
+    hal_wdt_feed();
     app_plat_fwstore_mount();
+    hal_wdt_feed();
 #if MC_HAS_WIFI
     mc_wifi_rt_set_node(&g_node_state);
     g_wifi_auto = 0u;
@@ -628,6 +680,9 @@ static void app_rt_boot(void) {
 
     u32 now = hal_millis();
     g_node_state.uptime_ms = now;
+    if ((g_gps_cli_cfg.flags & APP_GPS_FLAG_BOOT_PROBE) != 0u) {
+        g_gps_cli_cfg.win_start_ms = now;
+    }
     s_nf.last_start_ms   = now;
     g_last_sec_ms        = now;
     g_last_batt_ms       = now;
@@ -636,13 +691,14 @@ static void app_rt_boot(void) {
     g_low_batt_sleep_req = 0u;
 
     role_on_boot_ready(&g_node_state, now, g_boot_trial, radio_ok);
+    hal_wdt_feed();
     mc_txq_set_rx_busy_cb(mc_radio_is_receiving);
     mc_txq_set_rssi_cb(mc_radio_get_rssi_inst);
 }
 
 void app_main(void) {
     app_rt_boot();
-    hal_wdt_arm_20s();
+    hal_wdt_feed();
 
     for (;;) {
         hal_wdt_feed();

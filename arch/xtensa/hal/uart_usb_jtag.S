@@ -383,20 +383,6 @@ hal_serial_read_byte:
     retw.n
     .size hal_serial_read_byte, .-hal_serial_read_byte
 
-    .align 4
-    .global hal_dbg_ch
-    .type hal_dbg_ch, @function
-hal_dbg_ch:
-    /* a2 = char -> writes 1 byte + WR_DONE directly to USB_SERIAL_JTAG (0x60038000) */
-    entry   sp, 16
-    movi    a5, USB_JTAG_BASE
-    s32i    a2, a5, USB_JTAG_EP1_OFF
-    movi    a8, 1
-    s32i    a8, a5, USB_JTAG_EP1_CONF_OFF
-    memw
-    retw.n
-    .size hal_dbg_ch, .-hal_dbg_ch
-
 /* ----------------------------------------------------------------------------
  * u32 hal_usb_host_active(void) -> 1 if USB-Serial/JTAG host active, else 0
  *   Always returns 0 on UART0 CP2102 boards (Heltec V3, Heltec Paper) and QEMU.
@@ -439,6 +425,11 @@ hal_usb_host_active:
     movi    a8, USB_JTAG_BASE
     movi    a9, (1 << 9)
     s32i    a9, a8, USB_JTAG_INT_CLR_OFF
+    movi    a8, g_usb_tail_len
+    movi    a9, 0
+    s32i    a9, a8, 0               /* drop stale pre-reset cut-frame bytes */
+    movi    a8, g_usb_jtag_stalled
+    s32i    a9, a8, 0               /* clear stall latch on fresh USB reset */
     memw
 15:
     call8   hal_millis

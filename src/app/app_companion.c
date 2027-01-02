@@ -14,6 +14,14 @@
 #endif
 
 #define UI_PREFS_MAGIC 0x4955434Du /* "MCUI" LE */
+#define COMP_GPS_FLAG_BOOT_PROBE 0x10u
+
+static void comp_note_explicit_gps_cmd(const u8 *body, u32 plen) {
+    if (plen >= 5u && body[0] == CMD_SET_CUSTOM_VAR &&
+        body[1] == 'g' && body[2] == 'p' && body[3] == 's' && body[4] == ':') {
+        g_gps_cli_cfg.flags &= (u8)~COMP_GPS_FLAG_BOOT_PROBE;
+    }
+}
 
 extern u8 g_comp_ble_name[32];
 
@@ -222,6 +230,7 @@ static void comp_mcui_load(void) {
     g_ui_gps_sats  = 0u;
     g_gps_cli_cfg.enabled = gps_en;
     g_gps_cli_cfg.hw_on   = gps_en;
+    if (!gps_en) g_gps_cli_cfg.flags &= (u8)~COMP_GPS_FLAG_BOOT_PROBE;
 
     if (ver < 2u || n < 7) return;
     g_comp_ui_show_clock = (u8)((flags >> 1) & 1u);
@@ -711,6 +720,7 @@ void role_on_ui_render_pre(u32 now_ms) {
 
 #if MC_HAS_DISPLAY
 static void comp_toggle_gps(void) {
+    g_gps_cli_cfg.flags &= (u8)~COMP_GPS_FLAG_BOOT_PROBE;
     if (g_ui_gps_valid == 0xFFu) {
         g_ui_gps_valid = 0u;
         g_comp_gps_en = 1u;
@@ -769,6 +779,8 @@ static void comp_post_cmd_sync(void) {
 static u32 comp_tcp_dispatch(const u8 *in, u32 len, u8 *out) {
     if (!in) return mc_companion_handle_tcp(&g_node_state, NULL, 0u, NULL);
     comp_flush_pending_tx();
+    if (len >= 8u && in[0] == COMP_FRAME_IN) comp_note_explicit_gps_cmd(in + 3u, len - 3u);
+    else comp_note_explicit_gps_cmd(in, len);
     u32 n = mc_companion_handle_tcp(&g_node_state, in, len, out);
     (void)mc_comp_txq_capture_pending(&g_comp_txq, &g_node_state, &g_comp_tx_pkt);
     comp_post_cmd_sync();
@@ -871,6 +883,7 @@ void role_on_bin_frame(const u8 *body, u32 plen, u32 link, u32 now_ms) {
 #endif
 
     /* 5. Standard Companion v14 (+ MCRS v3 on SoftDevice boards) */
+    comp_note_explicit_gps_cmd(body, plen);
     g_comp_cli_non_serial = (link == APP_LINK_BLE) ? 1u : 0u;
     g_comp_active_link    = (link == APP_LINK_BLE) ? COMP_LINK_BLE : COMP_LINK_SERIAL;
     u32 out_len = mc_companion_handle_frame(&g_node_state, g_frm_in, plen + 3u, g_frm_out, 260u);
@@ -1002,6 +1015,7 @@ u32 role_poll_ble(u32 now_ms) {
             g_frm_in[1] = (u8)(plen & 0xFFu);
             g_frm_in[2] = (u8)(plen >> 8);
             memcpy(g_frm_in + 3, g_ble_rx_frame, plen);
+            comp_note_explicit_gps_cmd(g_ble_rx_frame, plen);
             g_comp_cli_non_serial = 1u;
             g_comp_active_link    = COMP_LINK_BLE;
             u32 n = mc_companion_handle_frame(&g_node_state, g_frm_in, plen + 3u, g_frm_out, 260u);
@@ -1329,13 +1343,17 @@ void role_init_defaults(NodeState *n) {
     g_rptr_ble_en        = 1u;
 
     /* Keep Companion GPS custom var, UI status, and periodic-GPS hardware config
-     * synchronized on a fresh boot before MCRS/MCUI storage is loaded. */
+     * synchronized on a fresh boot before MCRS/MCUI storage is loaded.
+     * Arm the <=5s NMEA auto-detect probe so boards without an external GNSS module
+     * automatically shut GPS off and enter deep idle downclocking cleanly. */
     u8 gps_def = (g_board_desc.hw_caps & HW_CAP_GPS) ? 1u : 0u;
     g_comp_gps_en         = gps_def;
     g_ui_gps_valid        = gps_def ? 0u : 0xFFu;
     g_ui_gps_sats         = 0u;
     g_gps_cli_cfg.enabled = gps_def;
     g_gps_cli_cfg.hw_on   = gps_def;
+    if (gps_def) g_gps_cli_cfg.flags |= COMP_GPS_FLAG_BOOT_PROBE;
+    else         g_gps_cli_cfg.flags &= (u8)~COMP_GPS_FLAG_BOOT_PROBE;
 
     const char *def_name = (n->board_id == BOARD_T096) ? "ommesh-T096"
                          : (MC_HAS_WIFI && g_board_desc.name_ptr) ? g_board_desc.name_ptr
@@ -1395,6 +1413,9 @@ u32 role_load_storage(NodeState *n, const FlashOps *fl, u8 *scratch_4k) {
     }
 
     comp_mcui_load();
+    if (!g_gps_cli_cfg.enabled) {
+        g_gps_cli_cfg.flags &= (u8)~COMP_GPS_FLAG_BOOT_PROBE;
+    }
     return loaded;
 }
 

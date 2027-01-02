@@ -12,6 +12,8 @@ extern u8 g_comp_ts_dirty __attribute__((weak));
 #define GPS_FLAG_ONCE_ACTIVE    0x02u
 #define GPS_FLAG_SYNC_NEEDED    0x04u
 #define GPS_FLAG_FIRSTFIX_SET   0x08u
+#define GPS_FLAG_BOOT_PROBE     0x10u
+#define GPS_BOOT_PROBE_MS       5000u
 
 static bool parse_dur_secs(const u8 *s, u32 len, u32 *out_secs) {
     if (len == 0u) {
@@ -60,6 +62,39 @@ static bool parse_dur_secs(const u8 *s, u32 len, u32 *out_secs) {
     }
     *out_secs = acc;
     return true;
+}
+
+/* Companion boot auto-detect probe (matches upstream EnvironmentSensorManager <=5s NMEA):
+ *   Returns 0 if not probing or still within 5s window,
+ *           1 if valid NMEA arrived (probe succeeded, receiver stays ON),
+ *           2 if 5s elapsed with zero valid NMEA (GPS auto-disabled so MCU can downclock/sleep). */
+u32 mc_gps_boot_probe_check(u32 now_ms, u32 nmea_seen) {
+    GpsCliCfg *cfg = &g_gps_cli_cfg;
+    if ((cfg->flags & GPS_FLAG_BOOT_PROBE) == 0u) return 0u;
+    if (!cfg->enabled || !cfg->hw_on) {
+        cfg->flags &= (u8)~GPS_FLAG_BOOT_PROBE;
+        return 0u;
+    }
+    if (nmea_seen != 0u) {
+        cfg->flags &= (u8)~GPS_FLAG_BOOT_PROBE;
+        return 1u;
+    }
+    if ((u32)(now_ms - cfg->win_start_ms) < GPS_BOOT_PROBE_MS) {
+        return 0u;
+    }
+    cfg->flags   &= (u8)~(GPS_FLAG_BOOT_PROBE | GPS_FLAG_ONCE_ACTIVE | GPS_FLAG_SYNC_NEEDED);
+    cfg->enabled  = 0u;
+    cfg->hw_on    = 0u;
+    cfg->fix_at_ms = 0u;
+    {
+        u8 *ce = (u8 *)mc_weak_ptr(&g_comp_gps_en);
+        u8 *gv = (u8 *)mc_weak_ptr(&g_ui_gps_valid);
+        u8 *td = (u8 *)mc_weak_ptr(&g_comp_ts_dirty);
+        if (ce) *ce = 0u;
+        if (gv) *gv = 0xFFu;
+        if (td) *td = 1u;
+    }
+    return 2u;
 }
 
 u32 mc_gps_periodic_tick(u32 now_ms, u32 has_valid_fix, u32 time_synced) {
@@ -144,7 +179,7 @@ u32 mc_v119_gps_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
     if (mc_str_eq(cmd, cmd_len, "gps on")) {
         cfg->enabled      = 1u;
         cfg->hw_on        = 1u;
-        cfg->flags       |= GPS_FLAG_SYNC_NEEDED;
+        cfg->flags        = (u8)((cfg->flags & (u8)~GPS_FLAG_BOOT_PROBE) | GPS_FLAG_SYNC_NEEDED);
         cfg->win_start_ms = node->uptime_ms;
         cfg->fix_at_ms    = 0u;
         {
@@ -164,7 +199,7 @@ u32 mc_v119_gps_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
     if (mc_str_eq(cmd, cmd_len, "gps off")) {
         cfg->enabled = 0u;
         cfg->hw_on   = 0u;
-        cfg->flags  &= (u8)~(GPS_FLAG_ONCE_ACTIVE | GPS_FLAG_SYNC_NEEDED);
+        cfg->flags  &= (u8)~(GPS_FLAG_ONCE_ACTIVE | GPS_FLAG_SYNC_NEEDED | GPS_FLAG_BOOT_PROBE);
         {
             u8 *ce = (u8 *)mc_weak_ptr(&g_comp_gps_en);
             u8 *gv = (u8 *)mc_weak_ptr(&g_ui_gps_valid);
@@ -226,7 +261,7 @@ u32 mc_v119_gps_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
         if (is_once_s) {
             cfg->flags |= GPS_FLAG_SYNC_NEEDED;
         }
-        cfg->flags |= GPS_FLAG_ONCE_ACTIVE;
+        cfg->flags = (u8)((cfg->flags & (u8)~GPS_FLAG_BOOT_PROBE) | GPS_FLAG_ONCE_ACTIVE);
         if (!cfg->hw_on) {
             cfg->hw_on        = 1u;
             cfg->win_start_ms = node->uptime_ms;

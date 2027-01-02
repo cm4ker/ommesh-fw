@@ -19,7 +19,17 @@
 
 /* ============================================================================
  * Unified Low-Level I2C Transport (implemented in arch/<isa>/hal/ ASM)
+ * Optional weak hooks:
+ *   - hal_i2c_set_bus(bus): secondary I2C1 (GPIO3/4) on Heltec V4 (V4.2 / V4.3)
+ *   - mc_alert_config[7]:   guard GPIO4 when opt-in Companion piezo is enabled
+ *   - hal_ble_poll/hal_millis/hal_wdt_feed: non-blocking yields during waits
  * ============================================================================ */
+extern u32  hal_i2c_set_bus(u32 bus) __attribute__((weak));
+extern u8   mc_alert_config[7]       __attribute__((weak));
+extern void hal_ble_poll(u32 now_ms) __attribute__((weak));
+extern u32  hal_millis(void)         __attribute__((weak));
+extern void hal_wdt_feed(void)       __attribute__((weak));
+
 static u32 i2c_has_bus(void) {
     if (hal_is_sim() != 0u) return 0u;
     const McBoardDesc *bd = mc_board_desc();
@@ -33,14 +43,59 @@ static u32  i2c_wr_rd(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) {
     return hal_i2c_write_read(addr, tx, tl, rx, rl);
 }
 
+static void sensor_pump_ble(void) {
+    void (*bpoll)(u32)  = (void (*)(u32))mc_weak_ptr((void *)hal_ble_poll);
+    u32  (*ms_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_millis);
+    if (bpoll && ms_fn) bpoll(ms_fn());
+}
+
+static void sensor_delay_ms(u32 ms) {
+    void (*wdt)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wdt_feed);
+    while (ms > 0u) {
+        hal_delay_ms(1u);
+        ms--;
+        sensor_pump_ble();
+        if (wdt && (ms & 15u) == 0u) wdt();
+    }
+}
+
 /* ============================================================================
  * Sensor State & Register Helpers
  * ============================================================================ */
 static u32 g_s_inited;
 static u8  g_s_addr[9]; /* 0:AHT, 1:BME, 2:BMP, 3:SHTC3, 4:SHT4X, 5:INA219, 6:INA226, 7:SHT3X, 8:DS3231 */
+static u8  g_s_bus[9];  /* 0=I2C0 primary, 1=I2C1 secondary (Heltec V4 GPIO3/4) */
+static u8  g_s_cur_bus;
 static u16 g_s_ina226_die;
 static u8  g_s_bme_calib[36];
 static u8  g_s_bmp_calib[36];
+
+static u32 i2c_can_use_bus1(void) {
+    u32 (*set_bus)(u32) = (u32 (*)(u32))mc_weak_ptr((void *)hal_i2c_set_bus);
+    if (!set_bus) return 0u;
+    const McBoardDesc *bd = mc_board_desc();
+    if (!bd || bd->board_id != BOARD_HELTEC_V4) return 0u;
+    /* CRITICAL GUARD: never touch GPIO4 when opt-in Companion piezo alert is enabled */
+    const u8 *ac = (const u8 *)mc_weak_ptr((void *)mc_alert_config);
+    if (ac && ac[1] != 0u) return 0u;
+    return 1u;
+}
+
+static u32 i2c_select_bus(u32 bus) {
+    u32 (*set_bus)(u32) = (u32 (*)(u32))mc_weak_ptr((void *)hal_i2c_set_bus);
+    if (bus == 0u) {
+        if (set_bus) (void)set_bus(0u);
+        g_s_cur_bus = 0u;
+        return 1u;
+    }
+    if (!i2c_can_use_bus1()) return 0u;
+    if (!set_bus(1u)) {
+        g_s_cur_bus = 0u;
+        return 0u;
+    }
+    g_s_cur_bus = 1u;
+    return 1u;
+}
 
 enum {
     IDX_AHT = 0, IDX_BME, IDX_BMP, IDX_SHTC3, IDX_SHT4X,
@@ -123,20 +178,22 @@ static u32 decode_ina226_unified(const u8 *regs6, u16 die_id, i32 out3[3]) {
  * Individual Sensor Probe & Read Drivers
  * ============================================================================ */
 static void probe_ahtx0(void) {
+    if (g_s_addr[IDX_AHT] != 0u) return;
     u8 st = 0u;
     if (i2c_read(0x38u, &st, 1u) != 0u) return;
     const u8 cmd[3] = { 0xBEu, 0x08u, 0x00u };
     i2c_write(0x38u, cmd, 3u);
-    hal_delay_ms(10u);
+    sensor_delay_ms(10u);
     g_s_addr[IDX_AHT] = 0x38u;
+    g_s_bus[IDX_AHT]  = g_s_cur_bus;
 }
 
 static u32 read_ahtx0(i32 out2[2]) {
     u8 addr = g_s_addr[IDX_AHT];
-    if (!addr) return 0u;
+    if (!addr || !i2c_select_bus(g_s_bus[IDX_AHT])) return 0u;
     const u8 cmd[3] = { 0xACu, 0x33u, 0x00u };
     if (i2c_write(addr, cmd, 3u) != 0u) return 0u;
-    hal_delay_ms(80u);
+    sensor_delay_ms(80u);
     u8 d[6];
     if (i2c_read(addr, d, 6u) != 0u) return 0u;
     if (d[0] & 0x80u) return 0u;
@@ -156,22 +213,24 @@ static void probe_bmx280(void) {
             if (i2c_rd_reg(addr, 0xE1u, g_s_bme_calib + 26u, 7u) != 0u) continue;
             if (i2c_wr1(addr, 0xF2u, 0x01u) != 0u) continue;
             g_s_addr[IDX_BME] = (u8)addr;
+            g_s_bus[IDX_BME]  = g_s_cur_bus;
         } else if (id == 0x58u && g_s_addr[IDX_BMP] == 0u) {
             memset(g_s_bmp_calib, 0, sizeof(g_s_bmp_calib));
             if (i2c_rd_reg(addr, 0x88u, g_s_bmp_calib, 24u) != 0u) continue;
             g_s_addr[IDX_BMP] = (u8)addr;
+            g_s_bus[IDX_BMP]  = g_s_cur_bus;
         }
     }
 }
 
-static u32 read_bmx280(u8 addr, const u8 *calib, u32 is_bme, i32 out3[3]) {
-    if (!addr) return 0u;
+static u32 read_bmx280(u8 addr, u8 bus, const u8 *calib, u32 is_bme, i32 out3[3]) {
+    if (!addr || !i2c_select_bus(bus)) return 0u;
     if (i2c_wr1(addr, 0xF4u, 0x25u) != 0u) return 0u;
     for (u32 i = 0; i < 10u; i++) {
         u8 st = 0u;
         if (i2c_rd_reg(addr, 0xF3u, &st, 1u) != 0u) return 0u;
         if ((st & 0x08u) == 0u) break;
-        hal_delay_ms(2u);
+        sensor_delay_ms(2u);
     }
     u8 d[8];
     d[6] = 0x80u; d[7] = 0x00u;
@@ -180,28 +239,30 @@ static u32 read_bmx280(u8 addr, const u8 *calib, u32 is_bme, i32 out3[3]) {
 }
 
 static void probe_shtc3(void) {
+    if (g_s_addr[IDX_SHTC3] != 0u) return;
     const u8 wake[2]  = { 0x35u, 0x17u };
     const u8 idcmd[2] = { 0xEFu, 0xC8u };
     const u8 slp[2]   = { 0xB0u, 0x98u };
     if (i2c_write(0x70u, wake, 2u) != 0u) return;
-    hal_delay_ms(1u);
+    sensor_delay_ms(1u);
     u8 rx[3];
     if (i2c_wr_rd(0x70u, idcmd, 2u, rx, 3u) != 0u) return;
     u16 id = (u16)(((u16)rx[0] << 8) | rx[1]);
     if ((id & 0x083Fu) != 0x0807u) return;
     i2c_write(0x70u, slp, 2u);
     g_s_addr[IDX_SHTC3] = 0x70u;
+    g_s_bus[IDX_SHTC3]  = g_s_cur_bus;
 }
 
 static u32 read_shtc3(i32 out2[2]) {
-    if (!g_s_addr[IDX_SHTC3]) return 0u;
+    if (!g_s_addr[IDX_SHTC3] || !i2c_select_bus(g_s_bus[IDX_SHTC3])) return 0u;
     const u8 wake[2] = { 0x35u, 0x17u };
     const u8 meas[2] = { 0x78u, 0x66u };
     const u8 slp[2]  = { 0xB0u, 0x98u };
     if (i2c_write(0x70u, wake, 2u) != 0u) return 0u;
-    hal_delay_ms(1u);
+    sensor_delay_ms(1u);
     if (i2c_write(0x70u, meas, 2u) != 0u) { i2c_write(0x70u, slp, 2u); return 0u; }
-    hal_delay_ms(15u);
+    sensor_delay_ms(15u);
     u8 rx[6];
     u32 rc = i2c_read(0x70u, rx, 6u);
     i2c_write(0x70u, slp, 2u);
@@ -210,24 +271,26 @@ static u32 read_shtc3(i32 out2[2]) {
 }
 
 static void probe_ina219(void) {
+    if (g_s_addr[IDX_INA219] != 0u) return;
     if (i2c_wr_be16(0x40u, 0x00u, 0x3998u) != 0u) return;
     if (i2c_wr_be16(0x40u, 0x05u, 4096u) != 0u) return;
     g_s_addr[IDX_INA219] = 0x40u;
+    g_s_bus[IDX_INA219]  = g_s_cur_bus;
 }
 
 static u32 read_ina219(i32 out3[3]) {
     u8 addr = g_s_addr[IDX_INA219];
-    if (!addr) return 0u;
+    if (!addr || !i2c_select_bus(g_s_bus[IDX_INA219])) return 0u;
     u32 ok = 0u;
     u8 regs[6];
     if (i2c_wr_be16(addr, 0x05u, 4096u) == 0u &&
         i2c_wr_be16(addr, 0x00u, 0x399Bu) == 0u) {
-        hal_delay_ms(2u);
+        sensor_delay_ms(2u);
         u32 ready = 0u;
         for (u32 i = 0; i < 4u; i++) {
             if (i2c_rd_reg(addr, 0x02u, regs, 2u) != 0u) break;
             if (regs[1] & 0x02u) { ready = 1u; break; }
-            hal_delay_ms(1u);
+            sensor_delay_ms(1u);
         }
         if (ready &&
             i2c_rd_reg(addr, 0x04u, regs + 2u, 2u) == 0u &&
@@ -248,8 +311,10 @@ static u16 ina226_die_at(u8 addr) {
 static void probe_ina(void) {
     /* At 0x40 both chips accept the INA219 config/cal writes. Check the
      * INA226 DIE_ID first and keep the existing INA226 address preference. */
-    u16 die40 = ina226_die_at(0x40u);
+    u16 die40 = (g_s_addr[IDX_INA219] == 0u || g_s_addr[IDX_INA226] == 0u)
+                    ? ina226_die_at(0x40u) : 0u;
     if (!die40) probe_ina219();
+    if (g_s_addr[IDX_INA226] != 0u) return;
     static const u8 k_addrs[5] = { 0x44u, 0x41u, 0x42u, 0x43u, 0x40u };
     for (u32 i = 0; i < 5u; i++) {
         u8 addr = k_addrs[i];
@@ -258,6 +323,7 @@ static void probe_ina(void) {
         if (i2c_wr_be16(addr, 0x00u, 0x4520u) != 0u) continue;
         if (i2c_wr_be16(addr, 0x05u, 2097u) != 0u) continue;
         g_s_addr[IDX_INA226] = addr;
+        g_s_bus[IDX_INA226]  = g_s_cur_bus;
         g_s_ina226_die       = die;
         return;
     }
@@ -265,18 +331,18 @@ static void probe_ina(void) {
 
 static u32 read_ina226(i32 out3[3]) {
     u8 addr = g_s_addr[IDX_INA226];
-    if (!addr) return 0u;
+    if (!addr || !i2c_select_bus(g_s_bus[IDX_INA226])) return 0u;
     u32 ok = 0u;
     u8 regs[6];
     if (i2c_wr_be16(addr, 0x05u, 2097u) == 0u &&
         i2c_wr_be16(addr, 0x00u, 0x4523u) == 0u) {
-        hal_delay_ms(40u);
+        sensor_delay_ms(40u);
         u32 ready = 0u;
         for (u32 i = 0; i < 4u; i++) {
             u16 mask = 0u;
             if (i2c_rd_be16(addr, 0x06u, &mask) != 0u) break;
             if (mask & 0x0008u) { ready = 1u; break; }
-            hal_delay_ms(2u);
+            sensor_delay_ms(2u);
         }
         if (ready &&
             i2c_rd_reg(addr, 0x02u, regs, 2u) == 0u &&
@@ -290,58 +356,65 @@ static u32 read_ina226(i32 out3[3]) {
 }
 
 static void probe_sht4x(void) {
+    if (g_s_addr[IDX_SHT4X] != 0u) return;
     u8 cmd = 0x89u;
     for (u8 addr = 0x44u; addr <= 0x45u; addr++) {
-        if (addr == g_s_addr[IDX_INA226]) continue;
+        if (g_s_addr[IDX_INA226] == addr && g_s_bus[IDX_INA226] == g_s_cur_bus) continue;
         if (i2c_write(addr, &cmd, 1u) != 0u) continue;
-        hal_delay_ms(2u);
+        sensor_delay_ms(2u);
         u8 rx[6];
         if (i2c_read(addr, rx, 6u) != 0u) continue;
         i32 dummy[2];
         if (!mc_sensor_decode_sht3x_4x(rx, 1u, dummy)) continue;
         g_s_addr[IDX_SHT4X] = addr;
+        g_s_bus[IDX_SHT4X]  = g_s_cur_bus;
         return;
     }
 }
 
 static u32 read_sht4x(i32 out2[2]) {
     u8 addr = g_s_addr[IDX_SHT4X];
-    if (!addr) return 0u;
+    if (!addr || !i2c_select_bus(g_s_bus[IDX_SHT4X])) return 0u;
     u8 cmd = 0xFDu;
     if (i2c_write(addr, &cmd, 1u) != 0u) return 0u;
-    hal_delay_ms(10u);
+    sensor_delay_ms(10u);
     u8 rx[6];
     if (i2c_read(addr, rx, 6u) != 0u) return 0u;
     return mc_sensor_decode_sht3x_4x(rx, 1u, out2);
 }
 
 static void probe_sht3x(void) {
+    if (g_s_addr[IDX_SHT3X] != 0u) return;
     const u8 cmd[2] = { 0xF3u, 0x2Du };
     for (u8 addr = 0x44u; addr <= 0x45u; addr++) {
-        if (addr == g_s_addr[IDX_INA226] || addr == g_s_addr[IDX_SHT4X]) continue;
+        if ((g_s_addr[IDX_INA226] == addr && g_s_bus[IDX_INA226] == g_s_cur_bus) ||
+            (g_s_addr[IDX_SHT4X]  == addr && g_s_bus[IDX_SHT4X]  == g_s_cur_bus)) continue;
         u8 rx[3];
         if (i2c_wr_rd(addr, cmd, 2u, rx, 3u) != 0u) continue;
         g_s_addr[IDX_SHT3X] = addr;
+        g_s_bus[IDX_SHT3X]  = g_s_cur_bus;
         return;
     }
 }
 
 static u32 read_sht3x(i32 out2[2]) {
     u8 addr = g_s_addr[IDX_SHT3X];
-    if (!addr) return 0u;
+    if (!addr || !i2c_select_bus(g_s_bus[IDX_SHT3X])) return 0u;
     const u8 cmd[2] = { 0x24u, 0x00u };
     if (i2c_write(addr, cmd, 2u) != 0u) return 0u;
-    hal_delay_ms(16u);
+    sensor_delay_ms(16u);
     u8 rx[6];
     if (i2c_read(addr, rx, 6u) != 0u) return 0u;
     return mc_sensor_decode_sht3x_4x(rx, 0u, out2);
 }
 
 static void probe_ds3231(NodeState *node) {
+    if (g_s_addr[IDX_DS3231] != 0u) return;
     u8 cal[7], cs[2];
     if (i2c_rd_reg(0x68u, 0x00u, cal, 7u) != 0u) return;
     if (i2c_rd_reg(0x68u, 0x0Eu, cs, 2u) != 0u) return;
     g_s_addr[IDX_DS3231] = 0x68u;
+    g_s_bus[IDX_DS3231]  = g_s_cur_bus;
     u32 epoch = 0u;
     if (mc_sensor_decode_ds3231(cal, cs[0], cs[1], &epoch) && node) {
         if (epoch > node->rtc_sec) node->rtc_sec = epoch;
@@ -399,9 +472,9 @@ static void sf_hund(SfBuf *s, i32 v) {
     sf_putc(s, (u8)('0' + r2));
 }
 
-static u32 is_addr_taken(u8 addr) {
+static u32 is_addr_taken_on_bus(u8 addr, u8 bus) {
     for (u32 i = 0; i < 9u; i++) {
-        if (g_s_addr[i] == addr) return 1u;
+        if (g_s_addr[i] == addr && g_s_bus[i] == bus) return 1u;
     }
     return 0u;
 }
@@ -425,10 +498,20 @@ static u32 sensors_build_scan_str(u8 *out, u32 cap) {
     }
 
     u32 unk_cnt = 0u, stuck = 0u;
+    u8 seen_unk[16];
+    memset(seen_unk, 0, sizeof(seen_unk));
+    void (*wdt)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wdt_feed);
+
+    (void)i2c_select_bus(0u);
     for (u32 addr = 0x08u; addr <= 0x77u; addr++) {
+        if ((addr & 7u) == 0u) {
+            sensor_pump_ble();
+            if (wdt) wdt();
+        }
         u32 pr = i2c_probe(addr);
         if (pr == 2u) { stuck = 1u; break; }
-        if (pr != 0u || is_addr_taken((u8)addr)) continue;
+        if (pr != 0u || is_addr_taken_on_bus((u8)addr, 0u)) continue;
+        seen_unk[addr >> 3] |= (u8)(1u << (addr & 7u));
         if (unk_cnt == 0u) {
             if (emitted) sf_puts(&sb, ", ");
             sf_puts(&sb, "not known: ");
@@ -439,19 +522,35 @@ static u32 sensors_build_scan_str(u8 *out, u32 cap) {
         unk_cnt++; emitted++;
     }
 
+    /* Optional secondary I2C1 sweep (Heltec V4 expansion GPIO3/4, guarded by piezo) */
+    if (i2c_select_bus(1u)) {
+        for (u32 addr = 0x08u; addr <= 0x77u; addr++) {
+            if ((addr & 7u) == 0u) {
+                sensor_pump_ble();
+                if (wdt) wdt();
+            }
+            u32 pr = i2c_probe(addr);
+            if (pr == 2u) break;
+            if (pr != 0u || is_addr_taken_on_bus((u8)addr, 1u)) continue;
+            if (seen_unk[addr >> 3] & (u8)(1u << (addr & 7u))) continue;
+            if (unk_cnt == 0u) {
+                if (emitted) sf_puts(&sb, ", ");
+                sf_puts(&sb, "not known: ");
+            } else {
+                sf_putc(&sb, (u8)' ');
+            }
+            sf_hex2(&sb, (u8)addr);
+            unk_cnt++; emitted++;
+        }
+        (void)i2c_select_bus(0u);
+    }
+
     if (emitted == 0u) sf_puts(&sb, "nothing answers on the I2C");
     if (stuck)         sf_puts(&sb, "; the bus is stuck");
     return sb.pos;
 }
 
-/* ============================================================================
- * Public API
- * ============================================================================ */
-void hal_sensors_init(void *node_ptr) {
-    if (!i2c_has_bus()) return;
-    i2c_bus_init();
-    memset(g_s_addr, 0, sizeof(g_s_addr));
-
+static void sensors_probe_active_bus(NodeState *node) {
     /* Probe INA226 before SHT4X/SHT3X so 0x44 is identified by DIE_ID first */
     probe_ahtx0();
     probe_bmx280();
@@ -459,7 +558,28 @@ void hal_sensors_init(void *node_ptr) {
     probe_ina();
     probe_sht4x();
     probe_sht3x();
-    probe_ds3231((NodeState *)node_ptr);
+    probe_ds3231(node);
+}
+
+/* ============================================================================
+ * Public API
+ * ============================================================================ */
+void hal_sensors_init(void *node_ptr) {
+    if (!i2c_has_bus()) return;
+    memset(g_s_addr, 0, sizeof(g_s_addr));
+    memset(g_s_bus, 0, sizeof(g_s_bus));
+
+    /* Primary bus I2C0 first */
+    (void)i2c_select_bus(0u);
+    i2c_bus_init();
+    sensors_probe_active_bus((NodeState *)node_ptr);
+
+    /* Secondary bus I2C1 (Heltec V4 GPIO3/4 expansion header when piezo alert inactive) */
+    if (i2c_select_bus(1u)) {
+        i2c_bus_init();
+        sensors_probe_active_bus((NodeState *)node_ptr);
+        (void)i2c_select_bus(0u);
+    }
 
     g_s_inited = 1u;
 }
@@ -485,7 +605,7 @@ u32 hal_sensors_poll_lpp(u8 *lpp_buf, u32 cap, u32 pos) {
         ch++;
     }
     if (g_s_addr[IDX_BME]) {
-        if (read_bmx280(g_s_addr[IDX_BME], g_s_bme_calib, 1u, r)) {
+        if (read_bmx280(g_s_addr[IDX_BME], g_s_bus[IDX_BME], g_s_bme_calib, 1u, r)) {
             pos = lpp_temp(lpp_buf, cap, pos, ch, mc_sdiv32(r[0], 10));
             pos = lpp_baro(lpp_buf, cap, pos, ch, mc_udiv32((u32)r[1], 10u));
             pos = lpp_hum(lpp_buf, cap, pos, ch, mc_udiv32((u32)r[2] + 25u, 50u));
@@ -493,7 +613,7 @@ u32 hal_sensors_poll_lpp(u8 *lpp_buf, u32 cap, u32 pos) {
         ch++;
     }
     if (g_s_addr[IDX_BMP]) {
-        if (read_bmx280(g_s_addr[IDX_BMP], g_s_bmp_calib, 0u, r)) {
+        if (read_bmx280(g_s_addr[IDX_BMP], g_s_bus[IDX_BMP], g_s_bmp_calib, 0u, r)) {
             pos = lpp_temp(lpp_buf, cap, pos, ch, mc_sdiv32(r[0], 10));
             pos = lpp_baro(lpp_buf, cap, pos, ch, mc_udiv32((u32)r[1], 10u));
         }
@@ -535,6 +655,7 @@ u32 hal_sensors_poll_lpp(u8 *lpp_buf, u32 cap, u32 pos) {
             pos = lpp_hum(lpp_buf, cap, pos, ch, mc_udiv32((u32)r[1] + 25u, 50u));
         }
     }
+    (void)i2c_select_bus(0u);
     return pos;
 }
 
@@ -591,7 +712,7 @@ u32 hal_sensors_format_readings(void *node_ptr, u8 *out, u32 cap) {
         ch++;
     }
     if (g_s_addr[IDX_BME]) {
-        if (read_bmx280(g_s_addr[IDX_BME], g_s_bme_calib, 1u, r)) {
+        if (read_bmx280(g_s_addr[IDX_BME], g_s_bus[IDX_BME], g_s_bme_calib, 1u, r)) {
             sf_puts(&sb, " | ch"); sf_u32(&sb, ch); sf_puts(&sb, " BME280: ");
             sf_tenths(&sb, mc_sdiv32(r[0], 10)); sf_puts(&sb, "C ");
             sf_tenths(&sb, (i32)mc_udiv32((u32)r[1], 10u)); sf_puts(&sb, "hPa ");
@@ -600,7 +721,7 @@ u32 hal_sensors_format_readings(void *node_ptr, u8 *out, u32 cap) {
         ch++;
     }
     if (g_s_addr[IDX_BMP]) {
-        if (read_bmx280(g_s_addr[IDX_BMP], g_s_bmp_calib, 0u, r)) {
+        if (read_bmx280(g_s_addr[IDX_BMP], g_s_bus[IDX_BMP], g_s_bmp_calib, 0u, r)) {
             sf_puts(&sb, " | ch"); sf_u32(&sb, ch); sf_puts(&sb, " BMP280: ");
             sf_tenths(&sb, mc_sdiv32(r[0], 10)); sf_puts(&sb, "C ");
             sf_tenths(&sb, (i32)mc_udiv32((u32)r[1], 10u)); sf_puts(&sb, "hPa");
@@ -626,5 +747,6 @@ u32 hal_sensors_format_readings(void *node_ptr, u8 *out, u32 cap) {
     if (g_s_addr[IDX_SHT3X]) {
         if (read_sht3x(r)) fmt_sht_entry(&sb, ch, "SHT3X", r);
     }
+    (void)i2c_select_bus(0u);
     return sb.pos;
 }
