@@ -43,6 +43,7 @@
     .weak hal_wdt_feed
     .weak hal_cpu_set_xtal40
     .weak s3_coex_prepare_flash
+    .weak s3_coex_release_flash
 
 .equ BATT_DEADBAND_MV,          25
 
@@ -108,6 +109,7 @@ g_batt_init_code:           .word 0
 g_batt_v3_pol_flip:         .word 0
 g_tsens_inited:             .word 0
 g_tsens_delta_dC:           .word 0
+g_tsens_range:              .word 0
 
     .global g_esp_otadata_base
 g_esp_otadata_base:         .word 0
@@ -813,9 +815,9 @@ hal_read_batt_mv:
 
     movi    a4, g_board_desc
     l8ui    a5, a4, BDESC_BATT_AIN
-    beqz    a5, .Lbatt_nom
+    beqz    a5, .Lbatt_err
     movi    a8, 20
-    bltu    a8, a5, .Lbatt_nom      /* ADC1=GPIO1..10, ADC2=GPIO11..20 */
+    bltu    a8, a5, .Lbatt_err      /* ADC1=GPIO1..10, ADC2=GPIO11..20 */
     s32i    a5, sp, 0               /* sp+0 = pin_batt_adc */
     movi    a8, 10
     bltu    a8, a5, .Lbatt_is_adc2
@@ -1279,6 +1281,19 @@ hal_read_batt_mv:
     /* Clear SARx_EN_PAD to prevent ESP32-S3 pad retention leakage */
     movi    a8, 0
     s32i    a8, a13, 0
+    /* Restore SAR ADC to FSM mode (FORCE_XPD_SAR[30:29]=0) & power down SAR Amp
+     * (FORCE_XPD_AMP[25:24]=2) so neither stays forced ON in active/idle/deep sleep. */
+    movi    a4, SENS_SAR_BASE
+    l32i    a8, a4, 0x3C
+    movi    a9, ~(3 << 29)          /* FORCE_XPD_SAR = 0 (FSM) */
+    and     a8, a8, a9
+    s32i    a8, a4, 0x3C
+    l32i    a8, a4, 0x08
+    movi    a9, ~(3 << 24)
+    and     a8, a8, a9
+    movi    a9, (2 << 24)           /* FORCE_XPD_AMP = 2 (FORCE_PD) */
+    or      a8, a8, a9
+    s32i    a8, a4, 0x08
     memw
     /* Turn off battery divider switch to save power */
     l32i    a5, sp, 12
@@ -1295,48 +1310,109 @@ hal_read_batt_mv:
     movi    a8, 4095
     beq     a7, a8, .Lbatt_try_flip
 
-    /* pin_mv = (avg_raw * 850 + cal_code/2) / cal_code */
+    /* Step-1 linear calibration in Q4 fixed-point (1/16 mV):
+     *   pin_q4 = (avg_raw * 850 * 16 + cal_code/2) / cal_code
+     * Max numerator = 4094 * 13600 = 55,678,400 << 2^32. */
     l32i    a11, sp, 8              /* cal_code */
-    movi    a8, 850
+    movi    a8, 13600               /* 850 * 16 */
     mull    a10, a7, a8
     srli    a9, a11, 1
     add     a10, a10, a9
-    call8   xt_udiv32               /* a10 = pin_mv */
+    call8   xt_udiv32               /* a10 = pin_q4 */
+    mov     a7, a10                 /* save pin_q4 in a7 */
 
+    /* Step-2 ESP-IDF ESP32-S3 atten3 curve-fitting 4th-order error polynomial
+     * (verified against esp_adc/esp32s3/curve_fitting_coefficients.c, <=0.95 mV max pin err,
+     * <=0.6 mV LiPo err on 3.0-4.3V; signed 32-bit Horner Q4, ZERO muluh/quou/remu):
+     *   v = clamp((pin_q4 + 8) >> 4, 0..4000)
+     *   err_q4 = (((((a4*v)>>12 + a3)*v)>>12 + a2)*v)>>12 + a1)*v)>>12 + a0
+     *   cal_q4 = max(0, pin_q4 - err_q4) */
+    addi    a5, a7, 8
+    srli    a5, a5, 4               /* v in integer mV */
+    movi    a8, 4000
+    bgeu    a8, a5, 1f
+    mov     a5, a8
+1:  l32i    a8, sp, 20              /* is_adc2 */
+    bnez    a8, .Lbatt_poly_adc2
+
+    /* ADC1 atten3 Q4 Horner coeffs: (60866, -77812, 34840, -4223, -10) */
+    movi    a6, 60866
+    mull    a6, a6, a5
+    srai    a6, a6, 12
+    movi    a8, -77812
+    add     a6, a6, a8
+    mull    a6, a6, a5
+    srai    a6, a6, 12
+    movi    a8, 34840
+    add     a6, a6, a8
+    mull    a6, a6, a5
+    srai    a6, a6, 12
+    movi    a8, -4223
+    add     a6, a6, a8
+    mull    a6, a6, a5
+    srai    a6, a6, 12
+    addi    a6, a6, -10
+    j       .Lbatt_sub_err
+
+.Lbatt_poly_adc2:
+    /* ADC2 atten3 Q4 Horner coeffs: (67725, -87601, 39696, -4953, +20) */
+    movi    a6, 67725
+    mull    a6, a6, a5
+    srai    a6, a6, 12
+    movi    a8, -87601
+    add     a6, a6, a8
+    mull    a6, a6, a5
+    srai    a6, a6, 12
+    movi    a8, 39696
+    add     a6, a6, a8
+    mull    a6, a6, a5
+    srai    a6, a6, 12
+    movi    a8, -4953
+    add     a6, a6, a8
+    mull    a6, a6, a5
+    srai    a6, a6, 12
+    addi    a6, a6, 20
+
+.Lbatt_sub_err:
+    sub     a10, a7, a6             /* cal_q4 = pin_q4 - err_q4 */
+    bgez    a10, 2f
+    movi    a10, 0
+2:
     /* Apply custom adc.multiplier (g_node_state.adc_mult_x1000) if non-zero,
-     * else board default divider: T3-S3 & Heltec Paper = 2.0x, Heltec V3/V4 = 4.9x */
+     * else board default divider: T3-S3 & Heltec Paper = 2.0x, Heltec V3/V4 = 4.9x, V4 R8 = 5.072x */
     movi    a4, g_node_state
     beqz    a4, .Lbatt_def_div
     movi    a8, NODE_OFF_ADC_MULT_X1000
     add     a4, a4, a8
     l16ui   a8, a4, 0               /* a8 = adc_mult_x1000 (0 = board default) */
     beqz    a8, .Lbatt_def_div
-    movi    a9, 100
-    bltu    a10, a9, .Lbatt_try_flip /* divider switch off (e.g. V3.2 wrong polarity) */
-    mull    a10, a10, a8            /* pin_mv * adc_mult_x1000 (max ~3866*10000 fits u32) */
-    movi    a8, 500
+    movi    a9, 1600                /* 100 mV in Q4: divider switch off (e.g. V3.2 wrong polarity) */
+    bltu    a10, a9, .Lbatt_try_flip
+    mull    a10, a10, a8            /* cal_q4 * adc_mult_x1000 (max ~550M << 2^32) */
+    movi    a8, 8000
     add     a10, a10, a8
-    movi    a11, 1000
-    call8   xt_udiv32               /* a10 = (pin_mv * adc_mult_x1000 + 500) / 1000 */
+    movi    a11, 16000
+    call8   xt_udiv32               /* a10 = (cal_q4 * adc_mult_x1000 + 8000) / 16000 */
     mov     a7, a10
     movi    a8, 500
-    bltu    a7, a8, .Lbatt_nom
+    bltu    a7, a8, .Lbatt_err
     movi    a8, 15000
-    bltu    a8, a7, .Lbatt_nom
+    bltu    a8, a7, .Lbatt_err
     j       .Lbatt_ema
 
 .Lbatt_def_div:
     movi    a4, g_board_desc
-    l16ui   a8, a4, BDESC_BATT_SCALE /* divider * 1000 (4900 on V4/V3, 2000 on T3S3/Paper) */
-    mull    a10, a10, a8            /* <= 3300*4900 = 16.2M, fits u32 */
-    movi    a8, 500
+    l16ui   a8, a4, BDESC_BATT_SCALE /* divider * 1000 (4900 V4/V3, 5072 R8, 2000 T3S3/Paper) */
+    mull    a10, a10, a8
+    movi    a8, 8000
     add     a10, a10, a8
-    movi    a11, 1000
+    movi    a11, 16000
     call8   xt_udiv32
     mov     a7, a10
 
 .Lbatt_chk_rng:
-    movi    a8, 1500
+    /* Preserve real low voltages down to 500 mV so low-battery cutoff (< 1500 mV) triggers! */
+    movi    a8, 500
     bltu    a7, a8, .Lbatt_try_flip
     movi    a8, 5500
     bltu    a8, a7, .Lbatt_try_flip
@@ -1379,10 +1455,10 @@ hal_read_batt_mv:
     /* Allow one-shot divider polarity auto-flip on boards with HW_CAP_BATT_POL_FLIP (V3/Paper). */
     movi    a4, g_board_desc
     l32i    a8, a4, BDESC_HW_CAPS
-    bbci    a8, 13, .Lbatt_nom
+    bbci    a8, 13, .Lbatt_err
 .Lbatt_do_flip:
     l32i    a8, sp, 24
-    bnez    a8, .Lbatt_nom
+    bnez    a8, .Lbatt_err
     movi    a8, 1
     s32i    a8, sp, 24
     movi    a4, g_batt_v3_pol_flip
@@ -1396,7 +1472,7 @@ hal_read_batt_mv:
     j       .Lbatt_en_ctrl
 
 .Lbatt_i2c_busy:
-    /* BLE RFPLL I2C host-1 remained busy: turn off divider switch & return cached voltage */
+    /* BLE RFPLL I2C host-1 remained busy: turn off divider switch & return cached voltage (0 if none) */
     l32i    a5, sp, 12
     l32i    a6, sp, 16
     movi    a8, 0xFF
@@ -1407,12 +1483,15 @@ hal_read_batt_mv:
     call8   hal_gpio_write
 1:  movi    a4, g_batt_rep_mv
     l32i    a2, a4, 0
-    bnez    a2, 2f
-    movi    a2, 3850
-2:  retw.n
+    retw.n
 
 .Lbatt_nom:
+    /* QEMU simulation returns nominal 3850 mV; real hardware faults use .Lbatt_err (0 mV)! */
     movi    a2, 3850
+    retw.n
+
+.Lbatt_err:
+    movi    a2, 0
     retw.n
     .size hal_read_batt_mv, .-hal_read_batt_mv
 
@@ -1594,18 +1673,37 @@ _s3_i2c_write_mask_safe:
 
     .text
 
+/* ESP32-S3 5-range TSENS table (verified against ESP-IDF soc/esp32s3/temperature_sensor_periph.c
+ * & meshcore_rust/firmware/common/src/mcu_temp.rs):
+ *   Formula: T_dC = ((4386 * raw + bias) / 1000) - 1000 - g_tsens_delta_dC
+ *   where bias = 1000000 - 205200 - 278800 * offset + 500 (always > 0 for raw 0..255).
+ *   Each entry is 16 bytes: .word dac, bias, min_dC, max_dC. */
+    .section .rodata
+    .align 4
+.Lts_ranges:
+    .word 5,  1352900,  500, 1250   /* idx 0: offset=-2, DAC=0x5,  +50..+125 degC */
+    .word 7,  1074100,  200, 1000   /* idx 1: offset=-1, DAC=0x7,  +20..+100 degC */
+    .word 15,  795300, -100,  800   /* idx 2: offset= 0, DAC=0xF,  -10..+80  degC (default) */
+    .word 11,  516500, -300,  500   /* idx 3: offset=+1, DAC=0xB,  -30..+50  degC */
+    .word 10,  237700, -400,  200   /* idx 4: offset=+2, DAC=0xA,  -40..+20  degC */
+
+    .text
+
 /* ----------------------------------------------------------------------------
  * i32 hal_read_temp_dC(void)
  * Reads ESP32-S3 internal die temperature sensor (SENS SAR_TSENS_CTRL + eFuse
- * BLOCK2 TEMP_CALIB, REGI2C TSENS_DAC=0xF -> offset=0, range -10..+80 degC).
+ * BLOCK2 TEMP_CALIB) with ESP-IDF / meshcore_rust 5-range auto-switching
+ * (DAC 0x5/0x7/0xF/0xB/0xA covering -40..+125 degC), clearing SENS_TSENS_CLK_EN
+ * (0x60008904 bit 29) after every read!
  * Returns signed 0.1 degC, or MC_TEMP_INVALID (-32768) in QEMU sim or timeout.
+ * Locals: sp+0=range_idx (0..4), sp+4=retried (0/1).
  * ZERO muluh / mulsh / quou / remu instructions!
  * ---------------------------------------------------------------------------- */
     .align 4
     .global hal_read_temp_dC
     .type hal_read_temp_dC, @function
 hal_read_temp_dC:
-    entry   sp, 32
+    entry   sp, 48
 
     movi    a4, g_esp_sim_flash_ptr
     l32i    a4, a4, 0
@@ -1641,12 +1739,25 @@ hal_read_temp_dC:
 1:
     movi    a5, g_tsens_delta_dC
     s32i    a7, a5, 0
+    movi    a5, g_tsens_range
+    movi    a8, 2                   /* default range 2: DAC=0xF (-10..+80 degC) */
+    s32i    a8, a5, 0
     movi    a8, 1
     s32i    a8, a4, 0               /* g_tsens_inited = 1 */
 
 .Lts_cfg_i2c:
-    /* Always ensure analog I2C master + SARADC bus + TSENS_DAC=0xF (offset=0, -10..80 C)
-     * so Wi-Fi/BLE PHY I2C resets can never shift TSENS range */
+    /* Load current persistent range index (0..4, default 2) */
+    movi    a4, g_tsens_range
+    l32i    a5, a4, 0
+    movi    a8, 5
+    bltu    a5, a8, 2f
+    movi    a5, 2
+    s32i    a5, a4, 0
+2:  s32i    a5, sp, 0               /* sp+0 = range_idx */
+    movi    a8, 0
+    s32i    a8, sp, 4               /* sp+4 = retried = 0 */
+
+    /* Always ensure analog I2C master + SARADC bus are enabled before REGI2C TSENS_DAC write */
     movi    a5, 0x60008034          /* RTC_CNTL_ANA_CONF */
     l32i    a8, a5, 0
     movi    a9, 0xFFFBFFFF          /* clear I2C_RESET_POR_FORCE_PD(18) */
@@ -1670,13 +1781,17 @@ hal_read_temp_dC:
     s32i    a8, a5, 4
     memw
 
-    /* Set I2C_SARADC_TSENS_DAC (block 0x69, host 1, reg 6, bits 3..0) = 0xF (offset 0, -10..80 C) */
+    /* Program I2C_SARADC_TSENS_DAC (block 0x69, host 1, reg 6, bits 3..0) for current range */
+    l32i    a5, sp, 0
+    slli    a5, a5, 4
+    movi    a8, .Lts_ranges
+    add     a8, a8, a5
+    l32i    a15, a8, 0              /* range.dac */
     movi    a10, 0x69
     movi    a11, 1
     movi    a12, 6
     movi    a13, 3
     movi    a14, 0
-    movi    a15, 0xF
     call8   _s3_i2c_write_mask_safe
     bnez    a10, .Lts_inv           /* bail cleanly if BLE RFPLL stayed busy */
 
@@ -1696,7 +1811,8 @@ hal_read_temp_dC:
     s32i    a8, a4, 0x50
     memw
 
-    /* Wait >= 1 ms (>300 us recommended by ESP-IDF) for analog bias to settle.
+.Lts_sample_once:
+    /* Wait >= 1 ms (>300 us recommended by ESP-IDF) for analog bias / DAC range to settle.
      * While BLE is active, pump hal_ble_poll() instead of blind busy-waiting. */
     movi    a8, g_s3_ble_running
     beqz    a8, .Lts_delay_plain
@@ -1721,6 +1837,7 @@ hal_read_temp_dC:
 .Lts_trig_dump:
 
     /* Trigger DUMP_OUT (bit 24) and poll READY (bit 8) */
+    movi    a4, SENS_SAR_BASE
     movi    a8, 0x01C18000
     s32i    a8, a4, 0x50
     memw
@@ -1731,46 +1848,122 @@ hal_read_temp_dC:
     bbsi    a8, 8, .Lts_got
     addi    a6, a6, -1
     bnez    a6, .Lts_wait
-
-    /* Timeout -> power down and return MC_TEMP_INVALID */
-    movi    a8, 0x00018000
-    s32i    a8, a4, 0x50
-    movi    a8, 0x4002
-    s32i    a8, a4, 0x54
-    memw
-    j       .Lts_inv
+    j       .Lts_off_inv
 
 .Lts_got:
-    /* Clear DUMP_OUT, read 8-bit OUT, then power down TSENS */
+    /* Clear DUMP_OUT and read 8-bit raw OUT */
     movi    a8, 0x00C18000
     s32i    a8, a4, 0x50
     memw
     l32i    a8, a4, 0x50
     extui   a5, a8, 0, 8            /* a5 = raw (0..255) */
+
+    /* Convert using current range table entry:
+     *   c_dC = ((4386 * raw + entry.bias) / 1000) - 1000 */
+    l32i    a6, sp, 0               /* range_idx (0..4) */
+    slli    a7, a6, 4
+    movi    a8, .Lts_ranges
+    add     a7, a8, a7              /* a7 = &ranges[range_idx] */
+    movi    a8, 4386
+    mull    a10, a5, a8
+    l32i    a8, a7, 4               /* entry.bias */
+    add     a10, a10, a8
+    movi    a11, 1000
+    call8   xt_udiv32
+    movi    a8, 1000
+    sub     a5, a10, a8             /* a5 = uncalibrated c_dC */
+
+    /* If already retried in switched range, finish immediately */
+    l32i    a8, sp, 4
+    bnez    a8, .Lts_finish
+
+    /* Check if c_dC is within [entry.min_dC, entry.max_dC]; if so, range is optimal */
+    l32i    a8, a7, 8               /* min_dC (signed) */
+    blt     a5, a8, .Lts_reselect
+    l32i    a8, a7, 12              /* max_dC (signed) */
+    bge     a8, a5, .Lts_finish
+
+.Lts_reselect:
+    /* ESP-IDF / meshcore_rust range_for(c_dC):
+     *   >= 1000 -> 0 (+50..125C, DAC 0x5)
+     *   >=  800 -> 1 (+20..100C, DAC 0x7)
+     *   <= -300 -> 4 (-40..+20C, DAC 0xA)
+     *   <= -100 -> 3 (-30..+50C, DAC 0xB)
+     *   else    -> 2 (-10..+80C, DAC 0xF) */
+    movi    a8, 1000
+    blt     a5, a8, 31f
+    movi    a9, 0
+    j       35f
+31: movi    a8, 800
+    blt     a5, a8, 32f
+    movi    a9, 1
+    j       35f
+32: movi    a8, -300
+    blt     a8, a5, 33f
+    movi    a9, 4
+    j       35f
+33: movi    a8, -100
+    blt     a8, a5, 34f
+    movi    a9, 3
+    j       35f
+34: movi    a9, 2
+35: beq     a9, a6, .Lts_finish     /* already in optimal range */
+
+    /* Switch range, persist in g_tsens_range, reprogram REGI2C TSENS_DAC & re-sample once */
+    movi    a8, g_tsens_range
+    s32i    a9, a8, 0
+    s32i    a9, sp, 0
+    movi    a8, 1
+    s32i    a8, sp, 4               /* retried = 1 */
+    slli    a9, a9, 4
+    movi    a8, .Lts_ranges
+    add     a8, a8, a9
+    l32i    a15, a8, 0              /* new range.dac */
+    movi    a10, 0x69
+    movi    a11, 1
+    movi    a12, 6
+    movi    a13, 3
+    movi    a14, 0
+    call8   _s3_i2c_write_mask_safe
+    bnez    a10, .Lts_off_inv       /* BLE RFPLL busy: power down & clear TSENS_CLK_EN */
+    j       .Lts_sample_once
+
+.Lts_finish:
+    /* Power down TSENS AND clear SENS_TSENS_CLK_EN (bit 29 of 0x60008904) */
+    movi    a4, SENS_SAR_BASE
     movi    a8, 0x00018000
     s32i    a8, a4, 0x50
     movi    a8, 0x4002
     s32i    a8, a4, 0x54
+    l32i    a8, a4, 0x104
+    movi    a9, ~(1 << 29)          /* clear SENS_TSENS_CLK_EN */
+    and     a8, a8, a9
+    s32i    a8, a4, 0x104
     memw
 
-    /* Convert (offset = 0): T(0.1 C) = ((4386 * raw + 300) / 1000) - 205 - delta_dC */
-    movi    a8, 4386
-    mull    a10, a5, a8
-    movi    a8, 300
-    add     a10, a10, a8
-    movi    a11, 1000
-    call8   xt_udiv32
-    movi    a8, 205
-    sub     a10, a10, a8
+    /* Apply eFuse TEMP_CALIB offset (delta_dC) and validate range */
     movi    a8, g_tsens_delta_dC
     l32i    a8, a8, 0
-    sub     a2, a10, a8
+    sub     a2, a5, a8
 
     movi    a8, -550
     blt     a2, a8, .Lts_inv
     movi    a8, 1500
     blt     a8, a2, .Lts_inv
     retw.n
+
+.Lts_off_inv:
+    /* Error/timeout path: power down TSENS AND clear SENS_TSENS_CLK_EN (bit 29) */
+    movi    a4, SENS_SAR_BASE
+    movi    a8, 0x00018000
+    s32i    a8, a4, 0x50
+    movi    a8, 0x4002
+    s32i    a8, a4, 0x54
+    l32i    a8, a4, 0x104
+    movi    a9, ~(1 << 29)
+    and     a8, a8, a9
+    s32i    a8, a4, 0x104
+    memw
 
 .Lts_inv:
     movi    a2, MC_TEMP_INVALID
@@ -1889,7 +2082,7 @@ hal_flash_write:
     callx8  a8
 1:
 .Lxfw_chunk:
-    beqz    a4, .Lxfw_ok0
+    beqz    a4, .Lxfw_rom_ok
     mov     a8, sp
     movi    a9, 16
     movi    a10, -1
@@ -1924,11 +2117,23 @@ hal_flash_write:
     movi    a13, g_esp_flash_unlocked
     movi    a8, _iram_rom_unlock_and_write
     callx8  a8
-    bnez    a10, .Lxfw_err0
+    bnez    a10, .Lxfw_rom_err
 
     add     a2, a2, a7
     sub     a4, a4, a7
     j       .Lxfw_chunk
+
+.Lxfw_rom_ok:
+    movi    a5, 0
+    j       .Lxfw_rom_done
+.Lxfw_rom_err:
+    movi    a5, 1
+.Lxfw_rom_done:
+    movi    a8, s3_coex_release_flash
+    beqz    a8, 3f
+    callx8  a8
+3:  mov     a2, a5
+    retw.n
     .size hal_flash_write, .-hal_flash_write
 
 /* ----------------------------------------------------------------------------
@@ -1974,9 +2179,58 @@ hal_flash_erase_sector:
     movi    a11, g_esp_flash_unlocked
     movi    a8, _iram_rom_unlock_and_erase
     callx8  a8
-    mov     a2, a10
+    mov     a5, a10                 /* preserve return value across release hook */
+    movi    a8, s3_coex_release_flash
+    beqz    a8, 2f
+    callx8  a8
+2:  mov     a2, a5
     retw.n
     .size hal_flash_erase_sector, .-hal_flash_erase_sector
+
+/* Internal real-flash FlashOps safety guard:
+ * u32 _esp_fops_range_ok(u32 addr=a2, u32 len=a3) -> 1=allowed, 0=deny
+ * Rejects overflow, bootloader/partition table (< 0x9000), >= flash_mb * 1MB,
+ * and otadata (0xE000..0xFFFF and g_esp_otadata_base..+0x2000).
+ * Note: hal_esp_ota_select_slot() calls hal_flash_{erase_sector,write} directly,
+ * NOT esp_fops_*, so OTA slot updates remain unaffected. */
+    .align 4
+    .type _esp_fops_range_ok, @function
+_esp_fops_range_ok:
+    entry   sp, 32
+    beqz    a3, .Lfrok_yes
+    add     a4, a2, a3              /* end */
+    bltu    a4, a2, .Lfrok_no       /* overflow */
+    movi    a8, 0x9000
+    bltu    a2, a8, .Lfrok_no       /* bootloader / partition table */
+    movi    a8, g_board_desc
+    l8ui    a8, a8, BDESC_FLASH_MB
+    bnez    a8, 1f
+    movi    a8, 16
+1:  slli    a8, a8, 20              /* flash_mb * 1MB */
+    bltu    a8, a4, .Lfrok_no       /* end > flash_size */
+    /* Refuse fixed default otadata (0xE000..0xFFFF) */
+    mov     a10, a2
+    mov     a11, a3
+    movi    a12, DEF_OTADATA_BASE
+    movi    a13, 0x2000
+    call8   _esp_ranges_overlap
+    bnez    a10, .Lfrok_no
+    /* Refuse dynamic g_esp_otadata_base..+0x2000 if non-zero */
+    movi    a8, g_esp_otadata_base
+    l32i    a12, a8, 0
+    beqz    a12, .Lfrok_yes
+    mov     a10, a2
+    mov     a11, a3
+    movi    a13, 0x2000
+    call8   _esp_ranges_overlap
+    bnez    a10, .Lfrok_no
+.Lfrok_yes:
+    movi    a2, 1
+    retw.n
+.Lfrok_no:
+    movi    a2, 0
+    retw.n
+    .size _esp_fops_range_ok, .-_esp_fops_range_ok
 
 /* FlashOps wrappers (ctx=a2 ignored; canonical 0=ok, non-zero=err) */
     .align 4
@@ -1996,12 +2250,14 @@ esp_fops_read:
 esp_fops_write:
     entry   sp, 32
     beqz    a5, .Lxfow_ok
-    /* Refuse real-flash writes into bootloader / partition table (0x0000..0x8FFF) */
+    /* Guard real-flash writes against < 0x9000, >= flash_mb*1MB, and otadata */
     movi    a8, g_esp_sim_flash_ptr
     l32i    a8, a8, 0
     bnez    a8, 1f
-    movi    a8, 0x9000
-    bltu    a3, a8, .Lxfow_err
+    mov     a10, a3
+    mov     a11, a5
+    call8   _esp_fops_range_ok
+    beqz    a10, .Lxfow_err
 1:  mov     a10, a3
     mov     a11, a4
     mov     a12, a5
@@ -2022,14 +2278,23 @@ esp_fops_erase:
     /* a2=ctx, a3=addr, a4=len -> 0=ok, non-zero=err */
     entry   sp, 32
     beqz    a4, .Lxfoe_ok
-    /* Refuse real-flash erases into bootloader / partition table (0x0000..0x8FFF) */
+    add     a5, a3, a4              /* end */
+    bltu    a5, a3, .Lxfoe_deny
+    /* Guard real-flash erases (full touched 4KB sector span) against < 0x9000,
+     * >= flash_mb*1MB, and otadata BEFORE erasing any sector! */
     movi    a8, g_esp_sim_flash_ptr
     l32i    a8, a8, 0
-    bnez    a8, 1f
-    movi    a8, 0x9000
-    bltu    a3, a8, .Lxfoe_deny
-1:  add     a5, a3, a4              /* end */
-    bltu    a5, a3, .Lxfoe_deny
+    bnez    a8, .Lxfoe_loop
+    movi    a8, -4096
+    and     a10, a3, a8             /* sec_start = addr & ~0xFFF */
+    addi    a9, a5, -1
+    and     a9, a9, a8
+    movi    a8, 4096
+    add     a9, a9, a8              /* sec_end = ((end - 1) & ~0xFFF) + 4096 */
+    bltu    a9, a10, .Lxfoe_deny    /* wrap check */
+    sub     a11, a9, a10            /* sec_span */
+    call8   _esp_fops_range_ok
+    beqz    a10, .Lxfoe_deny
 .Lxfoe_loop:
     bgeu    a3, a5, .Lxfoe_ok
     mov     a10, a3
@@ -2522,15 +2787,14 @@ hal_esp_ota_select_slot:
     l32i    a9, a9, 0
     addi    a10, a9, -1
     extui   a10, a10, 0, 1          /* cur_slot */
+    movi    a11, 1
+    xor     a4, a8, a11             /* ALWAYS ping-pong to alternate sector (power-loss safe!) */
     bne     a2, a10, .Lxess_sw
-    mov     a4, a8
-    mov     a5, a9
+    addi    a5, a9, 2               /* confirm active slot: seq+2 keeps (seq-1)&1 == cur_slot */
     j       .Lxess_wr
 
 .Lxess_sw:
-    movi    a10, 1
-    xor     a4, a8, a10             /* alternate dslot */
-    addi    a5, a9, 1               /* active_seq + 1 */
+    addi    a5, a9, 1               /* switch slot: active_seq + 1 flips (seq-1)&1 */
 
 .Lxess_wr:
     s32i    a5, sp, 0

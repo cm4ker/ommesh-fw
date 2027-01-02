@@ -168,13 +168,18 @@ _xt_level1_handler:
     movi    a3, ~S3_WAKE_INTENABLE_MASK
     and     a3, a2, a3
     bnez    a3, .Lxt_irq_full
-    /* TIMER0 / GPIO / Serial wakeup fast-path for waiti 0 */
+    /* SYSTIMER TARGET0 / TIMER0 / GPIO / Serial wakeup fast-path for waiti 0 */
     rsr     a2, intenable
     movi    a3, ~S3_WAKE_INTENABLE_MASK
     and     a2, a2, a3
     wsr     a2, intenable
     movi    a2, 0
     wsr     a2, ccompare0
+    movi    a2, 0x60023000          /* SYSTIMER_BASE */
+    movi    a3, 0
+    s32i    a3, a2, 0x64            /* SYSTIMER_INT_ENA = 0 */
+    movi    a3, 1
+    s32i    a3, a2, 0x6C            /* SYSTIMER_INT_CLR = 1 */
     movi    a2, 0x60004000          /* GPIO_BASE */
     movi    a3, -1                  /* 0xFFFFFFFF */
     s32i    a3, a2, 0x4C            /* GPIO_STATUS_W1TC */
@@ -327,11 +332,16 @@ _xt_irq_dispatch_c:
     wsr     a5, ccompare0
     rsync
 1:
-    /* GPIO/Serial wakeup (S3_WAKE_CPU_IRQ) if also pending alongside BLE IRQ */
+    /* GPIO/Serial/SYSTIMER wakeup (S3_WAKE_CPU_IRQ) if also pending alongside BLE IRQ */
     bbci    a4, S3_WAKE_CPU_IRQ, 15f
     movi    a5, ~(1 << S3_WAKE_CPU_IRQ)
     and     a3, a3, a5
     wsr     a3, intenable
+    movi    a5, 0x60023000          /* SYSTIMER_BASE */
+    movi    a6, 0
+    s32i    a6, a5, 0x64            /* SYSTIMER_INT_ENA = 0 */
+    movi    a6, 1
+    s32i    a6, a5, 0x6C            /* SYSTIMER_INT_CLR = 1 */
     movi    a5, 0x60004000
     movi    a6, -1
     s32i    a6, a5, 0x4C            /* GPIO_STATUS_W1TC */
@@ -385,17 +395,40 @@ _xt_double_exc_handler:
     .global _start
     .type _start, @function
 _start:
-    /* ESP-IDF 2nd-stage bootloader invokes entry via callx4 (PS.WOE=1, CALLINC=1) */
+    /* ESP-IDF 2nd-stage bootloader invokes entry via callx4 (PS.WOE=1, CALLINC=1).
+     * Consume CALLINC cleanly, disable IRQs & install our vector table, then detach
+     * completely from bootloader register windows (WINDOWBASE=0, WINDOWSTART=1) and
+     * seed our DRAM stack with a valid caller-SP sentinel at [sp-12] so WindowOverflow8/12
+     * spills safely inside DRAM and NEVER touches [bootloader_sp - 32..-17] or NULL. */
     entry   sp, 16
-    movi    a0, 0                   /* terminate call backtrace */
+    movi    a0, 0
     wsr     a0, intenable
     movi    a8, _xt_vecbase
     wsr     a8, vecbase
     rsync
 
-    /* Set initial stack pointer in DRAM (0x3FCE0000 - 32B save area) */
-    movi    a1, _stack_top
-    addi    a1, a1, -32
+    /* Reset Windowed ABI state cleanly (Xtensa ISA 4.7.4) */
+    movi    a0, 0x00000020          /* WOE=0, UM=1, EXCM=0, INTLEVEL=0 */
+    wsr     a0, ps
+    rsync
+    movi    a0, 0
+    wsr     a0, windowbase
+    rsync
+    movi    a0, 1
+    wsr     a0, windowstart
+    rsync
+    movi    a0, 0x00040020          /* WOE=1 (bit 18), UM=1 (bit 5), EXCM=0, INTLEVEL=0 */
+    wsr     a0, ps
+    rsync
+
+    /* Terminate backtrace and set initial DRAM stack (_stack_top - 64) with
+     * sentinel caller SP (_stack_top - 16) at [sp - 12] for WindowOverflow8/12 */
+    movi    a0, 0
+    movi    a1, _stack_top - 64
+    movi    a2, _stack_top - 16
+    movi    a3, _stack_top - 76
+    s32i    a2, a3, 0
+    memw
 
     /* Zero .bss section (_bss_start .. _bss_end, 4-byte aligned) */
     movi    a8, _bss_start

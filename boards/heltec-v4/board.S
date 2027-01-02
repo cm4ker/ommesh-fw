@@ -109,11 +109,17 @@ board_init:
     movi    a10, 20
     call8   hal_delay_ms
 
-    /* TX LED (GPIO35 output LOW) and PRG button (GPIO0 input pullup) */
+    /* TX LED (GPIO35 output LOW), ADC_CTRL (GPIO37 output LOW = divider off),
+     * and PRG button (GPIO0 input pullup) */
     movi    a10, 35
     movi    a11, 0
     call8   hal_gpio_write
     movi    a10, 35
+    call8   hal_gpio_set_output
+    movi    a10, 37
+    movi    a11, 0
+    call8   hal_gpio_write
+    movi    a10, 37
     call8   hal_gpio_set_output
     movi    a10, 0
     movi    a11, 1

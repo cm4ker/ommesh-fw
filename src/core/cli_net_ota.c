@@ -30,7 +30,7 @@ extern void mc_timesync_set_key(const u8 *pub32_or_null) __attribute__((weak));
 extern u32  mc_ui_cli_screen(const NodeState *node, const u8 *arg, u32 arg_len, u8 *out, u32 cap) __attribute__((weak));
 #endif
 #if MC_HAS_WIFI
-extern void hal_esp_ota_select_slot(u32 slot, u32 st) __attribute__((weak));
+extern u32  hal_esp_ota_select_slot(u32 slot, u32 st) __attribute__((weak));
 extern u32  g_esp_booted_slot __attribute__((weak));
 extern u32  mc_ota_slot_bootable(void) __attribute__((weak));
 #endif
@@ -899,12 +899,15 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
     if (mc_str_eq(cmd, len, "fw rollback")) {
 #if MC_HAS_WIFI
         const u32 *booted = (const u32 *)mc_weak_ptr((void *)&g_esp_booted_slot);
-        void (*sel)(u32, u32) = (void (*)(u32, u32))mc_weak_ptr((void *)hal_esp_ota_select_slot);
+        u32 (*sel)(u32, u32) = (u32 (*)(u32, u32))mc_weak_ptr((void *)hal_esp_ota_select_slot);
         u32 (*slot_ok)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_ota_slot_bootable);
         if (booted && sel && slot_ok && slot_ok() != 0u) {
-            sel((*booted) ^ 1u, 2u);
-            node->flags |= NODE_FLAG_REBOOT;
-            mc_buf_puts(resp, cap, &pos, "OK - switching to previous fw, rebooting in 2s (~15s offline)");
+            if (sel((*booted) ^ 1u, 2u) != 0u) {
+                node->flags |= NODE_FLAG_REBOOT;
+                mc_buf_puts(resp, cap, &pos, "OK - switching to previous fw, rebooting in 2s (~15s offline)");
+            } else {
+                mc_buf_puts(resp, cap, &pos, "Error: flash write failed switching firmware slot");
+            }
         } else {
             mc_buf_puts(resp, cap, &pos, "Error: no previous firmware stored on this node");
         }

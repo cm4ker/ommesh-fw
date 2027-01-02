@@ -58,7 +58,7 @@ xt_udiv32:
     .global xt_udivmod32_c
     .type xt_udivmod32_c, @function
 xt_udivmod32_c:
-    entry   sp, 16
+    entry   sp, 32
     mov     a10, a2
     mov     a11, a3
     call8   xt_udiv32
