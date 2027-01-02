@@ -43,6 +43,8 @@
     .weak s3_coex_yield_bt
     .weak mc_ble_smp_precompute
     .weak mc_ble_smp_key_ready
+    .weak g_s3_wifi_up
+    .weak g_s3_wifi_ch_pend
 
 /* Canonical BleHost offsets (matching include/ble_consts.inc & src/include/mc_ble.h) */
 .equ S3_BLE_OFF_PRNG,           24
@@ -195,8 +197,9 @@ g_s3_rxq_tail:          .space 4
 g_s3_rxq_count:         .space 4
 g_s3_rxq_buf:           .space (S3_RXQ_SLOTS * 256)
 
-/* NUS TX ring (8 x 256B: u16 len @ +0, payload @ +4) */
+/* NUS TX ring (32 x 256B: u16 len @ +0, payload @ +4) */
 g_s3_txq_head:          .space 4
+    .globl g_s3_txq_tail
 g_s3_txq_tail:          .space 4
 g_s3_txq_count:         .space 4
 g_s3_txq_buf:           .space (S3_TXQ_SLOTS * 256)
@@ -204,8 +207,9 @@ g_s3_txq_buf:           .space (S3_TXQ_SLOTS * 256)
 /* MCRS CompBlob::Bonds export buffer (4 x 50B = 200B) */
 g_s3_bonds_export:      .space 204
 
-/* Our pure-ASM BLE ATT/SMP host instance (640B) */
+/* Our pure-ASM BLE ATT/SMP host instance (728B) */
     .align 4
+    .globl g_s3_ble_host
 g_s3_ble_host:          .space S3_BLE_HOST_SIZE
 
 /* ============================================================================
@@ -1562,6 +1566,10 @@ s3_hci_on_rx_from_ctrl:
 /* _s3_txq_drain(): emit queued NUS TX frames as ATT Notifications if credits & CCCD allow */
 _s3_txq_drain:
     entry   sp, 32
+
+.Ltxd_loop:
+    /* Re-validate link, auth, CCCD & ATT Prepare Write on EVERY iteration:
+     * s3_ble_ctrl_poll() below can process a disconnect, CCCD=0, or Prepare Write. */
     movi    a4, g_s3_hci_conn_valid; l32i a4, a4, 0
     beqz    a4, .Ltxd_done
     movi    a4, g_s3_ble_host
@@ -1573,7 +1581,6 @@ _s3_txq_drain:
     l32i    a5, a4, S3_BLE_OFF_PREP_LEN
     bnez    a5, .Ltxd_done
 
-.Ltxd_loop:
     call8   _s3_ctl_flush
     movi    a4, g_s3_ctlq_count; l32i a5, a4, 0
     bnez    a5, .Ltxd_done              /* queued ATT/SMP control PDUs go out first */
@@ -1600,20 +1607,22 @@ _s3_txq_drain:
 2:  movi    a9, g_s3_hci_tx_credits; l32i a9, a9, 0
     bltu    a9, a10, .Ltxd_done
 
-    /* Advance tail & count BEFORE sending */
-    addi    a7, a7, 1
-    extui   a7, a7, 0, 5            /* & 31 (S3_TXQ_SLOTS - 1) */
-    s32i    a7, a6, 0
-    addi    a5, a5, -1
-    s32i    a5, a4, 0
-
-    /* Build ATT Handle Value Notification (0x1B) into g_s3_l2_tx_buf */
+    /* Peek tail first: build ATT Handle Value Notification (0x1B) into g_s3_l2_tx_buf
+     * and ONLY advance g_s3_txq_tail & decrement g_s3_txq_count AFTER mc_ble_build_notify()
+     * succeeds (> 0) so queued NUS frames are never dropped! */
     movi    a10, g_s3_ble_host
     addi    a11, a8, 4              /* frame payload */
     movi    a13, g_s3_l2_tx_buf
     movi    a14, 256
     call8   mc_ble_build_notify
-    beqz    a10, .Ltxd_loop
+    beqz    a10, .Ltxd_done
+
+    /* Commit dequeue after successful notify build (a4..a7 preserved across call8) */
+    addi    a7, a7, 1
+    extui   a7, a7, 0, 5            /* & 31 (S3_TXQ_SLOTS - 1) */
+    s32i    a7, a6, 0
+    addi    a5, a5, -1
+    s32i    a5, a4, 0
 
     mov     a12, a10
     movi    a10, 4                  /* CID = ATT */
@@ -2313,6 +2322,16 @@ hal_ble_poll:
     beqz    a8, 11f
     s32i    a2, a4, 0
     callx8  a8
+    /* s3_bt_track_rfpll() retunes RFPLL via I2C to 2437 MHz (CH 6); re-arm
+     * Wi-Fi channel restore so Phase 0 immediately re-locks g_s3_wifi_ch. */
+    movi    a7, g_s3_wifi_up
+    beqz    a7, 11f
+    l32i    a7, a7, 0
+    beqz    a7, 11f
+    movi    a7, g_s3_wifi_ch_pend
+    beqz    a7, 11f
+    movi    a6, 1
+    s32i    a6, a7, 0
     j       11f
 .Lrft_sync_irq:
     movi    a7, g_xt_irq_rwble

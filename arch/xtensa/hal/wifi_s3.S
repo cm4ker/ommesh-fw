@@ -81,6 +81,8 @@
     .weak g_s3_short_us
     .weak s3_coex_route_bt
     .weak g_esp_sim_flash_ptr
+    .weak g_s3_coex_shared
+    .weak g_s3_ble_adv_active
 
 /* --- Static DMA Descriptor Ring & Buffers in DRAM (.bss) --- */
     .section .bss.wifi_s3_dma, "aw", @nobits
@@ -455,6 +457,7 @@ _s3_wifi_reset_fifo:
     .section .text._s3_txq0_abort, "ax", @progbits
     .align 4
     .literal_position
+    .globl _s3_txq0_abort
     .type _s3_txq0_abort, @function
 _s3_txq0_abort:
     entry   sp, 32
@@ -1074,7 +1077,9 @@ hal_wifi_set_channel:
     .globl hal_s3_phy_bringup
     .type hal_s3_phy_bringup, @function
 hal_s3_phy_bringup:
-    entry   sp, 32
+    /* 48B frame: [sp+32..47] caller base save, [sp+16..31] WindowOverflow8 extra
+     * save (a4..a7 across call8/callx8), [sp+0..15] local PBUS RX DCO buffer. */
+    entry   sp, 48
     movi    a4, g_s3_phy_up
     l32i    a5, a4, 0
     bnez    a5, .Ls3phy_ret
@@ -1719,7 +1724,20 @@ _s3_wifi_wmac_init:
 .Ls3i_c84:
     movi    a4, 0x60035084; l32i a5, a4, 0; movi a6, 2; or a5, a5, a6; s32i a5, a4, 0
 .Ls3i_c84_skip:
-    movi    a4, 0x600332AC; l32i a5, a4, 0; movi a6, 0xFFFFFF00; and a5, a5, a6; movi a6, 0x40; or a5, a5, a6; s32i a5, a4, 0
+    /* Preserve passive-RX PTI (WIFI_PTI_DATA = 4 in [3:0]) when BLE shared RX is
+     * active so _s3_wifi_wmac_init() never leaves passive-RX PTI stuck at 0! */
+    movi    a6, 0x40
+    movi    a4, g_s3_ble_running
+    beqz    a4, .Ls3i_pti
+    l32i    a5, a4, 0
+    beqz    a5, .Ls3i_pti
+    movi    a4, g_s3_coex_shared
+    beqz    a4, .Ls3i_pti
+    l32i    a5, a4, 0
+    beqz    a5, .Ls3i_pti
+    movi    a6, 0x44
+.Ls3i_pti:
+    movi    a4, 0x600332AC; l32i a5, a4, 0; movi a7, 0xFFFFFF00; and a5, a5, a7; or a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x60035094; l32i a5, a4, 0; movi a6, 0xFFFFF0FF; and a5, a5, a6; movi a6, 0x0400; or a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x60033C50; l32i a5, a4, 0; movi a6, 0x3FFFFFFF; and a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x60033C34; movi a5, 0x19A879E0; s32i a5, a4, 0
@@ -1727,10 +1745,26 @@ _s3_wifi_wmac_init:
     movi    a4, 0x6003309C; l32i a5, a4, 0; movi a6, 0xFFFF0000; and a5, a5, a6; movi a6, 0x00100201; or a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x600330E4; l32i a5, a4, 0; movi a6, -16; and a5, a5, a6; movi a6, 0x80E0; or a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x60033C40; movi a5, -1; s32i a5, a4, 0
+    /* Do NOT leave S3_WMAC_RX_CTRL enabled if BLE owns RF in Phase 1 (e.g.
+     * hal_wifi_init called during BLE Phase 1); mark RX quiesced for Phase 0. */
+    movi    a4, g_s3_ble_running
+    beqz    a4, .Ls3i_rxen
+    l32i    a5, a4, 0
+    beqz    a5, .Ls3i_rxen
+    movi    a4, g_s3_coex_phase
+    beqz    a4, .Ls3i_rxen
+    l32i    a5, a4, 0
+    beqz    a5, .Ls3i_rxen
+    movi    a4, g_s3_wifi_rx_quiesced
+    movi    a5, 1
+    s32i    a5, a4, 0
+    j       .Ls3i_rxdone
+.Ls3i_rxen:
     l32i    a4, a3, S3_WMAC_RX_CTRL
     movi    a5, 0x80000001
     or      a4, a4, a5
     s32i    a4, a3, S3_WMAC_RX_CTRL
+.Ls3i_rxdone:
     memw
     retw.n
     .size _s3_wifi_wmac_init, .-_s3_wifi_wmac_init
@@ -2182,15 +2216,22 @@ _s3_wifi_tx_hw_now:
     l32i    a7, a7, 0
     beqz    a7, 2f
     beqi    a6, 1, .Ls3t_late
-    /* A completed BLE event admits one AP-supported unicast
-     * attempt. Retain the FIFO head for the TX result at handback.
+    /* A completed BLE event (connected) OR active BLE advertising admits one
+     * AP-supported unicast attempt. Retain the FIFO head for the TX result at
+     * handback so coex TX aborts (e.g. adv FINETGT) and missed ACKs retry cleanly!
      * First try fits 1548 B at 24M, retry at 12M when advertised.
      * Reserve 2ms in either case. The lock still checks IRQ,
      * active ET and the full 5ms guard immediately before launch. */
     movi    a7, g_xt_irq_event
+    beqz    a7, .Ls3t_chk_adv
+    l32i    a7, a7, 0
+    bltz    a7, .Ls3t_try_pin
+.Ls3t_chk_adv:
+    movi    a7, g_s3_ble_adv_active
     beqz    a7, 2f
     l32i    a7, a7, 0
-    bgez    a7, 2f
+    beqz    a7, 2f
+.Ls3t_try_pin:
     movi    a7, mc_wifi_rt_short_rate
     beqz    a7, 2f
     mov     a10, a2
@@ -2726,6 +2767,8 @@ hal_wifi_tx_raw:
     movi    a5, 0
     s32i    a5, a4, 0
     call8   hal_wifi_recover
+    l32i    a5, a4, 0
+    bnez    a5, .Ls3t_defer                 /* recovery re-deferred -> keep FIFO order */
 0:  /* In Phase 0: apply any pending channel switch & drain FIFO before direct TX */
     movi    a4, g_s3_wifi_ch_pend
     l32i    a5, a4, 0
@@ -2757,9 +2800,15 @@ hal_wifi_tx_raw:
     l32i    a8, a8, 0
     beqz    a8, 6f
     movi    a8, g_xt_irq_event
+    beqz    a8, .Ls3t_dir_adv
+    l32i    a8, a8, 0
+    bltz    a8, .Ls3t_dir_pin
+.Ls3t_dir_adv:
+    movi    a8, g_s3_ble_adv_active
     beqz    a8, 6f
     l32i    a8, a8, 0
-    bgez    a8, 6f
+    beqz    a8, 6f
+.Ls3t_dir_pin:
     mov     a10, a2
     mov     a11, a3
     call8   _s3_wifi_tx_pend_push
@@ -2962,51 +3011,34 @@ hal_wifi_recover:
     beqz    a4, .Ls3rec_done
     movi    a4, g_s3_rf_asleep; l32i a4, a4, 0
     bnez    a4, .Ls3rec_done
-    /* P0-COEX-2: Never touch WMAC/FE/coex/RX_CTRL mid-Phase 1 while BLE owns RF!
-     * Defer recovery cleanly until TDM returns to Phase 0. */
-    movi    a4, g_s3_ble_running
-    beqz    a4, .Ls3rec_go
-    l32i    a4, a4, 0
-    beqz    a4, .Ls3rec_go
-    movi    a4, g_s3_coex_phase
-    beqz    a4, .Ls3rec_go
-    l32i    a4, a4, 0
-    beqz    a4, .Ls3rec_go
-    movi    a4, g_s3_wifi_rec_pend
-    movi    a5, 1
-    s32i    a5, a4, 0
-    retw.n
-.Ls3rec_go:
-    /* Drop stale pending TX queue & stall counter before resetting */
-    movi    a5, 0
-    call8   _s3_wifi_reset_fifo
-
-    call8   _s3_txq0_abort
-
+    /* P0-COEX-2: When BLE is active, NEVER touch WMAC/FE/PBUS/coex without
+     * confirming Phase 0 AND holding s3_coex_wifi_lock(2) (which masks BLE IRQs
+     * and checks _s3_et_is_active + s3_coex_wifi_allowed(2)). If BLE owns RF,
+     * defer cleanly without wiping the pending TX FIFO! */
     movi    a4, g_s3_ble_running
     beqz    a4, .Ls3rec_full
     l32i    a4, a4, 0
-    bnez    a4, .Ls3rec_ble
+    beqz    a4, .Ls3rec_full
 
-.Ls3rec_full:
-    /* BLE OFF -> full BB+FE+PBUS+WMAC cold recovery */
-    call8   _s3_mac_quiesce
-    movi    a4, g_s3_phy_up; movi a5, 0; s32i a5, a4, 0
-    call8   hal_s3_phy_bringup
-    movi    a10, g_s3_mac
-    call8   _s3_wifi_wmac_init
-    j       .Ls3rec_tail
-
-.Ls3rec_ble:
-    /* BLE ON -> WMAC-only reset + Phase-0 FE/PBUS safe recovery */
+    movi    a4, g_s3_coex_phase
+    beqz    a4, .Ls3rec_ble_lock
+    l32i    a4, a4, 0
+    bnez    a4, .Ls3rec_defer
+.Ls3rec_ble_lock:
+    movi    a7, 0
+    movi    a8, s3_coex_wifi_lock
+    beqz    a8, .Ls3rec_ble_go
+    movi    a10, 2                          /* >= 2ms coex guard across WMAC + FE/PBUS reset */
+    callx8  a8
+    beqz    a10, .Ls3rec_defer
+    mov     a7, a10                         /* a7 = s3_osi_int_restore (preserved across call8) */
+.Ls3rec_ble_go:
+    /* BLE ON -> WMAC-only reset + Phase-0 FE/PBUS safe recovery under coex lock */
+    call8   _s3_wifi_reset_fifo
+    call8   _s3_txq0_abort
     call8   hal_s3_wifi_reset_wmac
     movi    a10, g_s3_mac
     call8   _s3_wifi_wmac_init
-    movi    a4, g_s3_coex_phase
-    beqz    a4, .Ls3rec_p0
-    l32i    a4, a4, 0
-    bnez    a4, .Ls3rec_tail
-.Ls3rec_p0:
     movi    a8, ROM_S3_FE_TXRX_RESET; callx8 a8
     movi    a4, 0x60006104; l32i a5, a4, 0; movi a6, -2; and a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x6000610C; l32i a5, a4, 0; movi a6, 0x08000000; or a5, a5, a6; s32i a5, a4, 0
@@ -3016,6 +3048,25 @@ hal_wifi_recover:
     movi    a5, 0x36C052ED; s32i a5, a4, 0; memw
     movi    a10, 5; movi a8, ROM_S3_ETS_DELAY_US; callx8 a8
     movi    a5, 0x364052ED; s32i a5, a4, 0; memw
+    beqz    a7, .Ls3rec_tail
+    callx8  a7                              /* s3_osi_int_restore before hal_wifi_set_channel */
+    j       .Ls3rec_tail
+
+.Ls3rec_defer:
+    movi    a4, g_s3_wifi_rec_pend
+    movi    a5, 1
+    s32i    a5, a4, 0
+    retw.n
+
+.Ls3rec_full:
+    /* BLE OFF -> full BB+FE+PBUS+WMAC cold recovery */
+    call8   _s3_wifi_reset_fifo
+    call8   _s3_txq0_abort
+    call8   _s3_mac_quiesce
+    movi    a4, g_s3_phy_up; movi a5, 0; s32i a5, a4, 0
+    call8   hal_s3_phy_bringup
+    movi    a10, g_s3_mac
+    call8   _s3_wifi_wmac_init
 
 .Ls3rec_tail:
     movi    a4, g_s3_bssid_set; l32i a4, a4, 0
@@ -3254,8 +3305,43 @@ hal_wifi_rf_wake:
     l32i    a5, a4, S3_APB_WIFI_CLK_EN
     movi    a6, 0x00FB9FCF
     or      a5, a5, a6
+    /* When BLE is stopped (e.g. wifi on -> ble on -> ble off), gate BT-exclusive
+     * clock bits (14, 18 = 0x00044000) and isolate + power down BT digital domain! */
+    movi    a8, g_s3_ble_running
+    beqz    a8, .Ls3wk_btpd
+    l32i    a8, a8, 0
+    bnez    a8, .Ls3wk_clkw
+.Ls3wk_btpd:
+    movi    a6, ~0x00044000
+    and     a5, a5, a6
     s32i    a5, a4, S3_APB_WIFI_CLK_EN
     memw
+    movi    a8, g_esp_sim_flash_ptr
+    beqz    a8, .Ls3wk_btiso
+    l32i    a8, a8, 0
+    bnez    a8, .Ls3wk_ana
+.Ls3wk_btiso:
+    movi    a4, 0x60008094                  /* RTC_CNTL_DIG_ISO */
+    l32i    a5, a4, 0
+    movi    a6, ~(1 << 23)                  /* clear BT_FORCE_NOISO */
+    and     a5, a5, a6
+    movi    a6, (1 << 22)                   /* set BT_FORCE_ISO */
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+    movi    a4, 0x60008090                  /* RTC_CNTL_DIG_PWC */
+    l32i    a5, a4, 0
+    movi    a6, ~(1 << 12)                  /* clear BT_FORCE_PU */
+    and     a5, a5, a6
+    movi    a6, (1 << 11)                   /* set BT_FORCE_PD */
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+    j       .Ls3wk_ana
+.Ls3wk_clkw:
+    s32i    a5, a4, S3_APB_WIFI_CLK_EN
+    memw
+.Ls3wk_ana:
 
     /* 2. Power up RTC_CNTL_ANA_CONF RF rails + BB_I2C_FORCE_PU + 20us settle */
     movi    a4, 0x60008034
@@ -3400,6 +3486,37 @@ hal_wifi_deinit:
     memw
     call8   hal_wifi_rf_sleep
 .Ls3de_clr:
+    /* Both Wi-Fi and BLE are now stopped: isolate & power down BOTH Wi-Fi and BT
+     * digital domains and gate all Wi-Fi/BT/PHY modem clocks (0x00FF5FCF), strictly
+     * preserving BIT(5) I2C_CLK_EN, BIT(13) SDIO_HOST, BIT(15) RNG, and USB clocks. */
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, .Ls3de_hw_pd
+    l32i    a5, a4, 0
+    bnez    a5, .Ls3de_state
+.Ls3de_hw_pd:
+    movi    a4, 0x60008094                  /* RTC_CNTL_DIG_ISO */
+    l32i    a5, a4, 0
+    movi    a6, ~((1 << 29) | (1 << 23))    /* clear WIFI_FORCE_NOISO | BT_FORCE_NOISO */
+    and     a5, a5, a6
+    movi    a6, ((1 << 28) | (1 << 22))     /* set WIFI_FORCE_ISO | BT_FORCE_ISO */
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+    movi    a4, 0x60008090                  /* RTC_CNTL_DIG_PWC */
+    l32i    a5, a4, 0
+    movi    a6, ~((1 << 18) | (1 << 12))    /* clear WIFI_FORCE_PU | BT_FORCE_PU */
+    and     a5, a5, a6
+    movi    a6, ((1 << 17) | (1 << 11))     /* set WIFI_FORCE_PD | BT_FORCE_PD */
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+    movi    a4, S3_APB_CTRL
+    l32i    a5, a4, S3_APB_WIFI_CLK_EN
+    movi    a6, ~0x00FF5FCF
+    and     a5, a5, a6
+    s32i    a5, a4, S3_APB_WIFI_CLK_EN
+    memw
+.Ls3de_state:
     movi    a4, 0
     movi    a3, g_s3_rf_asleep; s32i a4, a3, 0
     movi    a3, g_s3_phy_up;    s32i a4, a3, 0

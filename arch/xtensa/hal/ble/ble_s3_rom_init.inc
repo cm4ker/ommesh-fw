@@ -1561,6 +1561,8 @@ s3_ble_ctrl_start:
     movi    a4, g_s3_tdm_p0_len;                   s32i a5, a4, 0
     movi    a4, g_s3_coex_shared;                  s32i a5, a4, 0
     movi    a4, g_s3_tdm_sleep_ms;                 s32i a5, a4, 0
+    movi    a4, g_s3_flash_nest;                   s32i a5, a4, 0
+    movi    a4, g_s3_flash_paused_adv;             s32i a5, a4, 0
     /* If Wi-Fi was already up before BLE started (e.g. watchdog BLE restart),
      * schedule a channel/AGC re-arm on the very first Phase 0 Wi-Fi window
      * because s3_bt_power_clocks_init touched shared 0x6001Cxxx BB registers. */
@@ -1599,6 +1601,8 @@ s3_ble_ctrl_stop:
     movi    a4, g_s3_coex_llcp_hold_ms;          s32i a5, a4, 0
     movi    a4, g_s3_llcp_txq_wait_ms;           s32i a5, a4, 0
     movi    a4, g_s3_coex_et_wait_ms;            s32i a5, a4, 0
+    movi    a4, g_s3_flash_nest;                 s32i a5, a4, 0
+    movi    a4, g_s3_flash_paused_adv;           s32i a5, a4, 0
     /* Disable BT HW auto-frequency hopping so Wi-Fi I2C RFPLL reg writes take effect */
     movi    a4, 0x6000E0C4
     l32i    a5, a4, 0
@@ -1686,30 +1690,32 @@ s3_ble_ctrl_stop:
     movi    a8, 0x40000600                  /* ets_delay_us(2) */
     callx8  a8
 
-    /* 4. Isolate (DIG_ISO bit 22=1, bit 23=0) then power down BT digital domain
-     *    (DIG_PWC bit 11=1, bit 12=0) — exact reverse of s3_bt_power_clocks_init */
+    /* 4. Isolate then power down BOTH BT (DIG_ISO[22]=1/[23]=0, DIG_PWC[11]=1/[12]=0)
+     *    AND Wi-Fi (DIG_ISO[28]=1/[29]=0, DIG_PWC[17]=1/[18]=0) digital domains since
+     *    both radios are now stopped (g_s3_wifi_up == 0, g_s3_ble_running == 0). */
     movi    a4, 0x60008094                  /* RTC_CNTL_DIG_ISO */
     l32i    a5, a4, 0
-    movi    a6, ~(1 << 23)                  /* clear BT_FORCE_NOISO */
+    movi    a6, ~((1 << 29) | (1 << 23))    /* clear WIFI_FORCE_NOISO | BT_FORCE_NOISO */
     and     a5, a5, a6
-    movi    a6, (1 << 22)                   /* set BT_FORCE_ISO */
+    movi    a6, ((1 << 28) | (1 << 22))     /* set WIFI_FORCE_ISO | BT_FORCE_ISO */
     or      a5, a5, a6
     s32i    a5, a4, 0
     memw
     movi    a4, 0x60008090                  /* RTC_CNTL_DIG_PWC */
     l32i    a5, a4, 0
-    movi    a6, ~(1 << 12)                  /* clear BT_FORCE_PU */
+    movi    a6, ~((1 << 18) | (1 << 12))    /* clear WIFI_FORCE_PU | BT_FORCE_PU */
     and     a5, a5, a6
-    movi    a6, (1 << 11)                   /* set BT_FORCE_PD */
+    movi    a6, ((1 << 17) | (1 << 11))     /* set WIFI_FORCE_PD | BT_FORCE_PD */
     or      a5, a5, a6
     s32i    a5, a4, 0
     memw
 
-    /* 5. Gate Wi-Fi/BT/PHY modem clocks (0x0078078F | BIT(11) | BIT(16) | BIT(17) = 0x007B0F8F),
-     *    strictly preserving SYSTEM_WIFI_CLK_RNG_EN(15), I2C_CLK_EN(5), and USB clocks */
+    /* 5. Gate ALL Wi-Fi/BT/PHY modem clocks (0x00FFDFCF minus BIT(15) RNG & BIT(5) I2C
+     *    = 0x00FF5FCF), strictly preserving SYSTEM_WIFI_CLK_RNG_EN(15), I2C_CLK_EN(5),
+     *    SDIO_HOST(13), and USB clocks. */
     movi    a4, 0x60026014                  /* APB_CTRL_WIFI_CLK_EN */
     l32i    a5, a4, 0
-    movi    a6, ~0x007B0F8F
+    movi    a6, ~0x00FF5FCF
     and     a5, a5, a6
     s32i    a5, a4, 0
     memw
@@ -1791,6 +1797,7 @@ _s3_et_is_active:
     .weak mc_wifi_rt_coex_hint
     .weak g_s3_wifi_queue_stats
     .weak g_s3_tx_cw
+    .weak _s3_txq0_abort
 
     .section .bss.s3_coex, "aw", @nobits
     .align 4
@@ -1800,6 +1807,10 @@ g_s3_coex_grants:       .space 16   /* granted, elevated, beacon, sticky HW fail
 g_s3_short_us:          .space 4    /* actual TIMER0 duration for a one-tick grant */
     .globl g_s3_tdm_p0_grace
 g_s3_tdm_p0_grace:      .space 4    /* 0 = drain within grant, else extra wait in ms */
+    .globl g_s3_flash_nest
+g_s3_flash_nest:        .space 4    /* nesting depth for s3_coex_prepare/release_flash */
+    .globl g_s3_flash_paused_adv
+g_s3_flash_paused_adv:  .space 4    /* 1 = prepare_flash paused active BLE advertising */
 
 /* PTI for a candidate Wi-Fi grant. Called with IRQs enabled, only in BLE
  * phase and outside LLCP/GATT priority. Never call the network stack under
@@ -2108,6 +2119,7 @@ _s3_short_age:
     .weak g_s3_rf_asleep
     .section .bss.s3_coex, "aw", @nobits
     .align 4
+    .globl g_s3_coex_shared
 g_s3_coex_shared: .space 4    /* bit 8 valid, three saved RX PTI nibbles */
 
 /* Return only the RX fields we borrowed. A channel reset or the MAC
@@ -2397,7 +2409,12 @@ s3_coex_wifi_lock:
 /* A cache-off flash operation may outlast a complete BLE interval.
  * Return RF before masking interrupts. Do not start a new TX here.
  * Wait for TXQ0 at most until its existing deadline, without recursively
- * invoking the scheduler or entering flash again. */
+ * invoking the scheduler or entering flash again.
+ * Covers ALL active radio modes:
+ *   - Solo awake Wi-Fi (BLE off): wait boundedly (15ms) for TXQ0 idle, else abort.
+ *   - BLE advertising (not connected): pause advertising via hal_s3_ble_flash_quiet
+ *     (re-entrant with outer comp_fl_quiet) AND drain/abort Phase 0 TXQ0 + force BT.
+ *   - BLE connected: drain/abort Phase 0 TXQ0 + force BT (dropping shared passive RX). */
     .section .text.s3_coex_prepare_flash, "ax", @progbits
     .align 4
     .literal_position
@@ -2405,15 +2422,76 @@ s3_coex_wifi_lock:
     .type s3_coex_prepare_flash, @function
 s3_coex_prepare_flash:
     entry   sp, 32
+    movi    a4, g_s3_flash_nest
+    l32i    a5, a4, 0
+    addi    a5, a5, 1
+    s32i    a5, a4, 0
+
     movi    a4, g_s3_ble_running
     l32i    a4, a4, 0
+    bnez    a4, .Lpf_ble
+
+    /* BLE stopped: if solo Wi-Fi is awake and TXQ0 busy, wait up to 15ms then abort */
+    movi    a4, g_s3_wifi_up
     beqz    a4, 9f
+    l32i    a4, a4, 0
+    beqz    a4, 9f
+    movi    a4, g_s3_rf_asleep
+    beqz    a4, .Lpf_solo_chk
+    l32i    a4, a4, 0
+    bnez    a4, 9f
+.Lpf_solo_chk:
+    movi    a8, 0x60033D08
+    memw
+    l32i    a9, a8, 0
+    movi    a8, 0xC0000000
+    bnone   a9, a8, 9f
+    call8   hal_millis
+    mov     a5, a10
+    movi    a6, 32768
+.Lpf_solo_lp:
+    movi    a8, 0x60033D08
+    memw
+    l32i    a9, a8, 0
+    movi    a8, 0xC0000000
+    bnone   a9, a8, 9f
+    call8   hal_millis
+    sub     a10, a10, a5
+    bgeui   a10, 16, .Lpf_solo_ab
+    addi    a6, a6, -1
+    bnez    a6, .Lpf_solo_lp
+.Lpf_solo_ab:
+    movi    a8, _s3_txq0_abort
+    beqz    a8, 9f
+    callx8  a8
+    j       9f
+
+.Lpf_ble:
+    /* When BLE is running and not connected: pause active advertising before
+     * cache-off flash so CONNECT_IND cannot arrive while IRQs are masked (0x3E).
+     * Re-entrant with outer comp_fl_quiet -> hal_s3_ble_flash_quiet: only mark
+     * g_s3_flash_paused_adv = 1 when advertising was active at entry here. */
     movi    a4, g_s3_hci_conn_valid
     l32i    a4, a4, 0
-    beqz    a4, 9f
+    bnez    a4, .Lpf_coex
+    movi    a4, g_s3_ble_adv_active
+    l32i    a3, a4, 0                       /* a3 = was_adv (preserved across call8) */
+    call8   hal_s3_ble_flash_quiet
+    beqz    a3, .Lpf_coex
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a4, a4, 0
+    bnez    a4, .Lpf_coex                   /* connection arrived during adv stop */
+    movi    a4, g_s3_ble_adv_active
+    l32i    a4, a4, 0
+    bnez    a4, .Lpf_coex
+    movi    a4, g_s3_flash_paused_adv
+    movi    a5, 1
+    s32i    a5, a4, 0
+
+.Lpf_coex:
     movi    a4, g_s3_coex_phase
     l32i    a4, a4, 0
-    bnez    a4, 2f
+    bnez    a4, .Lpf_p1
     movi    a4, g_s3_tdm_p0_len
     l32i    a4, a4, 0
     movi    a5, g_s3_tdm_p0_grace
@@ -2443,9 +2521,65 @@ s3_coex_prepare_flash:
     bgeu    a10, a4, 2f
     addi    a6, a6, -1
     bnez    a6, 1b
+    j       2f
+
+.Lpf_p1:
+    /* Already Phase 1: disarm any stray busy TXQ0 before forcing BT & dropping RX */
+    movi    a4, g_s3_wifi_up
+    beqz    a4, 2f
+    l32i    a4, a4, 0
+    beqz    a4, 2f
+    movi    a4, g_s3_rf_asleep
+    beqz    a4, 4f
+    l32i    a4, a4, 0
+    bnez    a4, 2f
+4:  movi    a8, 0x60033D08
+    memw
+    l32i    a9, a8, 0
+    movi    a8, 0xC0000000
+    bnone   a9, a8, 2f
+    movi    a8, _s3_txq0_abort
+    beqz    a8, 2f
+    callx8  a8
 2:  call8   s3_coex_force_bt
 9:  retw.n
     .size s3_coex_prepare_flash, .-s3_coex_prepare_flash
+
+/* Pair with s3_coex_prepare_flash() on every exit path of flash erase/write.
+ * Safe under nesting and alongside app_companion.c's comp_fl_quiet(). */
+    .section .text.s3_coex_release_flash, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl s3_coex_release_flash
+    .type s3_coex_release_flash, @function
+s3_coex_release_flash:
+    entry   sp, 32
+    movi    a4, g_s3_flash_nest
+    l32i    a5, a4, 0
+    beqz    a5, 9f
+    addi    a5, a5, -1
+    s32i    a5, a4, 0
+    bnez    a5, 9f
+    movi    a4, g_s3_flash_paused_adv
+    l32i    a5, a4, 0
+    beqz    a5, 9f
+    movi    a5, 0
+    s32i    a5, a4, 0
+    movi    a4, g_s3_ble_running
+    l32i    a4, a4, 0
+    beqz    a4, 9f
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a4, a4, 0
+    bnez    a4, 9f
+    movi    a4, g_s3_ble_adv_active
+    l32i    a4, a4, 0
+    bnez    a4, 9f
+    /* Refresh post-flash quiet deadline using current hal_millis() after
+     * cache-off erase/write so consecutive ops stay paused without churn and
+     * hal_ble_poll() resumes advertising cleanly 300ms after the final op. */
+    call8   hal_s3_ble_flash_quiet
+9:  retw.n
+    .size s3_coex_release_flash, .-s3_coex_release_flash
 
 /* TXQ0 still busy past the grant. a11 = PLCP0 address, a12 = value. */
     .macro S3_COEX_ABORT_TX

@@ -922,11 +922,16 @@ extern void hal_ble_set_pin(u32 pin);
 extern void hal_ble_update_name(const char *node_name, u32 is_ota);
 extern u32  hal_ble_take_bonds_dirty(const u8 **out_ptr);
 extern void hal_ble_diag(u32 *out4);
+extern void hal_ble_log(u32 *out16);
 extern void s3_hci_on_rx_from_ctrl(const u8 *data, u32 len);
+extern u32  g_s3_txq_tail;
+extern u8   g_s3_ble_host[];
 
 /* Shared ROM/BB globals referenced by ble_s3_hci.inc */
 u32 g_s3_ble_running = 0;
 u32 g_s3_ble_adv_active = 0;
+u32 g_s3_wifi_up = 0;
+u32 g_s3_wifi_ch_pend = 0;
 u32 g_s3_coex_bt_boost_ms = 0;
 u32 g_s3_llc_enc_state = 0;
 u32 g_s3_ble_sched_pend = 0;
@@ -963,21 +968,26 @@ static struct {
     u32 acl_l2cap_len;
 } g_s3;
 
+static void (*g_s3_poll_hook)(void) = 0;
+
 static void s3_sim_reset(void) {
     memset(&g_s3, 0, sizeof(g_s3));
     g_s3_ble_running = 0;
     g_s3_ble_adv_active = 0;
+    g_s3_wifi_up = 0;
+    g_s3_wifi_ch_pend = 0;
     g_s3_coex_bt_boost_ms = 0;
     g_s3_llc_enc_state = 0;
     g_xt_irq_rwble = 0;
     s3_et_busy = 0;
     g_comp_ble_name[0] = 0;
+    g_s3_poll_hook = 0;
 }
 
 u32  s3_osi_rand(void) { static u32 s = 0xCAFEBABEu; s = s * 1664525u + 1013904223u; return s; }
 u32  s3_ble_ctrl_start(void) { g_s3.ctrl_start_cnt++; g_s3_ble_running = 1; return 0; }
 void s3_ble_ctrl_stop(void)  { g_s3.ctrl_stop_cnt++;  g_s3_ble_running = 0; }
-void s3_ble_ctrl_poll(void)  { g_s3.ctrl_poll_cnt++; }
+void s3_ble_ctrl_poll(void)  { g_s3.ctrl_poll_cnt++; if (g_s3_poll_hook) g_s3_poll_hook(); }
 u32  s3_ble_ctrl_start_adv(const u8 *adv, u32 alen, const u8 *srsp, u32 slen) {
     g_s3.adv_start_cnt++;
     g_s3_ble_adv_active = 1;
@@ -1982,6 +1992,141 @@ static void xtensa_test_link_fixes(void) {
     t_pass("xtensa_s3_4096_reconnections_and_interval_updates");
 }
 
+static u32 g_m13_hook_mode = 0;
+static u16 g_m13_hook_hdl  = 0;
+static u32 g_m13_after_frags = 0;
+
+static void s3_m13_poll_hook(void) {
+    u32 mode = g_m13_hook_mode;
+    if (!mode || g_s3.acl_frag_cnt <= g_m13_after_frags) return;
+    g_m13_hook_mode = 0;
+    if (mode == 1u) {
+        /* Unsubscribe CCCD mid-drain */
+        s3_cccd_write(g_m13_hook_hdl, 0x12u, 0u);
+    } else if (mode == 2u) {
+        /* Stage ATT Prepare Write on NUS RX handle 0x0009 mid-drain */
+        const u8 prep[7] = { 0x16u, 0x09u, 0x00u, 0x00u, 0x00u, 0xAAu, 0xBBu };
+        s3_inject_acl_att(g_m13_hook_hdl, prep, sizeof(prep), 0);
+    } else if (mode == 3u) {
+        /* Disconnect mid-drain */
+        s3_disconnect(g_m13_hook_hdl);
+    }
+}
+
+static void xtensa_test_m13_m17_regressions(void) {
+    const u8 peer[6] = { 0x55, 0x44, 0x33, 0x22, 0x11, 0xC0 };
+    const u8 f1[4]   = { 0x11, 0x22, 0x33, 0x44 };
+    const u8 f2[4]   = { 0xDE, 0xAD, 0xBE, 0xEF };
+    u32 log[16];
+
+    s3_sim_reset();
+    CHECK_EQ(hal_ble_start("M13M17", 123456u, 0, 0, 0), 1u, "m13_start");
+
+    /* M17: s3_bt_track_rfpll re-arms g_s3_wifi_ch_pend = 1 only when Wi-Fi is up */
+    hal_ble_poll(1000u);
+    CHECK_EQ(g_s3_ble_adv_active, 1u, "m17_adv_up");
+    g_s3_wifi_up = 1u;
+    g_s3_wifi_ch_pend = 0u;
+    u32 tracks = s3_track_calls;
+    hal_ble_poll(16500u);
+    CHECK_EQ(s3_track_calls, tracks + 1u, "m17_track_ran_wifi_up");
+    CHECK_EQ(g_s3_wifi_ch_pend, 1u, "m17_track_rearms_wifi_ch_pend");
+    g_s3_wifi_up = 0u;
+    g_s3_wifi_ch_pend = 0u;
+    hal_ble_poll(32000u);
+    CHECK_EQ(s3_track_calls, tracks + 2u, "m17_track_ran_wifi_down");
+    CHECK_EQ(g_s3_wifi_ch_pend, 0u, "m17_track_leaves_ch_pend_zero_when_wifi_down");
+    t_pass("xtensa_s3_m17_rfpll_track_rearms_wifi_ch_pend");
+
+    /* M13-A: CCCD=0 written mid-drain stops drain immediately without dropping frame #2 */
+    const u8 prep_req[7]    = { 0x16u, 0x09u, 0x00u, 0x00u, 0x00u, 0xAAu, 0xBBu };
+    const u8 exec_cancel[2] = { 0x18u, 0x00u };
+    s3_connect(0x0045u, peer, 24u);
+    s3_enc_on(0x0045u);
+    const u8 mtu_req[3] = { 0x02u, 247u, 0u };
+    s3_inject_acl_att(0x0045u, mtu_req, sizeof(mtu_req), 0);
+    s3_cccd_write(0x0045u, 0x12u, 1u);
+    /* Pause drain via ATT Prepare Write while queuing 2 frames, then release into poll */
+    s3_inject_acl_att(0x0045u, prep_req, sizeof(prep_req), 0);
+    CHECK_EQ(hal_ble_send_frame(f1, sizeof(f1)), 1u, "m13a_q1");
+    CHECK_EQ(hal_ble_send_frame(f2, sizeof(f2)), 1u, "m13a_q2");
+    hal_ble_log(log);
+    CHECK_EQ((log[12] >> 8) & 0xFFu, 2u, "m13a_two_queued");
+    s3_inject_acl_att(0x0045u, exec_cancel, sizeof(exec_cancel), 0);
+    u32 frags_before  = g_s3.acl_frag_cnt;
+    g_m13_after_frags = frags_before;
+    g_s3_poll_hook    = s3_m13_poll_hook;
+    g_m13_hook_hdl    = 0x0045u;
+    g_m13_hook_mode   = 1u; /* flip CCCD=0 during s3_ble_ctrl_poll AFTER f1 is sent */
+    hal_ble_poll(32100u);
+    hal_ble_log(log);
+    CHECK_EQ((log[12] >> 8) & 0xFFu, 1u, "m13a_f2_preserved_on_cccd0");
+    CHECK_EQ(g_s3.acl_frag_cnt, frags_before + 2u, "m13a_only_f1_and_cccd_rsp_sent");
+    /* Re-enable CCCD=1 -> f2 drains cleanly intact */
+    s3_cccd_write(0x0045u, 0x12u, 1u);
+    hal_ble_poll(32120u);
+    hal_ble_log(log);
+    CHECK_EQ((log[12] >> 8) & 0xFFu, 0u, "m13a_f2_drained_on_resubscribe");
+    CHECK_EQ(g_s3.acl_l2cap[4], 0x1Bu, "m13a_f2_notify_op");
+    CHECK_MEM(g_s3.acl_l2cap + 7, f2, sizeof(f2), "m13a_f2_payload_intact");
+
+    /* M13-B: ATT Prepare Write staged mid-drain pauses drain without dropping frame #2 */
+    const u8 nocp8[8] = { 0x04u, 0x13u, 5u, 1u, 0x45u, 0x00u, 8u, 0u };
+    s3_hci_on_rx_from_ctrl(nocp8, sizeof(nocp8));
+    s3_inject_acl_att(0x0045u, prep_req, sizeof(prep_req), 0);
+    CHECK_EQ(hal_ble_send_frame(f1, sizeof(f1)), 1u, "m13b_q1");
+    CHECK_EQ(hal_ble_send_frame(f2, sizeof(f2)), 1u, "m13b_q2");
+    s3_inject_acl_att(0x0045u, exec_cancel, sizeof(exec_cancel), 0);
+    g_m13_after_frags = g_s3.acl_frag_cnt;
+    g_m13_hook_mode   = 2u; /* inject ATT Prepare Write during s3_ble_ctrl_poll AFTER f1 */
+    hal_ble_poll(32200u);
+    hal_ble_log(log);
+    CHECK_EQ((log[12] >> 8) & 0xFFu, 1u, "m13b_f2_preserved_during_prep_write");
+    s3_inject_acl_att(0x0045u, exec_cancel, sizeof(exec_cancel), 0);
+    hal_ble_poll(32220u);
+    hal_ble_log(log);
+    CHECK_EQ((log[12] >> 8) & 0xFFu, 0u, "m13b_f2_drained_after_prep_cancel");
+    CHECK_MEM(g_s3.acl_l2cap + 7, f2, sizeof(f2), "m13b_f2_payload_intact");
+
+    /* M13-C: Peek-before-dequeue preserves tail & count when mc_ble_build_notify() returns 0 */
+    s3_hci_on_rx_from_ctrl(nocp8, sizeof(nocp8));
+    s3_inject_acl_att(0x0045u, prep_req, sizeof(prep_req), 0);
+    u32 tail_before = g_s3_txq_tail;
+    CHECK_EQ(hal_ble_send_frame(f2, sizeof(f2)), 1u, "m13c_q_f2");
+    s3_inject_acl_att(0x0045u, exec_cancel, sizeof(exec_cancel), 0);
+    u16 saved_mtu = rd_le16(g_s3_ble_host + BLE_OFF_MTU);
+    wr_le16(g_s3_ble_host + BLE_OFF_MTU, 2u); /* forces mc_ble_build_notify() -> 0 */
+    frags_before = g_s3.acl_frag_cnt;
+    hal_ble_poll(32300u);
+    hal_ble_log(log);
+    CHECK_EQ((log[12] >> 8) & 0xFFu, 1u, "m13c_zero_drop_on_build_notify_0");
+    CHECK_EQ(g_s3_txq_tail, tail_before, "m13c_tail_not_advanced");
+    CHECK_EQ(g_s3.acl_frag_cnt, frags_before, "m13c_no_l2cap_tx");
+    wr_le16(g_s3_ble_host + BLE_OFF_MTU, saved_mtu);
+    hal_ble_poll(32320u);
+    hal_ble_log(log);
+    CHECK_EQ((log[12] >> 8) & 0xFFu, 0u, "m13c_drained_once_mtu_valid");
+    CHECK_EQ(g_s3_txq_tail, (tail_before + 1u) & 31u, "m13c_tail_advanced_once");
+    CHECK_MEM(g_s3.acl_l2cap + 7, f2, sizeof(f2), "m13c_payload_intact");
+
+    /* M13-D: Disconnect mid-drain halts immediately before frame #2 */
+    s3_hci_on_rx_from_ctrl(nocp8, sizeof(nocp8));
+    s3_inject_acl_att(0x0045u, prep_req, sizeof(prep_req), 0);
+    CHECK_EQ(hal_ble_send_frame(f1, sizeof(f1)), 1u, "m13d_q1");
+    CHECK_EQ(hal_ble_send_frame(f2, sizeof(f2)), 1u, "m13d_q2");
+    s3_inject_acl_att(0x0045u, exec_cancel, sizeof(exec_cancel), 0);
+    frags_before      = g_s3.acl_frag_cnt;
+    g_m13_after_frags = frags_before;
+    g_m13_hook_mode   = 3u; /* disconnect AFTER f1 */
+    hal_ble_poll(32400u);
+    CHECK_EQ(hal_ble_is_connected(), 0u, "m13d_disconnected_mid_drain");
+    CHECK_EQ(g_s3.acl_frag_cnt, frags_before + 1u, "m13d_only_f1_sent_not_f2");
+
+    g_s3_poll_hook = 0;
+    hal_ble_stop();
+    t_pass("xtensa_s3_m13_txq_drain_guards_and_zero_drop");
+}
+
 #endif
 
 void test_main(void) {
@@ -2005,6 +2150,7 @@ void test_main(void) {
     xtensa_test_cccd_static_identity();
     xtensa_test_bond_replacement();
     xtensa_test_cccd_pairing();
+    xtensa_test_m13_m17_regressions();
 #endif
     t_puts("=== ALL BLE DRIVER TESTS PASSED ===\n");
     sys_exit(0);

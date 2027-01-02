@@ -337,6 +337,7 @@ static u32 g_mock_ch           = 1;
 static u32 g_mock_tx_rate      = 0;
 static i32 g_mock_rssi         = -50;
 static u32 g_mock_ble_conn     = 0;
+u32 g_s3_ble_running           = 0;
 u32 hal_ble_is_connected(void) { return g_mock_ble_conn; }
 
 void hal_wifi_read_mac(u8 *mac6) {
@@ -2986,9 +2987,52 @@ static void test_wifi_liveness_regressions(void) {
         mc_wifi_rt_poll(t + 320u);
         CHECK_EQ(g_mock_rf_sleep_cnt, 4u, "PS: sleeps cleanly after TIM hold expires");
 
-        mc_wifi_rt_set_ps(0u, t + 400u);
+        /* M17: Unconfirmed Null(PM=0) on wrt_ps_wake arms sticky pm0_pend retry,
+         * inhibits re-sleep until AP ACKs, then clears cleanly and resumes sleep. */
+        g_mock_tx_ack_rc = 0;
+        g_hal_tx_qn = 0u;
+        t += 650u;
+        mc_wifi_rt_poll(t); /* wake after >300ms sleep; 3x Null(PM=0) all unacked -> pm0_pend=1 */
+        CHECK_EQ(mc_wifi_rt_is_awake(), 1u, "M17: awake after unacked wake Null(PM=0)");
+        CHECK(g_hal_tx_qn >= 1u && rd_le16(g_hal_tx_q[0]) == 0x0148u, "M17: sent wake Null(PM=0)");
+        g_hal_tx_qn = 0u;
+        mc_wifi_rt_poll(t + 150u); /* < 200ms retry interval, pm0_pend blocks re-sleep */
+        CHECK_EQ(g_mock_rf_sleep_cnt, 4u, "M17: pm0_pend inhibits re-sleep");
+        mc_wifi_rt_poll(t + 250u); /* >= 200ms -> retries Null(PM=0), still unacked -> stays awake */
+        CHECK(g_hal_tx_qn >= 1u && rd_le16(g_hal_tx_q[0]) == 0x0148u, "M17: retried Null(PM=0) at +200ms");
+        CHECK_EQ(g_mock_rf_sleep_cnt, 4u, "M17: still inhibits sleep while unacked");
+        g_mock_tx_ack_rc = 1;
+        g_hal_tx_qn = 0u;
+        mc_wifi_rt_poll(t + 500u); /* >= 200ms -> Null(PM=0) ACKed -> clears pm0_pend & enters sleep */
+        CHECK_EQ(g_mock_rf_sleep_cnt, 5u, "M17: pm0_pend cleared on ACK & resumes sleep");
+
+        /* M17: Beacon TIM self-heal works even with PS disabled (ps=0), and under
+         * active BLE sends a single rate-limited Null(PM=0) without 2-frame flood. */
+        mc_wifi_rt_set_ps(0u, t + 600u);
+        g_hal_tx_qn = 0u;
+        memcpy(g_hal_rx_buf, tim_bcn, bo); g_hal_rx_len = bo;
+        mc_wifi_rt_poll(t + 650u);
+        CHECK(g_hal_tx_qn >= 1u && rd_le16(g_hal_tx_q[0]) == 0x0148u,
+              "M17: Beacon TIM self-heal fires even with PS disabled");
+        g_s3_ble_running = 1u;
+        g_mock_tx_ack_rc = 0;
+        g_hal_tx_qn = 0u;
+        memcpy(g_hal_rx_buf, tim_bcn, bo); g_hal_rx_len = bo;
+        mc_wifi_rt_poll(t + 900u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "M17: BLE TIM sends single Null(PM=0) (no 2-frame flood)");
+        CHECK_EQ(rd_le16(g_hal_tx_q[0]), 0x0148u, "M17: BLE TIM frame is Null(PM=0)");
+        g_hal_tx_qn = 0u;
+        memcpy(g_hal_rx_buf, tim_bcn, bo); g_hal_rx_len = bo;
+        mc_wifi_rt_poll(t + 950u); /* +50ms < 150ms rate limit */
+        CHECK_EQ(g_hal_tx_qn, 0u, "M17: BLE TIM Null(PM=0) rate-limited within 150ms");
+        memcpy(g_hal_rx_buf, tim_bcn, bo); g_hal_rx_len = bo;
+        mc_wifi_rt_poll(t + 1060u); /* +160ms >= 150ms */
+        CHECK_EQ(g_hal_tx_qn, 1u, "M17: BLE TIM Null(PM=0) allowed after 150ms");
+        g_s3_ble_running = 0u;
+        g_mock_tx_ack_rc = 1;
+
         g_rptr_mqtt_brokers = 0x08u;
-        t_pass("Modem-Sleep: Null(PM=1) ACK Abort + >=110ms Listen Window + GTK Rekey + TIM Grace");
+        t_pass("Modem-Sleep: Null(PM=1) ACK Abort + >=110ms Listen Window + GTK Rekey + TIM Grace + M17");
     }
 
     /* D. DHCP Option 51 T1/T2 renewal + OFFER ignore in BOUND + DHCP_NAK + On-Subnet ARP filter */

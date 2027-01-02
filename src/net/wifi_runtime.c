@@ -233,6 +233,10 @@ static u32 g_wifi_ps_ms;
 static u32 g_wifi_ps_cnt;
 static u32 g_wifi_ps_wake_until;
 static u8  g_wifi_ps_wake_valid;
+static u8  g_wifi_ps_pm0_pend;
+static u8  g_wifi_ps_pm0_tries;
+static u32 g_wifi_ps_pm0_ms;
+static u32 g_wifi_tim_null_ms;
 static u32 g_wifi_last_now_ms;
 
 /* TimeFetch & TCP :5000 Companion stream state */
@@ -574,8 +578,18 @@ static u32 wrt_ps_wake(u32 now_ms, u32 listen_only) {
             if (dly) dly(1u);
         }
         if (g_wifi_mac.mode == (u8)WIFI_MODE_STA && g_wifi_mac.state == (u8)WIFI_ST_CONNECTED) {
-            /* Confirm AP ACKed Null(PM=0) so it immediately flushes buffered downlink frames */
-            (void)wrt_send_null_acked(0u, 3u, 12000u);
+            /* Confirm AP ACKed Null(PM=0) so it immediately flushes buffered downlink frames.
+             * If ACK wasn't confirmed (collision or BLE coex), arm sticky pm0_pend retry so
+             * the AP can never stay stuck in PM=1 buffering cold TCP SYNs. */
+            i32 pm0_rc = wrt_send_null_acked(0u, 3u, 12000u);
+            if (pm0_rc > 0) {
+                g_wifi_ps_pm0_pend  = 0u;
+                g_wifi_ps_pm0_tries = 0u;
+            } else {
+                g_wifi_ps_pm0_pend  = 1u;
+                g_wifi_ps_pm0_tries = 0u;
+                g_wifi_ps_pm0_ms    = t;
+            }
         }
         u32 (*ms_fn)(void) = (u32 (*)(void))mc_weak_ptr(hal_millis);
         if (ms_fn && now_ms != 0u) {
@@ -880,6 +894,10 @@ static void wrt_reset_session_vars(u32 ps_enable) {
     g_wifi_ps_cnt         = 0u;
     g_wifi_ps_wake_until  = 0u;
     g_wifi_ps_wake_valid  = 0u;
+    g_wifi_ps_pm0_pend    = 0u;
+    g_wifi_ps_pm0_tries   = 0u;
+    g_wifi_ps_pm0_ms      = 0u;
+    g_wifi_tim_null_ms    = 0u;
     g_wifi_last_now_ms    = 0u;
     g_wifi_tcp_ota_until  = 0u;
     wrt_comp_reset();
@@ -1025,6 +1043,10 @@ void mc_wifi_rt_stop(void) {
     g_wifi_ps_asleep      = 0u;
     g_wifi_ps_wake_valid  = 0u;
     g_wifi_ps_wake_until  = 0u;
+    g_wifi_ps_pm0_pend    = 0u;
+    g_wifi_ps_pm0_tries   = 0u;
+    g_wifi_ps_pm0_ms      = 0u;
+    g_wifi_tim_null_ms    = 0u;
     g_wifi_last_now_ms    = 0u;
     g_wifi_active         = 0u;
     g_wifi_rate_up_pend   = 0u;
@@ -2555,16 +2577,17 @@ static u32 wrt_fwfetch_flush_sector(u32 is_final) {
 
     void (*wdt)(void) = (void (*)(void))mc_weak_ptr(hal_wdt_feed);
     if (wdt) wdt();
-    u32 ble_conn = wrt_fwfetch_ble_busy();
+    const u32 *ble_run = (const u32 *)mc_weak_ptr(&g_s3_ble_running);
+    u32 ble_yield = (wrt_fwfetch_ble_busy() || (ble_run && *ble_run != 0u)) ? 1u : 0u;
     if (!wrt_fwfetch_sector_is_blank(fl, addr)) {
-        if (ble_conn) wrt_fwfetch_ble_yield();
+        if (ble_yield) wrt_fwfetch_ble_yield();
         if (fl->erase(fl->ctx, addr, 4096u) != MC_FL_OK) return 0u;
         if (wdt) wdt();
     }
-    if (ble_conn) wrt_fwfetch_ble_yield();
+    if (ble_yield) wrt_fwfetch_ble_yield();
     if (fl->write(fl->ctx, addr, g_fwf_sec, wlen) != MC_FL_OK) return 0u;
     if (wdt) wdt();
-    if (ble_conn) wrt_fwfetch_ble_yield();
+    if (ble_yield) wrt_fwfetch_ble_yield();
 
     g_fwf_flash_written += 4096u;
     g_fwf_sec_used = 0u;
@@ -3346,6 +3369,10 @@ static void wrt_on_link_down(u32 now_ms, u32 clear_bssid) {
     g_wifi_unicast_rx_ms      = 0u;
     g_wifi_ps_asleep          = 0u;
     g_wifi_ps_wake_valid      = 0u;
+    g_wifi_ps_pm0_pend        = 0u;
+    g_wifi_ps_pm0_tries       = 0u;
+    g_wifi_ps_pm0_ms          = 0u;
+    g_wifi_tim_null_ms        = 0u;
     g_wifi_rate_up_pend       = 0u;
     if (clear_bssid) g_wifi_ofdm_fallback = 0u;
     wrt_apply_tx_rate(clear_bssid ? (u8)WIFI_TX_RATE_1M : wrt_basic_rate());
@@ -3971,13 +3998,30 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
     }
 
 rx_poll:;
+    /* Retry unconfirmed Null(PM=0) wake frames every 200ms (up to 6 tries) until
+     * AP ACKs or sends unicast RX, preventing cold TCP SYN stalls while AP holds PM=1. */
+    if (g_wifi_ps_pm0_pend && !g_wifi_ps_asleep &&
+        g_wifi_mac.mode == (u8)WIFI_MODE_STA &&
+        g_wifi_mac.state == (u8)WIFI_ST_CONNECTED &&
+        (u32)(now_ms - g_wifi_ps_pm0_ms) >= 200u) {
+        g_wifi_ps_pm0_ms = now_ms;
+        const u32 *ble_run = (const u32 *)mc_weak_ptr(&g_s3_ble_running);
+        i32 pm0_rc = (ble_run && *ble_run != 0u)
+                   ? (wrt_send_null(0u) == 0 ? 0 : -1)
+                   : wrt_send_null_acked(0u, 2u, 10000u);
+        if (pm0_rc > 0 || ++g_wifi_ps_pm0_tries >= 6u) {
+            g_wifi_ps_pm0_pend  = 0u;
+            g_wifi_ps_pm0_tries = 0u;
+        }
+    }
+
     /* 2. Poll raw 802.11 RX frame */
     u32 (*poll_rx)(u8 *, u32) = (u32 (*)(u8 *, u32))mc_weak_ptr(hal_wifi_poll_rx);
     u32 rx_len = poll_rx ? poll_rx(g_wifi_rx802, sizeof(g_wifi_rx802)) : 0u;
     if (rx_len == 0u) {
         /* Idle RX: enter Modem-Sleep when eligible (only if hal_wifi_rf_sleep is linked) */
         void (*rf_sleep)(void) = (void (*)(void))mc_weak_ptr(hal_wifi_rf_sleep);
-        if (!rf_sleep || !g_wifi_ps_en || g_wifi_ps_asleep) return 0;
+        if (!rf_sleep || !g_wifi_ps_en || g_wifi_ps_asleep || g_wifi_ps_pm0_pend) return 0;
         if (g_fwf_st != FWF_IDLE) return 0;
         if (wrt_tf_busy()) return 0;
         if (wrt_tcp_ota_open(now_ms)) return 0;
@@ -4011,16 +4055,25 @@ rx_poll:;
 
         i32 ps_ack = wrt_send_null_acked(1u, 2u, 15000u);
         if (ps_ack <= 0) {
-            /* A lost ACK can leave the AP buffering. Undo PM=1 once, but
-             * never wait on another TX or queue a wake for a refused Null. */
-            if (ps_ack == 0) (void)wrt_send_null(0u);
+            /* A lost ACK can leave the AP buffering. Undo PM=1 and arm sticky
+             * pm0_pend retry so AP cannot stay stuck in PM=1 buffering cold SYNs. */
+            if (ps_ack == 0) {
+                (void)wrt_send_null(0u);
+                g_wifi_ps_pm0_pend  = 1u;
+                g_wifi_ps_pm0_tries = 0u;
+                g_wifi_ps_pm0_ms    = now_ms;
+            }
             wrt_ps_hold_awake(now_ms, 200u);
             return 0;
         }
         /* Drain any inbound frame that arrived during the Null(PM=1) handshake before sleeping! */
         rx_len = poll_rx ? poll_rx(g_wifi_rx802, sizeof(g_wifi_rx802)) : 0u;
         if (rx_len > 0u) {
-            (void)wrt_send_null_acked(0u, 2u, 10000u);
+            if (wrt_send_null_acked(0u, 2u, 10000u) <= 0) {
+                g_wifi_ps_pm0_pend  = 1u;
+                g_wifi_ps_pm0_tries = 0u;
+                g_wifi_ps_pm0_ms    = now_ms;
+            }
             wrt_ps_hold_awake(now_ms, 150u);
             return wrt_process_rx_frame(now_ms, rx_len);
         }
@@ -4052,11 +4105,21 @@ static i32 wrt_process_rx_frame(u32 now_ms, u32 rx_len) {
         }
     }
 #endif
-    /* Self-healing PS: if AP Beacon TIM still marks our AID buffered while awake, re-send Null(PM=0) */
-    if (g_wifi_ps_en && g_wifi_mac.mode == (u8)WIFI_MODE_STA &&
+    /* Self-healing PS: if AP Beacon TIM still marks our AID buffered while awake
+     * (even if PS was later disabled or BLE coex is active), send Null(PM=0)
+     * — single rate-limited frame under BLE so we never flood 2 Nulls per beacon. */
+    if (g_wifi_mac.mode == (u8)WIFI_MODE_STA &&
         g_wifi_mac.state == (u8)WIFI_ST_CONNECTED &&
         wrt_beacon_tim_has_aid(g_wifi_rx802, rx_len, g_wifi_mac.aid)) {
-        (void)wrt_send_null_acked(0u, 2u, 10000u);
+        const u32 *ble_run = (const u32 *)mc_weak_ptr(&g_s3_ble_running);
+        if (ble_run && *ble_run != 0u) {
+            if (g_wifi_tim_null_ms == 0u || (u32)(now_ms - g_wifi_tim_null_ms) >= 150u) {
+                g_wifi_tim_null_ms = now_ms ? now_ms : 1u;
+                (void)wrt_send_null(0u);
+            }
+        } else {
+            (void)wrt_send_null_acked(0u, 2u, 10000u);
+        }
         wrt_ps_hold_awake(now_ms, 200u);
     }
 
@@ -4129,6 +4192,8 @@ static i32 wrt_process_rx_frame(u32 now_ms, u32 rx_len) {
             }
             g_wifi_unicast_rx_ms = now_ms ? now_ms : 1u;
             g_wifi_ka_probes     = 0u;
+            g_wifi_ps_pm0_pend   = 0u;
+            g_wifi_ps_pm0_tries  = 0u;
             if (g_wifi_net.dhcp_ms == 0u) {
                 u32 t = now_ms - 1700u;
                 g_wifi_net.dhcp_ms = (t != 0u) ? t : 1u;
@@ -4154,6 +4219,8 @@ static i32 wrt_process_rx_frame(u32 now_ms, u32 rx_len) {
         if (g_wifi_mac.state == WIFI_ST_CONNECTED) {
             g_wifi_unicast_rx_ms = now_ms ? now_ms : 1u;
             g_wifi_ka_probes     = 0u;
+            g_wifi_ps_pm0_pend   = 0u;
+            g_wifi_ps_pm0_tries  = 0u;
         }
     }
 
@@ -4194,6 +4261,8 @@ static i32 wrt_process_rx_frame(u32 now_ms, u32 rx_len) {
         if (eth_len >= 14u && memcmp(g_wifi_eth_rx, g_wifi_mac.mac, 6u) == 0) {
             g_wifi_unicast_rx_ms = now_ms ? now_ms : 1u;
             g_wifi_ka_probes     = 0u;
+            g_wifi_ps_pm0_pend   = 0u;
+            g_wifi_ps_pm0_tries  = 0u;
         }
         /* No socket until TCP names one: DNS and SNTP answers also give ev 1, and with 0 here they
          * were taken for data of the companion session that usually sits in socket 0. */
