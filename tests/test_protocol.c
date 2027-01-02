@@ -82,6 +82,10 @@ extern u32  mock_cmd_count, mock_reset_count, mock_last_fem, mock_next_irq;
 extern u32  mock_rf_freq, mock_reg_rxgain, mock_reg_ocp, mock_tx_len, mock_rx_len;
 extern u32  mock_pkt_rssi, mock_pkt_snr, mock_reg_rx_crc;
 extern u8   mock_tx_buf[256], mock_rx_buf[256], mock_reg_sw[4], mock_reg_tx_mod;
+extern u8   mock_img_cal[4], mock_cmd_status_op, mock_cmd_status_val;
+extern u8   mock_img_cal_seen, mock_tcxo_seen;
+extern u16  mock_dev_err_cal, mock_dev_err_post;
+extern u32  mock_dev_err_clears, mock_busy_stuck, mock_busy_on_sleep;
 extern u8   mock_last_mod[4], mock_tx_mod[4], mock_last_pa[4], mock_last_txp[2];
 extern u8   mock_status_byte, mock_status_force_zero, mock_chip_mode, mock_pkt_type;
 extern u32  mock_mod_writes, mock_pa_writes, mock_txp_writes, mock_status_left;
@@ -95,6 +99,7 @@ extern i32  sx1262_idle_rssi(u32 now_ms);
 extern u32  sx1262_is_receiving(u32 now_ms);
 extern u32  sx1262_cad(void);
 extern u32  sx1262_cad_timeout_ms(const void *cfg);
+extern void sx1262_agc_reset(void);
 #endif
 
 static ALIGN4 u8 g_node[NODE_STRUCT_SIZE];
@@ -953,6 +958,165 @@ int test_main(void) {
         CHECK_EQ(sx1262_is_receiving(3700u), 0u, "sx1262_rx_hdr_dyncr8_expires");
         mock_next_irq = 0u;
         CHECK_EQ(sx1262_init(g_node + NODE_OFF_RADIO), 0u, "sx1262_restore_default_cfg");
+
+        /* 9. [M1] SX1262 150..960 MHz frequency guard rejects invalid freq without resetting RF */
+        {
+            ALIGN4 u8 rp_f[RCFG_STRUCT_SIZE];
+            memcpy(rp_f, g_node + NODE_OFF_RADIO, RCFG_STRUCT_SIZE);
+            u32 rst_m1 = mock_reset_count;
+            u32 cmd_m1 = mock_cmd_count;
+            wr_le32(rp_f + RCFG_OFF_FREQ_HZ, 960000001u);
+            CHECK_EQ(sx1262_init(rp_f), 1u, "sx1262_m1_reject_960_plus_1");
+            wr_le32(rp_f + RCFG_OFF_FREQ_HZ, 2400000000u);
+            CHECK_EQ(sx1262_init(rp_f), 1u, "sx1262_m1_reject_2400mhz");
+            wr_le32(rp_f + RCFG_OFF_FREQ_HZ, 149999999u);
+            CHECK_EQ(sx1262_init(rp_f), 1u, "sx1262_m1_reject_below_150mhz");
+            CHECK_EQ(sx1262_init(0), 1u, "sx1262_m1_reject_null");
+            CHECK_EQ(mock_reset_count, rst_m1, "sx1262_m1_no_reset_on_reject");
+            CHECK_EQ(mock_cmd_count, cmd_m1, "sx1262_m1_no_spi_on_reject");
+            wr_le32(rp_f + RCFG_OFF_FREQ_HZ, 960000000u);
+            CHECK_EQ(sx1262_init(rp_f), 0u, "sx1262_m1_accept_960mhz");
+            wr_le32(rp_f + RCFG_OFF_FREQ_HZ, 150000000u);
+            CHECK_EQ(sx1262_init(rp_f), 0u, "sx1262_m1_accept_150mhz");
+        }
+
+        /* 10. [L2] CalibrateImage: exact Semtech ISM pairs + RadioLib (f-4, f+4) non-ISM formula */
+        {
+            static const struct { u32 freq_hz; u8 c0; u8 c1; } k_img[] = {
+                { 433775000u, 0x6Bu, 0x6Fu }, /* 430-440 ISM */
+                { 480000000u, 0x75u, 0x81u }, /* 470-510 ISM */
+                { 780000000u, 0xC1u, 0xC5u }, /* 779-787 ISM */
+                { 869618000u, 0xD7u, 0xDBu }, /* 863-870 ISM */
+                { 915000000u, 0xE1u, 0xE9u }, /* 902-928 ISM */
+                { 169000000u, 0x29u, 0x2Du }, /* non-ISM 169 MHz */
+                { 450000000u, 0x6Fu, 0x73u }, /* non-ISM 450 MHz */
+                { 880000000u, 0xD9u, 0xDFu }, /* non-ISM 880 MHz */
+                { 950000000u, 0xEBu, 0xEFu }, /* non-ISM 950 MHz */
+                { 960000000u, 0xEDu, 0xF3u }, /* non-ISM 960 MHz */
+            };
+            ALIGN4 u8 rp_img[RCFG_STRUCT_SIZE];
+            memcpy(rp_img, g_node + NODE_OFF_RADIO, RCFG_STRUCT_SIZE);
+            for (u32 i = 0u; i < sizeof(k_img) / sizeof(k_img[0]); i++) {
+                wr_le32(rp_img + RCFG_OFF_FREQ_HZ, k_img[i].freq_hz);
+                CHECK_EQ(sx1262_init(rp_img), 0u, "sx1262_l2_init_ok");
+                CHECK_EQ(mock_img_cal[0], k_img[i].c0, "sx1262_l2_c0");
+                CHECK_EQ(mock_img_cal[1], k_img[i].c1, "sx1262_l2_c1");
+            }
+        }
+
+        /* 11. [L3] Fast path for rx_boosted_gain (flags bit 0) & identical params (same tx_power) */
+        {
+            ALIGN4 u8 rp_fp[RCFG_STRUCT_SIZE];
+            memcpy(rp_fp, g_node + NODE_OFF_RADIO, RCFG_STRUCT_SIZE);
+            rp_fp[RCFG_OFF_FLAGS] = 0x03u; /* rx_boost=1, tcxo=1 */
+            CHECK_EQ(sx1262_init(rp_fp), 0u, "sx1262_l3_base_init");
+            CHECK_EQ(mock_reg_rxgain, 0x96u, "sx1262_l3_base_rxg96");
+
+            u32 rst_fp = mock_reset_count;
+            u32 txp_fp = mock_txp_writes;
+            u32 rx_fp  = mock_set_rx_count;
+            /* Identical params while in RX: pure no-op (no reset, no PA write, no SetRx) */
+            CHECK_EQ(sx1262_init(rp_fp), 0u, "sx1262_l3_same_noop");
+            CHECK_EQ(mock_reset_count, rst_fp, "sx1262_l3_same_no_reset");
+            CHECK_EQ(mock_txp_writes, txp_fp, "sx1262_l3_same_no_txp");
+            CHECK_EQ(mock_set_rx_count, rx_fp, "sx1262_l3_same_no_setrx");
+
+            /* Identical params while in STDBY: re-arms RX without hard reset */
+            mock_chip_mode = 2u;
+            CHECK_EQ(sx1262_init(rp_fp), 0u, "sx1262_l3_stdby_rearm");
+            CHECK_EQ(mock_reset_count, rst_fp, "sx1262_l3_stdby_no_reset");
+            CHECK_EQ(mock_set_rx_count, rx_fp + 1u, "sx1262_l3_stdby_setrx");
+
+            /* Toggle rx_boosted_gain (flags bit 0) 1 -> 0 -> 1 in-place without reset or PA write */
+            rp_fp[RCFG_OFF_FLAGS] = 0x02u;
+            CHECK_EQ(sx1262_init(rp_fp), 0u, "sx1262_l3_rxg_off_ok");
+            CHECK_EQ(mock_reset_count, rst_fp, "sx1262_l3_rxg_off_no_reset");
+            CHECK_EQ(mock_txp_writes, txp_fp, "sx1262_l3_rxg_off_no_txp");
+            CHECK_EQ(mock_reg_rxgain, 0x94u, "sx1262_l3_rxg_off_0x94");
+            rp_fp[RCFG_OFF_FLAGS] = 0x03u;
+            CHECK_EQ(sx1262_init(rp_fp), 0u, "sx1262_l3_rxg_on_ok");
+            CHECK_EQ(mock_reset_count, rst_fp, "sx1262_l3_rxg_on_no_reset");
+            CHECK_EQ(mock_reg_rxgain, 0x96u, "sx1262_l3_rxg_on_0x96");
+
+            /* Non-bit0 flag change (e.g. DIO2 bit 4) must still run full reset */
+            rp_fp[RCFG_OFF_FLAGS] = 0x13u;
+            CHECK_EQ(sx1262_init(rp_fp), 0u, "sx1262_l3_dio2_full_init");
+            CHECK(mock_reset_count > rst_fp, "sx1262_l3_dio2_did_reset");
+        }
+
+        /* 12. [M4] SPI cmd status checks, post-cal GetDeviceErrors, TCXO fallback & AGC self-heal */
+        {
+            ALIGN4 u8 rp_m4[RCFG_STRUCT_SIZE];
+            memcpy(rp_m4, g_node + NODE_OFF_RADIO, RCFG_STRUCT_SIZE);
+            rp_m4[RCFG_OFF_FLAGS] = 0x03u; /* rx_boost=1, tcxo=1 */
+
+            /* 12a. sx_cmd / sx_cmd_read / sx_write_reg catch CMD_TIMEOUT(3)/INVALID(4)/FAILED(5) */
+            mock_hal_reset_state();
+            mock_cmd_status_op  = SX1262_CMD_SET_RF_FREQUENCY;
+            mock_cmd_status_val = 0x26u; /* STDBY_RC | CMD_TIMEOUT(3) */
+            CHECK_EQ(sx1262_init(rp_m4), 2u, "sx1262_m4_cmd_timeout_fails");
+            mock_cmd_status_val = 0x28u; /* STDBY_RC | CMD_INVALID(4) */
+            CHECK_EQ(sx1262_init(rp_m4), 2u, "sx1262_m4_cmd_invalid_fails");
+            mock_cmd_status_val = 0x2Au; /* STDBY_RC | CMD_FAILED(5) */
+            CHECK_EQ(sx1262_init(rp_m4), 2u, "sx1262_m4_cmd_failed_fails");
+            /* Valid status codes (CMD_DATA_AVAIL=2 -> 0x24, CMD_TX_DONE=6 -> 0x2C) succeed */
+            mock_cmd_status_val = 0x24u;
+            CHECK_EQ(sx1262_init(rp_m4), 0u, "sx1262_m4_cmd_data_avail_ok");
+            mock_hal_reset_state();
+            mock_cmd_status_op  = SX1262_CMD_SET_RF_FREQUENCY;
+            mock_cmd_status_val = 0x2Cu;
+            CHECK_EQ(sx1262_init(rp_m4), 0u, "sx1262_m4_cmd_tx_done_ok");
+            /* sx_cmd_read & sx_write_reg propagate cmd_err */
+            mock_hal_reset_state();
+            mock_cmd_status_op  = SX1262_CMD_READ_REGISTER;
+            mock_cmd_status_val = 0x2Au;
+            CHECK_EQ(sx1262_init(rp_m4), 2u, "sx1262_m4_read_reg_err_fails");
+            mock_cmd_status_op  = SX1262_CMD_WRITE_REGISTER;
+            CHECK_EQ(sx1262_init(rp_m4), 2u, "sx1262_m4_write_reg_err_fails");
+
+            /* 12b. TCXO XOSC_START_ERR -> XTAL fallback intact even with CMD_FAILED on GetDeviceErrors */
+            mock_hal_reset_state();
+            mock_dev_err_cal    = (1u << 5); /* XOSC_START_ERR */
+            mock_cmd_status_op  = SX1262_CMD_GET_DEVICE_ERRORS;
+            mock_cmd_status_val = 0x2Au; /* CMD_FAILED from failed Calibrate must not abort fallback */
+            CHECK_EQ(sx1262_init(rp_m4), 0u, "sx1262_m4_tcxo_fallback_ok");
+            CHECK(mock_reset_count >= 4u, "sx1262_m4_tcxo_retried_reset");
+            CHECK_EQ(mock_tcxo_seen, 0u, "sx1262_m4_tcxo_disabled_on_retry");
+
+            /* 12c. Post-calibration IMG_CALIB_ERR & PLL_LOCK_ERR clear errors & fail init */
+            mock_hal_reset_state();
+            mock_dev_err_post = (1u << 4); /* IMG_CALIB_ERR */
+            CHECK_EQ(sx1262_init(rp_m4), 2u, "sx1262_m4_img_calib_err_fails");
+            CHECK(mock_dev_err_clears >= 2u, "sx1262_m4_img_calib_cleared");
+            mock_hal_reset_state();
+            mock_dev_err_post = (1u << 6); /* PLL_LOCK_ERR */
+            CHECK_EQ(sx1262_init(rp_m4), 2u, "sx1262_m4_pll_lock_err_fails");
+            CHECK(mock_dev_err_clears >= 2u, "sx1262_m4_pll_lock_cleared");
+            /* Non-fatal error (e.g. RC64K bit 0) is cleared and init succeeds */
+            mock_hal_reset_state();
+            mock_dev_err_post = (1u << 0);
+            CHECK_EQ(sx1262_init(rp_m4), 0u, "sx1262_m4_benign_err_cleared_ok");
+            CHECK(mock_dev_err_clears >= 2u, "sx1262_m4_benign_err_cleared");
+
+            /* 12d. sx1262_agc_reset() BUSY failure clears sx_initialized & poll_rx self-heals */
+            mock_hal_reset_state();
+            CHECK_EQ(sx1262_init(rp_m4), 0u, "sx1262_m4_agc_init");
+            u32 rst_agc = mock_reset_count;
+            mock_busy_on_sleep = 1u;
+            sx1262_agc_reset();
+            mock_busy_on_sleep = 0u;
+            /* sx_initialized == 0 -> is_receiving returns 0 without touching SPI */
+            u32 cmd_agc = mock_cmd_count;
+            CHECK_EQ(sx1262_is_receiving(100u), 0u, "sx1262_m4_agc_cleared_inited");
+            CHECK_EQ(mock_cmd_count, cmd_agc, "sx1262_m4_agc_no_spi_while_uninited");
+            /* Next sx1262_poll_rx() performs full hardware reset (clearing BUSY) & self-heals */
+            CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), 0, "sx1262_m4_agc_poll_heals");
+            CHECK(mock_reset_count > rst_agc, "sx1262_m4_agc_poll_did_reset");
+            CHECK_EQ(mock_chip_mode, 5u, "sx1262_m4_agc_poll_back_in_rx");
+        }
+
+        mock_hal_reset_state();
+        CHECK_EQ(sx1262_init(g_node + NODE_OFF_RADIO), 0u, "sx1262_restore_default_cfg_end");
     }
     t_pass("radio_sx1262_mock_init_tx_rx_cad");
 #endif

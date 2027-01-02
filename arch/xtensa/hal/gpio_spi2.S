@@ -61,7 +61,7 @@ g_fem_kind:     .space 4        /* 0 = GC1109 (V4.2), 1 = KCT8103L (V4.3) */
     .data
     .align 4
     .global g_fem_lna_en
-g_fem_lna_en:   .word 0         /* KCT8103L RX LNA default OFF (bypass; matches meshcore_rust & meshcore-dev) */
+g_fem_lna_en:   .word 1         /* KCT8103L RX LNA default ON (matches upstream meshcore-dev; ignored on V4.2 GC1109) */
 
     .text
 

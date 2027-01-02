@@ -11,6 +11,9 @@ extern u32  hal_radio_irq(void)      __attribute__((weak));
 
 #define SX1262_CMD_GET_PACKET_TYPE 0x11u
 #define SX1262_REG_TX_MODULATION   0x0889u
+#define SX1262_DEV_ERR_IMG_CALIB   (1u << 4)
+#define SX1262_DEV_ERR_XOSC_START  (1u << 5)
+#define SX1262_DEV_ERR_PLL_LOCK    (1u << 6)
 
 #define SX1262_IRQ_DETECT_BITS (SX1262_IRQ_PREAMBLE_DETECTED | 0x0008u | \
                                 SX1262_IRQ_HEADER_VALID | SX1262_IRQ_HEADER_ERR)
@@ -67,6 +70,7 @@ static u32         sx_activity_at_ms = 0u;
 static u8          sx_activity_valid = 0u;
 static u8          sx_header_seen    = 0u;
 static u8          sx_initialized    = 0u;
+static u8          sx_needs_reinit   = 0u;
 static u8          sx_tx_buf[272] __attribute__((aligned(4)));
 static u8          sx_rx_buf[272] __attribute__((aligned(4)));
 
@@ -121,12 +125,25 @@ static u32 sx_wait_busy(void) {
     return 1u;
 }
 
+static inline u8 sx_status_chip_mode(u8 st) {
+    return (u8)((st >> 4) & 0x07u);
+}
+
+static inline u8 sx_status_cmd_err(u8 st) {
+    u8 cs = (u8)((st >> 1) & 0x07u);
+    return (cs >= 3u && cs <= 5u) ? 1u : 0u; /* 3=TIMEOUT, 4=INVALID, 5=FAILED */
+}
+
 static u32 sx_cmd(u8 op, const u8 *args, u32 n) {
     if (sx_wait_busy() != 0u) return 2u;
     sx_tx_buf[0] = op;
     if (n > 0u && args) memcpy(sx_tx_buf + 1u, args, n);
     hal_spi_xfer(sx_tx_buf, sx_rx_buf, n + 1u);
     sx_mem_barrier();
+    if (n > 0u && op != SX1262_CMD_CLEAR_DEVICE_ERRORS &&
+        sx_status_cmd_err(sx_rx_buf[1])) {
+        return 2u;
+    }
     return 0u;
 }
 
@@ -138,6 +155,9 @@ static u32 sx_cmd_read(u8 op, const u8 *args, u32 n_args, u8 *out, u32 n_out) {
     memset(sx_tx_buf + 1u + n_args, 0, 1u + n_out);
     hal_spi_xfer(sx_tx_buf, sx_rx_buf, total);
     sx_mem_barrier();
+    if (op != SX1262_CMD_GET_DEVICE_ERRORS && sx_status_cmd_err(sx_rx_buf[1])) {
+        return 2u;
+    }
     if (n_out > 0u && out) memcpy(out, sx_rx_buf + 2u + n_args, n_out);
     return 0u;
 }
@@ -150,6 +170,7 @@ static u32 sx_write_reg(u16 addr, const u8 *data, u32 len) {
     if (len > 0u && data) memcpy(sx_tx_buf + 3u, data, len);
     hal_spi_xfer(sx_tx_buf, sx_rx_buf, len + 3u);
     sx_mem_barrier();
+    if (sx_status_cmd_err(sx_rx_buf[1])) return 2u;
     return 0u;
 }
 
@@ -197,15 +218,6 @@ static u32 sx_set_irq(u16 irq_mask, u16 dio1_mask) {
 static u32 sx_clear_irq(u16 mask) {
     u8 p[2] = { (u8)(mask >> 8), (u8)(mask & 0xFFu) };
     return sx_cmd(SX1262_CMD_CLEAR_IRQ_STATUS, p, 2u);
-}
-
-static inline u8 sx_status_chip_mode(u8 st) {
-    return (u8)((st >> 4) & 0x07u);
-}
-
-static inline u8 sx_status_cmd_err(u8 st) {
-    u8 cs = (u8)((st >> 1) & 0x07u);
-    return (cs >= 3u && cs <= 5u) ? 1u : 0u; /* 3=TIMEOUT, 4=PROCESS_ERR, 5=EXEC_FAIL */
 }
 
 static u32 sx_get_status(u8 *out_st) {
@@ -273,11 +285,27 @@ static u32 sx_fix_sensitivity(void) {
 
 static u32 sx_calibrate_image(u32 f) {
     u8 img[2];
-    if      (f > 900000000u) { img[0] = 0xE1u; img[1] = 0xE9u; }
-    else if (f > 850000000u) { img[0] = 0xD7u; img[1] = 0xDBu; }
-    else if (f > 770000000u) { img[0] = 0xC1u; img[1] = 0xC5u; }
-    else if (f > 460000000u) { img[0] = 0x75u; img[1] = 0x81u; }
-    else                     { img[0] = 0x6Bu; img[1] = 0x6Fu; }
+    if      (f >= 902000000u && f <= 928000000u) { img[0] = 0xE1u; img[1] = 0xE9u; }
+    else if (f >= 863000000u && f <= 870000000u) { img[0] = 0xD7u; img[1] = 0xDBu; }
+    else if (f >= 779000000u && f <= 787000000u) { img[0] = 0xC1u; img[1] = 0xC5u; }
+    else if (f >= 470000000u && f <= 510000000u) { img[0] = 0x75u; img[1] = 0x81u; }
+    else if (f >= 430000000u && f <= 440000000u) { img[0] = 0x6Bu; img[1] = 0x6Fu; }
+    else {
+        /* RadioLib SX126x::calibrateImageRejection(f - 4 MHz, f + 4 MHz):
+         * floor(((f - 4 MHz) - 1 MHz) / 4 MHz) aligned down to odd,
+         * ceil(((f + 4 MHz) + 1 MHz) / 4 MHz) aligned up to odd. */
+        u32 f_min = (f > 5000000u) ? (f - 5000000u) : 0u;
+        u32 f_max = f + 5000000u;
+        u32 c0 = mc_udiv32(f_min, 4000000u);
+        u32 c1 = mc_udiv32(f_max + 3999999u, 4000000u);
+        if ((c0 & 1u) == 0u && c0 > 1u) c0 -= 1u;
+        if ((c1 & 1u) == 0u) c1 += 1u;
+        if (c0 < 1u) c0 = 1u;
+        if (c1 > 0xFFu) c1 = 0xFFu;
+        if (c1 < c0) c1 = c0;
+        img[0] = (u8)c0;
+        img[1] = (u8)c1;
+    }
     if (sx_cmd(SX1262_CMD_CALIBRATE_IMAGE, img, 2u) != 0u) return 2u;
     return sx_wait_busy() ? 2u : 0u;
 }
@@ -326,8 +354,14 @@ static __attribute__((noinline)) u32 sx_set_rx_verified(void) {
 }
 
 u32 sx1262_init(const RadioParams *cfg) {
+    if (!cfg) return 1u;
+
     RadioParams want;
     memcpy(&want, cfg, sizeof(want));
+    /* SX1262 RF PLL supports 150..960 MHz only (M1 guard). */
+    if (want.freq_hz < 150000000u || want.freq_hz > 960000000u) {
+        return 1u;
+    }
     if (want.sync_word_hi == 0u && want.sync_word_lo == 0u) {
         want.sync_word_hi = 0x14u;
         want.sync_word_lo = 0x24u;
@@ -337,25 +371,45 @@ u32 sx1262_init(const RadioParams *cfg) {
     }
     want.bw_hz = sx_select_bw(want.bw_hz, 0);
 
-    /* Fast path: when already initialized and ONLY tx_power changed, update PA/TX
-     * parameters in-place without resetting SX1262, TCXO, or RF calibration.
-     * Any SPI/status anomaly falls through to a full hardware reset + init. */
+    /* Fast path (L3): when already initialized and only tx_power and/or
+     * rx_boosted_gain (flags bit 0) changed — or all params are identical —
+     * update in-place without 22 ms hard reset + recalibration.
+     * Any SPI/packet-type/sync-word/status anomaly falls through to full init. */
     RadioParams prev = sx_cfg;
     prev.tx_power = want.tx_power;
-    if (sx_initialized != 0u && want.tx_power != sx_cfg.tx_power &&
+    prev.flags    = (u8)((prev.flags & (u8)~0x01u) | (want.flags & 0x01u));
+    if (sx_initialized != 0u && sx_needs_reinit == 0u &&
         memcmp(&want, &prev, sizeof(want)) == 0) {
+        u8 ptype = 0u;
+        u8 tx_chg  = (want.tx_power != sx_cfg.tx_power) ? 1u : 0u;
+        u8 rxg_chg = ((want.flags ^ sx_cfg.flags) & 0x01u) ? 1u : 0u;
+        if (!tx_chg && !rxg_chg) {
+            u8 st = 0u;
+            if (sx_get_status(&st) == 0u && st != 0x00u && st != 0xFFu &&
+                !sx_status_cmd_err(st) && sx_status_chip_mode(st) == 5u &&
+                sx_cmd_read(SX1262_CMD_GET_PACKET_TYPE, 0, 0u, &ptype, 1u) == 0u &&
+                ptype == 0x01u) {
+                return 0u;
+            }
+        }
         u8 sw_chk[2] = { 0u, 0u };
+        u8 saved_flags = sx_cfg.flags;
+        sx_cfg.flags = want.flags;
         if (sx_set_standby() == 0u &&
+            sx_cmd_read(SX1262_CMD_GET_PACKET_TYPE, 0, 0u, &ptype, 1u) == 0u &&
+            ptype == 0x01u &&
             sx_read_reg(SX1262_REG_SYNC_WORD, sw_chk, 2u) == 0u &&
             sw_chk[0] == want.sync_word_hi && sw_chk[1] == want.sync_word_lo &&
-            sx_apply_tx_power(want.tx_power) == 0u &&
+            (!tx_chg || sx_apply_tx_power(want.tx_power) == 0u) &&
             sx_set_rx_verified() == 0u) {
             sx_cfg.tx_power = want.tx_power;
             return 0u;
         }
+        sx_cfg.flags = saved_flags;
     }
 
-    sx_initialized = 0u;
+    sx_initialized  = 0u;
+    sx_needs_reinit = 0u;
     memcpy(&sx_cfg, &want, sizeof(sx_cfg));
 
     u32 use_tcxo = (sx_cfg.flags >> 1) & 1u;
@@ -391,7 +445,7 @@ u32 sx1262_init(const RadioParams *cfg) {
         u8 derr[2] = { 0u, 0u };
         if (sx_cmd_read(SX1262_CMD_GET_DEVICE_ERRORS, 0, 0u, derr, 2u) != 0u) return 2u;
         u16 errs = (u16)(((u16)derr[0] << 8) | derr[1]);
-        if ((errs & (1u << 5)) && use_tcxo) {
+        if ((errs & SX1262_DEV_ERR_XOSC_START) && use_tcxo) {
             use_tcxo = 0u; /* Retry without TCXO on XOSC_START_ERR */
             continue;
         }
@@ -415,6 +469,19 @@ u32 sx1262_init(const RadioParams *cfg) {
     u8 frf_b[4];
     mc_wr_be32(frf_b, frf);
     if (sx_cmd(SX1262_CMD_SET_RF_FREQUENCY, frf_b, 4u) != 0u) return 2u;
+
+    /* Verify post-calibration device errors after Calibrate + CalibrateImage +
+     * SetRfFrequency (M4): clear any latched error flags and fail cleanly on
+     * IMG_CALIB_ERR (bit 4) or PLL_LOCK_ERR (bit 6). */
+    u8 post_derr[2] = { 0u, 0u };
+    if (sx_cmd_read(SX1262_CMD_GET_DEVICE_ERRORS, 0, 0u, post_derr, 2u) != 0u) return 2u;
+    u16 post_errs = (u16)(((u16)post_derr[0] << 8) | post_derr[1]);
+    if (post_errs != 0u) {
+        (void)sx_cmd(SX1262_CMD_CLEAR_DEVICE_ERRORS, z2, 2u);
+        if (post_errs & (SX1262_DEV_ERR_IMG_CALIB | SX1262_DEV_ERR_PLL_LOCK)) {
+            return 2u;
+        }
+    }
 
     /* SET_MODULATION_PARAMS using effective Semtech BW (#27) + Errata 15.1 (0x0889) */
     sx_update_rx_timeouts(sx_cfg.bw_hz);
@@ -478,6 +545,7 @@ static u32 sx_tx_common(const u8 *buf, u32 len, u8 cr) {
     memcpy(sx_tx_buf + 2u, buf, len);
     hal_spi_xfer(sx_tx_buf, sx_rx_buf, len + 2u);
     sx_mem_barrier();
+    if (sx_status_cmd_err(sx_rx_buf[1])) return 2u;
 
     if (sx_set_irq(SX1262_IRQ_TX_DONE | SX1262_IRQ_TIMEOUT,
                    SX1262_IRQ_TX_DONE | SX1262_IRQ_TIMEOUT) != 0u ||
@@ -598,6 +666,14 @@ u32 sx1262_tx_cr(const u8 *buf, u32 len, u8 cr) {
 }
 
 i32 sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
+    if (sx_needs_reinit != 0u) {
+        sx_needs_reinit = 0u;
+        sx_initialized  = 0u;
+        RadioParams saved = sx_cfg;
+        (void)sx1262_init(&saved);
+        if (sx_initialized == 0u) return -3;
+    }
+
     u16 irq = 0u;
     u8  st  = 0u;
     if (sx_get_irq_ex(&irq, &st) != 0u) return -3;
@@ -607,6 +683,7 @@ i32 sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
      * RX_DONE | CRC_ERR. Attempt one full re-init if currently initialized. */
     if (st == 0x00u || st == 0xFFu) {
         if (sx_initialized != 0u) {
+            sx_initialized = 0u;
             RadioParams saved = sx_cfg;
             (void)sx1262_init(&saved);
         }
@@ -639,6 +716,7 @@ i32 sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
             u8 ptype = 0xFFu;
             if (sx_cmd_read(SX1262_CMD_GET_PACKET_TYPE, 0, 0u, &ptype, 1u) != 0u ||
                 ptype != 0x01u) {
+                sx_initialized = 0u;
                 RadioParams saved = sx_cfg;
                 (void)sx1262_init(&saved);
             } else {
@@ -827,9 +905,9 @@ void sx1262_agc_reset(void) {
     u32 (*ms_fn)(void) = (u32 (*)(void))mc_weak_ptr(hal_millis);
     if (sx1262_is_receiving(ms_fn ? ms_fn() : 0u) != 0u) return;
 
-    if (sx_set_standby() != 0u) return;
+    if (sx_set_standby() != 0u) goto agc_fail;
     u8 warm = 0x04u; /* warm-start sleep: configuration retained, analog front end powered down */
-    if (sx_cmd(SX1262_CMD_SET_SLEEP, &warm, 1u) != 0u) return;
+    if (sx_cmd(SX1262_CMD_SET_SLEEP, &warm, 1u) != 0u) goto agc_fail;
     hal_delay_ms(2u);
 
     /* NSS low pulse via GetStatus (0xC0) wakes SX1262 from warm sleep */
@@ -837,27 +915,34 @@ void sx1262_agc_reset(void) {
     sx_tx_buf[1] = 0x00u;
     hal_spi_xfer(sx_tx_buf, sx_rx_buf, 2u);
     sx_mem_barrier();
-    if (sx_wait_busy() != 0u) return;
+    if (sx_wait_busy() != 0u) goto agc_fail;
 
-    (void)sx_set_standby();
+    if (sx_set_standby() != 0u) goto agc_fail;
     u8 cal = 0x7Fu;
-    (void)sx_cmd(SX1262_CMD_CALIBRATE, &cal, 1u);
+    if (sx_cmd(SX1262_CMD_CALIBRATE, &cal, 1u) != 0u) goto agc_fail;
     hal_delay_ms(5u);
-    (void)sx_wait_busy();
-    (void)sx_calibrate_image(sx_cfg.freq_hz);
+    if (sx_wait_busy() != 0u) goto agc_fail;
+    if (sx_calibrate_image(sx_cfg.freq_hz) != 0u) goto agc_fail;
     u8 dio2_sw = (sx_cfg.flags & 0x10u) ? 0x00u : 0x01u;
-    (void)sx_cmd(SX1262_CMD_SET_DIO2_RF_SWITCH, &dio2_sw, 1u);
+    if (sx_cmd(SX1262_CMD_SET_DIO2_RF_SWITCH, &dio2_sw, 1u) != 0u) goto agc_fail;
     u8 rxg = (sx_cfg.flags & 0x01u) ? 0x96u : 0x94u;
-    (void)sx_write_reg(SX1262_REG_RX_GAIN, &rxg, 1u);
+    if (sx_write_reg(SX1262_REG_RX_GAIN, &rxg, 1u) != 0u) goto agc_fail;
     if (sx_cfg.flags & 0x04u) {
-        (void)sx_modify_reg(SX1262_REG_HELTEC_V4_PATCH, 0x01u, 0x00u);
+        if (sx_modify_reg(SX1262_REG_HELTEC_V4_PATCH, 0x01u, 0x00u) != 0u) goto agc_fail;
     }
-    (void)sx_fix_sensitivity();
-    (void)sx1262_set_rx();
+    if (sx_fix_sensitivity() != 0u) goto agc_fail;
+    if (sx_set_rx_verified() != 0u) goto agc_fail;
+    return;
+
+agc_fail:
+    /* Clear sx_initialized and arm one-shot self-heal in sx1262_poll_rx() (M4). */
+    sx_initialized  = 0u;
+    sx_needs_reinit = 1u;
 }
 
 u32 sx1262_sleep(void) {
-    sx_initialized = 0u;
+    sx_initialized  = 0u;
+    sx_needs_reinit = 0u;
     (void)sx_set_standby();
     hal_radio_fem_mode(0u);
     (void)sx_clear_irq(SX1262_IRQ_ALL);

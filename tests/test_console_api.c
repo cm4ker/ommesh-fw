@@ -727,8 +727,22 @@ static void test_sec04_radio(void) {
     expect_pfx("rptr: get radio", t_resp, n, "> 869.618,");
     n = rptr_cmd("set radio 869.525,125,9,5");
     expect_eq("rptr: set radio valid", t_resp, n, "OK - reboot to apply");
+    /* [M1] SX1262 boards (promicro/heltec-v4) enforce <= 960 MHz; LR2021 (xiao-c6) allows <= 2500 MHz */
+    n = rptr_cmd("set radio 960.0,125,9,5");
+    expect_eq("rptr: set radio 960.0MHz SX1262 valid", t_resp, n, "OK - reboot to apply");
+    n = rptr_cmd("set radio 960.001,125,9,5");
+    expect_eq("rptr: set radio >960MHz SX1262 rejected", t_resp, n, "Error, invalid radio params");
     n = rptr_cmd("set radio 2400.0,250,7,5");
-    expect_eq("rptr: set radio 2.4GHz valid", t_resp, n, "OK - reboot to apply");
+    expect_eq("rptr: set radio 2.4GHz SX1262 rejected", t_resp, n, "Error, invalid radio params");
+    {
+        u8 saved_bid = t_node_r[NODE_OFF_BOARD_ID];
+        t_node_r[NODE_OFF_BOARD_ID] = BOARD_XIAO_C6;
+        n = rptr_cmd("set radio 2400.0,250,7,5");
+        expect_eq("rptr: set radio 2.4GHz LR2021 valid", t_resp, n, "OK - reboot to apply");
+        n = rptr_cmd("set radio 2500.001,250,7,5");
+        expect_eq("rptr: set radio >2500MHz LR2021 rejected", t_resp, n, "Error, invalid radio params");
+        t_node_r[NODE_OFF_BOARD_ID] = saved_bid;
+    }
     n = rptr_cmd("set radio 50.0,125,9,5");
     expect_eq("rptr: set radio invalid", t_resp, n, "Error, invalid radio params");
     /* restore */
@@ -738,6 +752,8 @@ static void test_sec04_radio(void) {
 
     n = rptr_cmd("tempradio 868.5,125,9,5,5");
     expect_eq("rptr: tempradio valid", t_resp, n, "OK - temp params for 5 mins");
+    n = rptr_cmd("tempradio 961.0,125,9,5,5");
+    expect_eq("rptr: tempradio >960MHz SX1262 rejected", t_resp, n, "Error, invalid params");
     n = rptr_cmd("tempradio 50.0,125,9,5,0");
     expect_eq("rptr: tempradio invalid", t_resp, n, "Error, invalid params");
 
@@ -745,6 +761,16 @@ static void test_sec04_radio(void) {
     expect_eq("rptr: get freq", t_resp, n, "> 869.618");
     n = rptr_cmd("set freq 869.525");
     expect_pfx("rptr: set freq (serial)", t_resp, n, "OK");
+    n = rptr_cmd("set freq 960.001");
+    expect_eq("rptr: set freq >960MHz SX1262 rejected", t_resp, n, "Err - out of range");
+    {
+        u8 saved_bid = t_node_r[NODE_OFF_BOARD_ID];
+        t_node_r[NODE_OFF_BOARD_ID] = BOARD_XIAO_C6;
+        n = rptr_cmd("set freq 2400.0");
+        expect_pfx("rptr: set freq 2.4GHz LR2021 valid", t_resp, n, "OK");
+        t_node_r[NODE_OFF_BOARD_ID] = saved_bid;
+        rptr_cmd("set freq 869.525");
+    }
     n = rptr_cmd_remote(1770004000u, "set freq 869.618");
     expect_rejected("rptr: set freq (remote rejected)", t_resp, n);
 
@@ -3481,7 +3507,16 @@ static void test_sec20_issues_14_24(void) {
         g_rptr_mqtt_brokers = saved_brk;
     }
 
-    /* --- Issues #23 & #24: radio.fem.rxgain live toggle on T096 & Heltec V4.3, rejected on V4.2 --- */
+    /* --- Issues #23 & #24 + [M2]: default fem_rxgain=1, live toggle, Companion custom var --- */
+    mc_cli_prefs_reset();
+    t_node_r[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
+    g_fem_kind = 1u; /* V4.3 KCT8103L */
+    n = rptr_cmd("get radio.fem.rxgain");
+    expect_eq("[M2] V4.3 default radio.fem.rxgain is on (1)", t_resp, n, "> on");
+    t_node_r[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4_R8;
+    n = rptr_cmd("get radio.fem.rxgain");
+    expect_eq("[M2] V4 R8 default radio.fem.rxgain is on (1)", t_resp, n, "> on");
+
     t_node_r[NODE_OFF_BOARD_ID] = BOARD_T096;
     g_fem_lna_en = 1u;
     u32 fc0 = mock_fem_calls;
@@ -3514,6 +3549,91 @@ static void test_sec20_issues_14_24(void) {
     expect_eq("V4 R8 get radio.fem.rxgain on", t_resp, n, "> on");
     g_fem_kind = 1u;
     g_fem_lna_en = 1u;
+
+    /* [M2] Companion custom var fem_rxgain: exposed on V4.3/V4 R8/T096, hidden on V4.2/ProMicro */
+    {
+        u8 saved_cbid = t_node_c[NODE_OFF_BOARD_ID];
+        u8 cv_get[1] = { CMD_GET_CUSTOM_VARS };
+        u8 cv_set[24];
+        u8 cv_out[128];
+        u32 fn;
+        TestPersistRetry r_m2;
+        memset(&r_m2, 0, sizeof(r_m2));
+        memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+        mc_cli_prefs_reset();
+
+        /* ProMicro (no FEM): omitted from GET, rejected on SET */
+        t_node_c[NODE_OFF_BOARD_ID] = BOARD_PROMICRO;
+        fn = t20_comp_cmd(cv_get, 1u, cv_out, sizeof(cv_out));
+        expect_cond("[M2] ProMicro GET_CUSTOM_VARS omits fem_rxgain",
+                    fn > 4u && cv_out[3] == RESP_CODE_CUSTOM_VARS &&
+                    t_strfind((const char *)(cv_out + 4u), fn - 4u, "fem_rxgain") < 0, "pm_no_fem");
+        cv_set[0] = CMD_SET_CUSTOM_VAR; memcpy(cv_set + 1u, "fem_rxgain:0", 12u);
+        fn = t20_comp_cmd(cv_set, 13u, cv_out, sizeof(cv_out));
+        expect_cond("[M2] ProMicro SET_CUSTOM_VAR fem_rxgain rejected",
+                    fn == 5u && cv_out[3] == RESP_CODE_ERR && cv_out[4] == ERR_CODE_UNSUPPORTED_CMD,
+                    "pm_set_rej");
+
+        /* Heltec V4.2 (GC1109, g_fem_kind=0): omitted from GET, rejected on SET */
+        t_node_c[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
+        g_fem_kind = 0u;
+        fn = t20_comp_cmd(cv_get, 1u, cv_out, sizeof(cv_out));
+        expect_cond("[M2] V4.2 GC1109 GET_CUSTOM_VARS omits fem_rxgain",
+                    fn > 4u && cv_out[3] == RESP_CODE_CUSTOM_VARS &&
+                    t_strfind((const char *)(cv_out + 4u), fn - 4u, "fem_rxgain") < 0, "v42_no_fem");
+        fn = t20_comp_cmd(cv_set, 13u, cv_out, sizeof(cv_out));
+        expect_cond("[M2] V4.2 GC1109 SET_CUSTOM_VAR fem_rxgain rejected",
+                    fn == 5u && cv_out[3] == RESP_CODE_ERR && cv_out[4] == ERR_CODE_UNSUPPORTED_CMD,
+                    "v42_set_rej");
+
+        /* Heltec V4.3 (KCT8103L, g_fem_kind=1): default fem_rxgain:1, live toggle + persistence */
+        g_fem_kind = 1u;
+        g_fem_lna_en = 1u;
+        fn = t20_comp_cmd(cv_get, 1u, cv_out, sizeof(cv_out));
+        expect_cond("[M2] V4.3 GET_CUSTOM_VARS exposes default fem_rxgain:1",
+                    fn > 4u && cv_out[3] == RESP_CODE_CUSTOM_VARS &&
+                    t_strfind((const char *)(cv_out + 4u), fn - 4u, ",fem_rxgain:1") >= 0, "v43_def1");
+        u32 fc_m2 = mock_fem_calls;
+        cv_set[0] = CMD_SET_CUSTOM_VAR; memcpy(cv_set + 1u, "fem_rxgain:0", 12u);
+        fn = t20_comp_cmd(cv_set, 13u, cv_out, sizeof(cv_out));
+        expect_cond("[M2] V4.3 SET_CUSTOM_VAR fem_rxgain:0 applies live & marks dirty",
+                    fn == 4u && cv_out[3] == RESP_CODE_OK &&
+                    g_fem_lna_en == 0u && mock_fem_calls == fc_m2 + 1u &&
+                    mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 5000u, &r_m2, NULL) == 1u,
+                    "v43_set0_live_dirty");
+        fn = t20_comp_cmd(cv_get, 1u, cv_out, sizeof(cv_out));
+        expect_cond("[M2] V4.3 GET_CUSTOM_VARS reflects fem_rxgain:0",
+                    fn > 4u && t_strfind((const char *)(cv_out + 4u), fn - 4u, ",fem_rxgain:0") >= 0, "v43_get0");
+        /* Simulate reboot and reload persisted fem_rxgain:0 */
+        mc_cli_prefs_reset();
+        g_fem_lna_en = 1u;
+        expect_cond("[M2] V4.3 reload restores fem_rxgain:0",
+                    mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u &&
+                    g_fem_lna_en == 0u, "v43_reload0");
+        fn = t20_comp_cmd(cv_get, 1u, cv_out, sizeof(cv_out));
+        expect_cond("[M2] V4.3 GET_CUSTOM_VARS persists fem_rxgain:0 across reboot",
+                    fn > 4u && t_strfind((const char *)(cv_out + 4u), fn - 4u, ",fem_rxgain:0") >= 0, "v43_persist0");
+        /* Invalid value rejected with ERR_CODE_ILLEGAL_ARG */
+        cv_set[0] = CMD_SET_CUSTOM_VAR; memcpy(cv_set + 1u, "fem_rxgain:2", 12u);
+        fn = t20_comp_cmd(cv_set, 13u, cv_out, sizeof(cv_out));
+        expect_cond("[M2] V4.3 SET_CUSTOM_VAR invalid value rejected",
+                    fn == 5u && cv_out[3] == RESP_CODE_ERR && cv_out[4] == ERR_CODE_ILLEGAL_ARG,
+                    "v43_bad_val");
+        /* V4 R8 always exposes fem_rxgain even if g_fem_kind==0 */
+        t_node_c[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4_R8;
+        g_fem_kind = 0u;
+        cv_set[0] = CMD_SET_CUSTOM_VAR; memcpy(cv_set + 1u, "fem_rxgain:1", 12u);
+        fn = t20_comp_cmd(cv_set, 13u, cv_out, sizeof(cv_out));
+        expect_cond("[M2] V4 R8 SET_CUSTOM_VAR fem_rxgain:1 OK",
+                    fn == 4u && cv_out[3] == RESP_CODE_OK && g_fem_lna_en == 1u, "r8_set1");
+        fn = t20_comp_cmd(cv_get, 1u, cv_out, sizeof(cv_out));
+        expect_cond("[M2] V4 R8 GET_CUSTOM_VARS exposes fem_rxgain:1",
+                    fn > 4u && t_strfind((const char *)(cv_out + 4u), fn - 4u, ",fem_rxgain:1") >= 0, "r8_get1");
+
+        t_node_c[NODE_OFF_BOARD_ID] = saved_cbid;
+        g_fem_kind = 1u;
+        g_fem_lna_en = 1u;
+    }
 
     sec_end();
 }
@@ -4759,6 +4879,43 @@ static void test_sec26_binary_radio_persistence(void) {
                 rd_le32(radio + RCFG_OFF_FREQ_HZ) == 869618000u &&
                 mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 900u, &retry, NULL) == 0u,
                 "radio_reject_clean");
+    /* [M1] Binary CMD_SET_RADIO_PARAMS rejects >960 MHz on SX1262 without dirtying, allows 2.4 GHz on LR2021 */
+    {
+        u8 saved_cbid = t_node_c[NODE_OFF_BOARD_ID];
+        t_node_c[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
+        wr_le32(data + 1u, 960001u);
+        wr_le32(data + 5u, 62500u);
+        data[9] = 8u; data[10] = 5u;
+        u32 rn = t20_comp_cmd(data, sizeof(data), resp, sizeof(resp));
+        expect_cond("[M1] binary SET_RADIO_PARAMS rejects 960.001 MHz on SX1262",
+                    rn == 5u && resp[3] == RESP_CODE_ERR && resp[4] == ERR_CODE_ILLEGAL_ARG &&
+                    rd_le32(radio + RCFG_OFF_FREQ_HZ) == 869618000u &&
+                    mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 910u, &retry, NULL) == 0u,
+                    "m1_bin_sx1262_rej");
+        t_node_c[NODE_OFF_BOARD_ID] = BOARD_XIAO_C6;
+        wr_le32(data + 1u, 2400000u);
+        wr_le32(data + 5u, 250000u);
+        rn = t20_comp_cmd(data, sizeof(data), resp, sizeof(resp));
+        expect_cond("[M1] binary SET_RADIO_PARAMS accepts 2400 MHz on LR2021",
+                    rn == 4u && resp[3] == RESP_CODE_OK &&
+                    rd_le32(radio + RCFG_OFF_FREQ_HZ) == 2400000000u, "m1_bin_lr2021_ok");
+        wr_le32(data + 1u, 2500001u);
+        rn = t20_comp_cmd(data, sizeof(data), resp, sizeof(resp));
+        expect_cond("[M1] binary SET_RADIO_PARAMS rejects >2500 MHz on LR2021",
+                    rn == 5u && resp[3] == RESP_CODE_ERR && resp[4] == ERR_CODE_ILLEGAL_ARG &&
+                    rd_le32(radio + RCFG_OFF_FREQ_HZ) == 2400000000u, "m1_bin_lr2021_rej");
+        /* Restore for remaining test_sec26 assertions */
+        t_node_c[NODE_OFF_BOARD_ID] = saved_cbid;
+        mc_cli_prefs_reset();
+        wr_le32(radio + RCFG_OFF_FREQ_HZ, 869618000u);
+        wr_le32(radio + RCFG_OFF_BW_HZ, 62500u);
+        radio[RCFG_OFF_SF] = 8u;
+        radio[RCFG_OFF_CR] = 5u;
+        radio[RCFG_OFF_TX_POWER] = 10u;
+        wr_le32(data + 1u, 868731u);
+        wr_le32(data + 5u, 62500u);
+        data[10] = 7u;
+    }
     data[9] = 7u;
     u32 n = t20_comp_cmd(data, sizeof(data), resp, sizeof(resp));
     expect_cond("radio: SET_RADIO_PARAMS ACKs and leaves TX unchanged",

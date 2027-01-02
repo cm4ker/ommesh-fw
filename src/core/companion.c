@@ -13,6 +13,40 @@ extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 
 extern void hal_ble_diag(u32 out4[4]) __attribute__((weak));
 extern u32  app_ble_format_status(u8 *out, u32 cap) __attribute__((weak));
 extern i32  hal_read_temp_dC(void) __attribute__((weak));
+extern u32  g_fem_lna_en __attribute__((weak));
+extern void hal_radio_fem_mode(u32 mode) __attribute__((weak));
+
+static u32 comp_radio_max_freq_khz(const NodeState *node) {
+    const McBoardDesc *bd = mc_board_desc();
+    if (bd && (!node || node->board_id == 0u || node->board_id == bd->board_id)) {
+        return (bd->radio_chip == RADIO_CHIP_LR2021) ? 2500000u : 960000u;
+    }
+    if (node && node->board_id != 0u) {
+        return (node->board_id == BOARD_XIAO_C6) ? 2500000u : 960000u;
+    }
+#if defined(ARCH_RV32)
+    return 2500000u;
+#else
+    return 960000u;
+#endif
+}
+
+static bool comp_board_has_fem_rxgain(const NodeState *node) {
+    if (!node) return false;
+    const McBoardDesc *bd = mc_board_desc();
+    if (bd && (node->board_id == 0u || node->board_id == bd->board_id)) {
+        if ((bd->hw_caps & HW_CAP_FEM_LNA) == 0u) return false;
+        if (bd->board_id == BOARD_T096 || bd->board_id == BOARD_HELTEC_V4_R8) return true;
+        u32 *fk = (u32 *)mc_weak_ptr((void *)&g_fem_kind);
+        return fk ? (*fk != 0u) : true;
+    }
+    if (node->board_id == BOARD_T096 || node->board_id == BOARD_HELTEC_V4_R8) return true;
+    if (node->board_id == BOARD_HELTEC_V4) {
+        u32 *fk = (u32 *)mc_weak_ptr((void *)&g_fem_kind);
+        return fk ? (*fk != 0u) : true;
+    }
+    return false;
+}
 
 static u32 comp_call_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 cap) {
     u32 (*wcli)(const u8 *, u32, u32, u8 *, u32) =
@@ -841,9 +875,10 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         u8  sf   = in[9];
         u8  cr   = in[10];
         u32 eff_bw = 0u;
-        if (fkhz < 150000u || fkhz > 2500000u || (eff_bw = mc_radio_match_bw_hz(bw)) == 0u ||
+        if (fkhz < 150000u || fkhz > comp_radio_max_freq_khz(node) ||
+            (eff_bw = mc_radio_match_bw_hz(bw)) == 0u ||
             sf < 5u || sf > 12u || cr < 5u || cr > 8u) {
-            return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+            return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
         }
         u32 freq_hz = fkhz * 1000u;
         if (node->radio.freq_hz != freq_hz || node->radio.bw_hz != eff_bw ||
@@ -1107,6 +1142,11 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (tm == TIME_MODE_OFF) put_cstr(&w, "off");
         else if (tm == TIME_MODE_AUTO) put_cstr(&w, "auto");
         else put_cstr(&w, "listen");
+        if (comp_board_has_fem_rxgain(node)) {
+            mc_cli_prefs_ensure_init();
+            put_cstr(&w, ",fem_rxgain:");
+            cmp_put8(&w, (u8)('0' + (g_cli_prefs.fem_rxgain ? 1u : 0u)));
+        }
         return wrap_frame(out_frame, w.pos);
     }
 
@@ -1213,6 +1253,26 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
                 mc_cli_prefs_ensure_init();
                 ts_set(tm);
                 g_cli_prefs.prefs_dirty = 1u;
+            }
+            return finish_ok(out_frame, &w);
+        }
+        if (mc_str_eq(k, colon, "fem_rxgain")) {
+            if (!comp_board_has_fem_rxgain(node)) {
+                return finish_err(out_frame, &w, ERR_CODE_UNSUPPORTED_CMD);
+            }
+            u8 en;
+            if (mc_str_eq(v, vn, "1") || mc_str_eq(v, vn, "on")) en = 1u;
+            else if (mc_str_eq(v, vn, "0") || mc_str_eq(v, vn, "off")) en = 0u;
+            else return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+            mc_cli_prefs_ensure_init();
+            u32 *lna = (u32 *)mc_weak_ptr((void *)&g_fem_lna_en);
+            u32 cur_lna = lna ? (*lna ? 1u : 0u) : (u32)g_cli_prefs.fem_rxgain;
+            if (g_cli_prefs.fem_rxgain != en || cur_lna != en) {
+                g_cli_prefs.fem_rxgain  = en;
+                g_cli_prefs.prefs_dirty = 1u;
+                if (lna) *lna = (u32)en;
+                void (*fem_fn)(u32) = (void (*)(u32))mc_weak_ptr((void *)hal_radio_fem_mode);
+                if (fem_fn) fem_fn(1u);
             }
             return finish_ok(out_frame, &w);
         }

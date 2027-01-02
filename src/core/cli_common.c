@@ -25,16 +25,31 @@ const char *mc_cli_board_name(u8 board_id, const char *fallback) {
     return fallback;
 }
 
+static u32 radio_max_freq_hz(const NodeState *node) {
+    const McBoardDesc *bd = mc_board_desc();
+    if (bd && (!node || node->board_id == 0u || node->board_id == bd->board_id)) {
+        return (bd->radio_chip == RADIO_CHIP_LR2021) ? 2500000000u : 960000000u;
+    }
+    if (node && node->board_id != 0u) {
+        return (node->board_id == BOARD_XIAO_C6) ? 2500000000u : 960000000u;
+    }
+#if defined(ARCH_RV32)
+    return 2500000000u;
+#else
+    return 960000000u;
+#endif
+}
+
 static bool board_has_fem_rxgain(const NodeState *node) {
     if (!node) return false;
     const McBoardDesc *bd = mc_board_desc();
     if (bd && (node->board_id == 0u || node->board_id == bd->board_id)) {
         if ((bd->hw_caps & HW_CAP_FEM_LNA) == 0u) return false;
-        if (bd->board_id == BOARD_HELTEC_V4_R8) return true; /* KCT8103L always present */
+        if (bd->board_id == BOARD_T096 || bd->board_id == BOARD_HELTEC_V4_R8) return true;
         u32 *fk = (u32 *)mc_weak_ptr((void *)&g_fem_kind);
         /* On Xtensa V4 hardware, g_fem_kind is 0 for GC1109 (V4.0/V4.2, no LNA bypass)
-         * and 1 for KCT8103L (V4.3, controllable RX LNA). When absent (ARM T096 or
-         * non-HAL unit tests), treat FEM_LNA board as supporting FEM RX gain. */
+         * and 1 for KCT8103L (V4.3, controllable RX LNA). When absent (non-HAL unit tests),
+         * treat FEM_LNA board as supporting FEM RX gain. */
         return fk ? (*fk != 0u) : true;
     }
     if (node->board_id == BOARD_T096 || node->board_id == BOARD_HELTEC_V4_R8) return true;
@@ -83,7 +98,7 @@ void mc_cli_prefs_ensure_init(void) {
     g_cli_prefs.inited                = 1u;
     g_cli_prefs.cad_enabled           = 0u;
     g_cli_prefs.rx_boosted_gain       = 1u;
-    g_cli_prefs.fem_rxgain            = 0u;
+    g_cli_prefs.fem_rxgain            = 1u;
     g_cli_prefs.tx_delay_x1000        = 500u;
     g_cli_prefs.direct_tx_delay_x1000 = 300u;
     g_cli_prefs.max_resend_attempts   = 2u;
@@ -489,7 +504,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             !mc_cli_parse_scaled(f[1], fl[1], 1000u, &bw_hz) ||
             !mc_cli_parse_u32(f[2], fl[2], &sf) ||
             !mc_cli_parse_u32(f[3], fl[3], &cr) ||
-            freq_hz < 150000000u || freq_hz > 2500000000u ||
+            freq_hz < 150000000u || freq_hz > radio_max_freq_hz(node) ||
             (eff_bw = mc_radio_match_bw_hz(bw_hz)) == 0u ||
             sf < 5u || sf > 12u || cr < 5u || cr > 8u) {
             mc_buf_puts(resp, cap, &pos, "Error, invalid radio params");
@@ -522,7 +537,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             !mc_cli_parse_u32(f[2], fl[2], &sf) ||
             !mc_cli_parse_u32(f[3], fl[3], &cr) ||
             !mc_cli_parse_u32(f[4], fl[4], &mins) ||
-            freq_hz < 150000000u || freq_hz > 2500000000u ||
+            freq_hz < 150000000u || freq_hz > radio_max_freq_hz(node) ||
             (eff_bw = mc_radio_match_bw_hz(bw_hz)) == 0u ||
             sf < 5u || sf > 12u || cr < 5u || cr > 8u || mins == 0u) {
             mc_buf_puts(resp, cap, &pos, "Error, invalid params");
@@ -556,7 +571,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         }
         u32 f = 0u;
         if (!mc_cli_parse_scaled(cmd + pfx, len - pfx, 1000000u, &f) ||
-            f < 150000000u || f > 2500000000u) {
+            f < 150000000u || f > radio_max_freq_hz(node)) {
             mc_buf_puts(resp, cap, &pos, "Err - out of range");
             return pos;
         }
