@@ -418,7 +418,7 @@ def stage1_build_and_sign_audit(key_dir: Path) -> tuple[Path, str, Path, str]:
             obj_dir = ROOT / "build" / f"{board}-{role}" / "obj"
             if force_rebuild or not elf.exists() or not obj_dir.exists() or elf.stat().st_mtime < newest_src:
                 toolchain.build_board(board, role)
-            verify_all.verify_live_symbols(cfg["arch"], elf)
+            verify_all.verify_live_symbols(cfg["arch"], elf, board, role)
             if cfg["arch"] == "xtensa":
                 verify_all.verify_xtensa_disasm(board, role)
     for inst_b, base in (("promicro", 0xEA000), ("t-echo", 0xED000)):

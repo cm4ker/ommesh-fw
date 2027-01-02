@@ -71,6 +71,7 @@ static u8          sx_activity_valid = 0u;
 static u8          sx_header_seen    = 0u;
 static u8          sx_initialized    = 0u;
 static u8          sx_needs_reinit   = 0u;
+static u32         sx_reinit_ms      = 0u;
 static u8          sx_tx_buf[272] __attribute__((aligned(4)));
 static u8          sx_rx_buf[272] __attribute__((aligned(4)));
 
@@ -700,11 +701,22 @@ u32 sx1262_tx_cr(const u8 *buf, u32 len, u8 cr) {
 
 i32 sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
     if (sx_needs_reinit != 0u) {
+        u32 (*ms_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_millis);
+        u32 now = ms_fn ? ms_fn() : 0u;
+        if (sx_needs_reinit == 2u && ms_fn && (u32)(now - sx_reinit_ms) < 500u) {
+            return -3;
+        }
         sx_needs_reinit = 0u;
         sx_initialized  = 0u;
         RadioParams saved = sx_cfg;
         (void)sx1262_init(&saved);
-        if (sx_initialized == 0u) return -3;
+        if (sx_initialized == 0u) {
+            /* Keep self-heal armed with 500 ms backoff so a transient SPI/power
+             * dip never permanently bricks RX until reboot. */
+            sx_needs_reinit = 2u;
+            sx_reinit_ms    = ms_fn ? ms_fn() : 0u;
+            return -3;
+        }
     }
 
     u16 irq = 0u;
@@ -713,12 +725,18 @@ i32 sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
 
     /* Dead SPI bus / chip powered down or asleep (MISO stuck 0x00 or 0xFF):
      * check BEFORE RX_DONE so MISO stuck HIGH (0xFF/0xFFFF) is not misread as
-     * RX_DONE | CRC_ERR. Attempt one full re-init if currently initialized. */
+     * RX_DONE | CRC_ERR. Attempt full re-init if currently initialized; if that
+     * fails transiently, arm throttled 500 ms self-heal retries. */
     if (st == 0x00u || st == 0xFFu) {
         if (sx_initialized != 0u) {
             sx_initialized = 0u;
             RadioParams saved = sx_cfg;
             (void)sx1262_init(&saved);
+            if (sx_initialized == 0u) {
+                u32 (*ms_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_millis);
+                sx_needs_reinit = 2u;
+                sx_reinit_ms    = ms_fn ? ms_fn() : 0u;
+            }
         }
         return -3;
     }
@@ -752,6 +770,11 @@ i32 sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
                 sx_initialized = 0u;
                 RadioParams saved = sx_cfg;
                 (void)sx1262_init(&saved);
+                if (sx_initialized == 0u) {
+                    u32 (*ms_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_millis);
+                    sx_needs_reinit = 2u;
+                    sx_reinit_ms    = ms_fn ? ms_fn() : 0u;
+                }
             } else {
                 (void)sx1262_set_rx();
             }

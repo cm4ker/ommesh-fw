@@ -144,6 +144,14 @@ hal_gpio_set_output:
     movi    a9, 0x00001800
     s32i    a9, a8, 0
 
+    /* Clear GPIO_PINn.PAD_DRIVER (bit 2, open-drain -> push-pull), preserving IRQ bits */
+    movi    a8, GPIO_BASE + 0x74
+    addx4   a8, a2, a8
+    l32i    a9, a8, 0
+    movi    a10, ~4
+    and     a9, a9, a10
+    s32i    a9, a8, 0
+
     /* GPIO_FUNCn_OUT_SEL_CFG = 256 (simple GPIO output) */
     movi    a8, GPIO_BASE + GPIO_FUNC_OUT_SEL_OFF
     addx4   a8, a2, a8

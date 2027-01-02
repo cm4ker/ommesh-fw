@@ -37,6 +37,7 @@ extern u32  g_rptr_txq_len;
 
 /* Mock HAL + Radio driver prototypes */
 extern void mock_hal_reset_state(void);
+extern void hal_delay_ms(u32 ms);
 extern u32 mock_inst_raw, mock_inst_reads;
 #if defined(ARCH_RV32)
 extern void mock_hal_reset(void);
@@ -1131,6 +1132,26 @@ int test_main(void) {
             CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), 0, "sx1262_m4_agc_poll_heals");
             CHECK(mock_reset_count > rst_agc, "sx1262_m4_agc_poll_did_reset");
             CHECK_EQ(mock_chip_mode, 5u, "sx1262_m4_agc_poll_back_in_rx");
+
+            /* 12e. Transient self-heal failure keeps retry armed with 500 ms backoff (no permanent brick!) */
+            mock_hal_reset_state();
+            CHECK_EQ(sx1262_init(rp_m4), 0u, "sx1262_r2h3_init");
+            mock_busy_on_sleep = 1u;
+            sx1262_agc_reset();
+            mock_busy_on_sleep = 0u;
+            /* Fail first recovery attempt via dead-SPI status 0xFF */
+            mock_status_byte = 0xFFu;
+            CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), -3, "sx1262_r2h3_first_retry_fails");
+            u32 rst_r2 = mock_reset_count;
+            /* Immediate poll within 500 ms must NOT spam resets */
+            CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), -3, "sx1262_r2h3_backoff_skips_reset");
+            CHECK_EQ(mock_reset_count, rst_r2, "sx1262_r2h3_no_reset_spam");
+            /* After 500 ms and transient fault cleared, poll_rx automatically self-heals! */
+            mock_status_byte = 0u;
+            hal_delay_ms(500u);
+            CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), 0, "sx1262_r2h3_heals_after_500ms");
+            CHECK(mock_reset_count > rst_r2, "sx1262_r2h3_did_recovery_reset");
+            CHECK_EQ(mock_chip_mode, 5u, "sx1262_r2h3_back_in_rx");
         }
 
         mock_hal_reset_state();

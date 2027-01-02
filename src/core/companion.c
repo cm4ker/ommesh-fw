@@ -1172,6 +1172,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             }
             g_gps_cli_cfg.enabled = en;
             g_gps_cli_cfg.hw_on   = en;
+            g_gps_cli_cfg.flags  &= (u8)~0x10u; /* explicit user choice clears GPS_FLAG_BOOT_PROBE */
             if (en) {
                 g_gps_cli_cfg.win_start_ms = node->uptime_ms;
                 g_gps_cli_cfg.fix_at_ms    = 0u;

@@ -49,12 +49,29 @@ SURF_GEOM = {
 
 
 class SerialLink:
+    @staticmethod
+    def _norm_port(path: str) -> str:
+        import os
+        p = path.strip()
+        if p.startswith("\\\\.\\"):
+            p = p[4:]
+        if os.name == "nt":
+            return p.upper()
+        try:
+            p = os.path.realpath(p)
+        except OSError:
+            pass
+        if p.startswith("/dev/tty."):
+            p = "/dev/cu." + p[len("/dev/tty."):]
+        return p
+
     def __init__(self, port: str, baud: int = 115200):
         import serial
         import serial.tools.list_ports
+        want = self._norm_port(port)
         port_vid = None
         for p in serial.tools.list_ports.comports():
-            if p.device.upper() == port.upper():
+            if self._norm_port(p.device) == want:
                 port_vid = p.vid
                 break
         self.ser = serial.Serial()

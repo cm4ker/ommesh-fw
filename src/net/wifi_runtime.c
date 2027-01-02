@@ -28,7 +28,6 @@ extern u32  mc_tcp_take_rst(NetState *net, u8 *tx_out) __attribute__((weak));
 extern u32  hal_millis(void)                           __attribute__((weak));
 extern void hal_delay_ms(u32 ms)                       __attribute__((weak));
 extern void hal_rng_fill(u8 *out, u32 len)             __attribute__((weak));
-extern void hal_esp_ota_select_slot(u32 slot, u32 st)  __attribute__((weak));
 extern u32  mc_ota_dispatch_active(u8 req, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
 extern u8   g_ota_req_src __attribute__((weak));
 extern u32  g_wifi_auto __attribute__((weak));
@@ -2577,8 +2576,12 @@ static u32 wrt_fwfetch_flush_sector(u32 is_final) {
 
     void (*wdt)(void) = (void (*)(void))mc_weak_ptr(hal_wdt_feed);
     if (wdt) wdt();
+    extern u32 g_c6_ble_up __attribute__((weak));
     const u32 *ble_run = (const u32 *)mc_weak_ptr(&g_s3_ble_running);
-    u32 ble_yield = (wrt_fwfetch_ble_busy() || (ble_run && *ble_run != 0u)) ? 1u : 0u;
+    const u32 *c6_run  = (const u32 *)mc_weak_ptr(&g_c6_ble_up);
+    u32 ble_yield = (wrt_fwfetch_ble_busy() ||
+                     (ble_run && *ble_run != 0u) ||
+                     (c6_run  && *c6_run  != 0u)) ? 1u : 0u;
     if (!wrt_fwfetch_sector_is_blank(fl, addr)) {
         if (ble_yield) wrt_fwfetch_ble_yield();
         if (fl->erase(fl->ctx, addr, 4096u) != MC_FL_OK) return 0u;
@@ -4066,16 +4069,20 @@ rx_poll:;
             wrt_ps_hold_awake(now_ms, 200u);
             return 0;
         }
-        /* Drain any inbound frame that arrived during the Null(PM=1) handshake before sleeping! */
+        /* Drain any inbound frame that arrived during the Null(PM=1) handshake before sleeping!
+         * Process the stale pre-PM=1 RX BEFORE arming g_wifi_ps_pm0_pend so receiving that
+         * pre-PM=1 unicast frame does not immediately cancel the needed PM=0 wake retry. */
         rx_len = poll_rx ? poll_rx(g_wifi_rx802, sizeof(g_wifi_rx802)) : 0u;
         if (rx_len > 0u) {
-            if (wrt_send_null_acked(0u, 2u, 10000u) <= 0) {
+            u8 pm0_fail = (wrt_send_null_acked(0u, 2u, 10000u) <= 0) ? 1u : 0u;
+            wrt_ps_hold_awake(now_ms, 150u);
+            i32 rc = wrt_process_rx_frame(now_ms, rx_len);
+            if (pm0_fail && g_wifi_mac.state == (u8)WIFI_ST_CONNECTED) {
                 g_wifi_ps_pm0_pend  = 1u;
                 g_wifi_ps_pm0_tries = 0u;
                 g_wifi_ps_pm0_ms    = now_ms;
             }
-            wrt_ps_hold_awake(now_ms, 150u);
-            return wrt_process_rx_frame(now_ms, rx_len);
+            return rc;
         }
         rf_sleep();
         g_wifi_ps_asleep     = 1u;

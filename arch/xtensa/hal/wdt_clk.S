@@ -119,6 +119,8 @@
     .weak g_board_desc
     .weak g_ps_state
     .weak g_fem_kind
+    .weak g_batt_v3_pol_flip
+    .weak hal_usb_on_bus_reset
     .weak hal_gpio_set_output
     .weak hal_gpio_set_input
 
@@ -1324,7 +1326,10 @@ hal_idle_sleep_ms:
     movi    a10, (1 << 9)
     s32i    a10, a8, USB_JTAG_INT_CLR_OFF
     memw
-    call8   hal_millis
+    movi    a8, hal_usb_on_bus_reset
+    beqz    a8, 10f
+    callx8  a8
+10: call8   hal_millis
     bnez    a10, 11f
     movi    a10, 1
 11: movi    a9, g_ps_state
@@ -1440,7 +1445,14 @@ hal_idle_sleep_ms:
     movi    a9, USB_JTAG_WAKE_CONN_MASK
 45: s32i    a9, sp, 8               /* remember armed USB wake mask */
     movi    a8, USB_JTAG_BASE_CLK
-    s32i    a9, a8, USB_JTAG_INT_CLR_OFF
+    l32i    a10, a8, USB_JTAG_INT_RAW_OFF
+    bbci    a10, 9, 46f
+    movi    a10, hal_usb_on_bus_reset
+    beqz    a10, 46f
+    callx8  a10
+    movi    a8, USB_JTAG_BASE_CLK
+    l32i    a9, sp, 8
+46: s32i    a9, a8, USB_JTAG_INT_CLR_OFF
     memw
     s32i    a9, a8, USB_JTAG_INT_ENA_OFF
     memw
@@ -1506,15 +1518,19 @@ hal_idle_sleep_ms:
     j       .Lism_clr_gpio
 .Lism_clr_usb:
     movi    a8, USB_JTAG_BASE_CLK
-    l32i    a10, a8, USB_JTAG_INT_RAW_OFF
+    l32i    a7, a8, USB_JTAG_INT_RAW_OFF
     movi    a9, 0
     s32i    a9, a8, USB_JTAG_INT_ENA_OFF
     movi    a9, USB_JTAG_WAKE_PLUG_MASK
     s32i    a9, a8, USB_JTAG_INT_CLR_OFF
     memw
-    /* If BUS_RESET(9) or armed SOF(1) fired, mark USB active so caller stays at >= 40 MHz APB */
+    bbci    a7, 9, 54f
+    movi    a8, hal_usb_on_bus_reset
+    beqz    a8, 54f
+    callx8  a8
+54: /* If BUS_RESET(9) or armed SOF(1) fired, mark USB active so caller stays at >= 40 MHz APB */
     l32i    a9, sp, 8
-    and     a10, a10, a9
+    and     a10, a7, a9
     movi    a9, USB_JTAG_PLUG_EV_MASK
     and     a10, a10, a9
     beqz    a10, .Lism_clr_gpio
@@ -1741,10 +1757,25 @@ _s3_sleep_power_down_board:
 57:
     l8ui    a7, a4, BDESC_I2C_SCL
     movi    a8, 49
-    bgeu    a7, a8, 6f
+    bgeu    a7, a8, 58f
     mov     a10, a7
     movi    a11, 0
     callx8  a6
+58:
+    /* Heltec Wireless Paper: VEXT (GPIO45) powers BOTH EPD & SX1262; float SPI
+     * outputs (EPD SCK/MOSI/CS/DC & Radio SCK/MOSI/NSS/RST) before cutting VEXT
+     * so unpowered chips are not back-powered through ESD clamp diodes. */
+    l8ui    a7, a4, BDESC_BOARD_ID
+    movi    a8, BOARD_HELTEC_PAPER
+    bne     a7, a8, 6f
+    l8ui    a10, a4, BDESC_DISP_SCK;   movi a11, 0; callx8 a6
+    l8ui    a10, a4, BDESC_DISP_MOSI;  movi a11, 0; callx8 a6
+    l8ui    a10, a4, BDESC_DISP_CS;    movi a11, 0; callx8 a6
+    l8ui    a10, a4, BDESC_DISP_DC;    movi a11, 0; callx8 a6
+    l8ui    a10, a4, BDESC_RADIO_SCK;  movi a11, 0; callx8 a6
+    l8ui    a10, a4, BDESC_RADIO_MOSI; movi a11, 0; callx8 a6
+    l8ui    a10, a4, BDESC_RADIO_NSS;  movi a11, 0; callx8 a6
+    l8ui    a10, a4, BDESC_RADIO_RST;  movi a11, 0; callx8 a6
 6:
     /* VEXT: drive inactive level (HW_CAP_VEXT_ACT_LOW ? 1 : 0) */
     l8ui    a10, a4, BDESC_VEXT_PIN
@@ -1754,15 +1785,22 @@ _s3_sleep_power_down_board:
     extui   a11, a11, 10, 1         /* bit 10 = HW_CAP_VEXT_ACT_LOW */
     call8   hal_gpio_write
 7:
-    /* BATT_EN: drive inactive level (HW_CAP_BATT_EN_ACT_HIGH ^ 1) */
+    /* BATT_EN: drive inactive level (HW_CAP_BATT_EN_ACT_HIGH ^ 1 ^ v3_pol_flip) */
     l8ui    a10, a4, BDESC_BATT_EN_PIN
     movi    a8, 0xFF
     beq     a10, a8, 8f
-    l32i    a11, a4, BDESC_HW_CAPS
-    extui   a11, a11, 12, 1         /* bit 12 = HW_CAP_BATT_EN_ACT_HIGH */
+    l32i    a9, a4, BDESC_HW_CAPS
+    extui   a11, a9, 12, 1          /* bit 12 = HW_CAP_BATT_EN_ACT_HIGH */
     movi    a8, 1
     xor     a11, a11, a8
-    call8   hal_gpio_write
+    bbci    a9, 13, 75f             /* bit 13 = HW_CAP_BATT_POL_FLIP (V3.2/Paper) */
+    movi    a8, g_batt_v3_pol_flip
+    beqz    a8, 75f
+    l32i    a8, a8, 0
+    beqz    a8, 75f
+    movi    a8, 1
+    xor     a11, a11, a8
+75: call8   hal_gpio_write
 8:
     /* Wait until BTN is released (reads 1), bounded to 5s, + 80ms debounce */
     l8ui    a5, a4, BDESC_BTN_PIN
@@ -1919,10 +1957,11 @@ _s3_deep_sleep_prepare_domains:
     or      a7, a7, a8
 4:  s32i    a7, a4, RTC_CNTL_REG_OFF
 
-    /* 9. RTC_CNTL_PWC (+0x88): clear SLOWMEM/FASTMEM FORCE_NOISO(2,0);
+    /* 9. RTC_CNTL_PWC (+0x88): clear SLOWMEM/FASTMEM FORCE_LPU(11,8) & FORCE_NOISO(2,0)
+     *    (ESP-IDF rtc_sleep_pu(0): RTC SRAM not retained, wake marker is RTC_CNTL_STORE0);
      *    keep RTC_PERIPH powered if ext0_en!=0, else power down RTC_PERIPH. */
     l32i    a7, a4, RTC_CNTL_PWC_OFF
-    movi    a8, ~((1 << 2) | (1 << 0))
+    movi    a8, ~((1 << 11) | (1 << 8) | (1 << 2) | (1 << 0))
     and     a7, a7, a8
     beqz    a5, 45f
     movi    a8, ~((1 << 20) | (1 << 18) | (1 << 4))
@@ -1946,12 +1985,12 @@ _s3_deep_sleep_prepare_domains:
     or      a7, a7, a8
     s32i    a7, a4, RTC_CNTL_DIG_ISO_OFF
 
-    /* 11. RTC_CNTL_DIG_PWC (+0x90): clear CPU_TOP/DG_WRAP/WIFI/DG_PERI/BT FORCE_PU,
-     *     set DG_WRAP/WIFI/CPU_TOP/DG_PERI PD_EN + WIFI/BT FORCE_PD. */
+    /* 11. RTC_CNTL_DIG_PWC (+0x90): clear CPU_TOP/DG_WRAP/WIFI/DG_PERI/BT/LSLP_MEM FORCE_PU,
+     *     set DG_WRAP/WIFI/CPU_TOP/DG_PERI/BT PD_EN + WIFI/BT FORCE_PD. */
     l32i    a7, a4, RTC_CNTL_DIG_PWC_OFF
-    movi    a8, ~((1 << 22) | (1 << 20) | (1 << 18) | (1 << 14) | (1 << 12))
+    movi    a8, ~((1 << 22) | (1 << 20) | (1 << 18) | (1 << 14) | (1 << 12) | (1 << 4))
     and     a7, a7, a8
-    movi    a8, ((1 << 31) | (1 << 30) | (1 << 29) | (1 << 28) | (1 << 17) | (1 << 11))
+    movi    a8, ((1 << 31) | (1 << 30) | (1 << 29) | (1 << 28) | (1 << 27) | (1 << 17) | (1 << 11))
     or      a7, a7, a8
     s32i    a7, a4, RTC_CNTL_DIG_PWC_OFF
     memw

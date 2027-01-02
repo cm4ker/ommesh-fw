@@ -64,7 +64,7 @@ spim_rx_dummy:
     .align 2
     .global g_fem_lna_en
 g_fem_lna_en:
-    .word 0
+    .word 1                         /* default 1 = LNA ON (matches cli_common.c & meshcore-dev) */
 
     .text
 

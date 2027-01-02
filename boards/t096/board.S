@@ -88,11 +88,11 @@ g_board_desc:
     .thumb_func
 board_init:
     push    {r4, lr}
-    /* Power KCT8103L FEM: fem_pwr P0.30 high, wait 2ms, fem_csd P0.12 high, fem_ctx P1.09 high (DIO2 TX/RX bypass) */
+    /* Power KCT8103L FEM: fem_pwr P0.30 high, wait 2ms, fem_csd P0.12 high, fem_ctx P1.09 low (RX LNA ON) */
     movs    r0, #30;        movs r1, #1; bl hal_gpio_cfg_out
     movs    r0, #2;                      bl hal_delay_ms
     movs    r0, #12;        movs r1, #1; bl hal_gpio_cfg_out
-    movs    r0, #(32 + 9);  movs r1, #1; bl hal_gpio_cfg_out
+    movs    r0, #(32 + 9);  movs r1, #0; bl hal_gpio_cfg_out
     /* LED P0.28 brief boot pulse, VEXT P0.26 low, BATT_EN P1.15 low, BTN P1.10 pull-up */
     movs    r0, #28;        movs r1, #1; bl hal_gpio_cfg_out
     movs    r0, #26;        movs r1, #0; bl hal_gpio_cfg_out

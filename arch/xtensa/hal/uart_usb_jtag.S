@@ -398,6 +398,27 @@ hal_serial_poll:
     retw.n
     .size hal_serial_poll, .-hal_serial_poll
 
+/* ----------------------------------------------------------------------------
+ * void hal_usb_on_bus_reset(void)
+ *   Drops any orphaned pre-reset cut-frame tail bytes and clears the TX stall
+ *   latch whenever USB_BUS_RESET_INT_RAW (bit 9) is observed & cleared (both
+ *   from hal_usb_host_active() and from hal_idle_sleep_ms() in wdt_clk.S).
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_usb_on_bus_reset, "ax", @progbits
+    .align 4
+    .global hal_usb_on_bus_reset
+    .type hal_usb_on_bus_reset, @function
+hal_usb_on_bus_reset:
+    entry   sp, 16
+    movi    a9, 0
+    movi    a8, g_usb_tail_len
+    s32i    a9, a8, 0               /* drop stale pre-reset cut-frame bytes */
+    movi    a8, g_usb_jtag_stalled
+    s32i    a9, a8, 0               /* clear stall latch on fresh USB reset */
+    memw
+    retw.n
+    .size hal_usb_on_bus_reset, .-hal_usb_on_bus_reset
+
     .section .text.hal_usb_host_active, "ax", @progbits
     .align 4
     .global hal_is_ext_powered
@@ -425,12 +446,7 @@ hal_usb_host_active:
     movi    a8, USB_JTAG_BASE
     movi    a9, (1 << 9)
     s32i    a9, a8, USB_JTAG_INT_CLR_OFF
-    movi    a8, g_usb_tail_len
-    movi    a9, 0
-    s32i    a9, a8, 0               /* drop stale pre-reset cut-frame bytes */
-    movi    a8, g_usb_jtag_stalled
-    s32i    a9, a8, 0               /* clear stall latch on fresh USB reset */
-    memw
+    call8   hal_usb_on_bus_reset
 15:
     call8   hal_millis
     mov     a5, a10                 /* now_ms */

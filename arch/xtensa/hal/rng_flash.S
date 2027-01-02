@@ -106,6 +106,7 @@ g_batt_ema_q4:              .word 0
 g_batt_rep_mv:              .word 0
 g_batt_cal_code:            .word 0
 g_batt_init_code:           .word 0
+    .global g_batt_v3_pol_flip
 g_batt_v3_pol_flip:         .word 0
 g_tsens_inited:             .word 0
 g_tsens_delta_dC:           .word 0

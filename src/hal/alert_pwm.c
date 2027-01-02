@@ -246,6 +246,18 @@ static void esp_pin_func(u32 pin, u32 sig) {
 #endif
 }
 
+static void esp_pin_pushpull(u32 pin) {
+#if defined(ARCH_XTENSA) && !defined(MC_ALERT_TEST_REGS)
+    if (pin >= 49u) return;
+    /* Clear GPIO_PINn_REG.PAD_DRIVER (bit 2) so pins previously used as open-drain
+     * (e.g. Heltec V4 I2C1 SCL on GPIO4) drive full push-pull for LEDC piezo output. */
+    volatile u32 *p = (volatile u32 *)(uintptr_t)(ESP_GPIO_BASE + 0x74u + pin * 4u);
+    *p &= ~4u;
+#else
+    (void)pin;
+#endif
+}
+
 static void esp_pin_iomux(u32 pin, u32 val) {
     if (pin >= 49u) return;
 #ifdef MC_ALERT_TEST_REGS
@@ -358,12 +370,14 @@ void mc_alert_board_freq(u8 mode, u32 freq_hz) {
 
     u32 pa = mc_alert_piezo_a_pin();
     u32 pb = mc_alert_piezo_b_pin();
+    esp_pin_pushpull(pa);
     esp_pin_iomux(pa, ESP_IOMUX_OUT_VAL);
     esp_pin_level(pa, 0u);
     esp_pin_func(pa, ESP_SIG_LEDC_OUT0);
     esp_pin_enable(pa, 1u);
     if (mode == 2u) {
         /* Bridge B gets hardware-inverted LEDC CH0 (exact 180 deg phase). */
+        esp_pin_pushpull(pb);
         esp_pin_iomux(pb, ESP_IOMUX_OUT_VAL);
         esp_pin_level(pb, 0u);
         esp_pin_func(pb, ESP_SIG_LEDC_OUT0 | ESP_OUT_INV_BIT);

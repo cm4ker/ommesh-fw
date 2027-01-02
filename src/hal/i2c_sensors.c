@@ -94,6 +94,9 @@ static u32 i2c_select_bus(u32 bus) {
         return 0u;
     }
     g_s_cur_bus = 1u;
+    /* Re-verify GPIO3/4 I2C1 routing (fast 2-reg check when already routed; cleanly
+     * re-claims GPIO4 if an alert test / piezo run routed it to GPIO_OUT LOW). */
+    i2c_bus_init();
     return 1u;
 }
 
