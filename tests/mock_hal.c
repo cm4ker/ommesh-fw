@@ -329,9 +329,12 @@ u8  mock_cmd_status_op;
 u8  mock_cmd_status_val;
 u16 mock_dev_err_cal;
 u16 mock_dev_err_post;
+u16 mock_dev_err_active;
 u32 mock_dev_err_clears;
 u8  mock_img_cal_seen;
 u8  mock_tcxo_seen;
+u8  mock_por_cmd_err;
+u8  mock_por_err_active;
 u32 mock_busy_stuck;
 u32 mock_busy_on_sleep;
 
@@ -378,9 +381,12 @@ void mock_hal_reset_state(void) {
     mock_cmd_status_val = 0u;
     mock_dev_err_cal = 0u;
     mock_dev_err_post = 0u;
+    mock_dev_err_active = 0u;
     mock_dev_err_clears = 0u;
     mock_img_cal_seen = 0u;
     mock_tcxo_seen = 0u;
+    mock_por_cmd_err = 0u;
+    mock_por_err_active = 0u;
     mock_busy_stuck = 0u;
     mock_busy_on_sleep = 0u;
 }
@@ -393,6 +399,8 @@ void hal_radio_reset(u32 level) {
         mock_busy_stuck = 0u;
         mock_img_cal_seen = 0u;
         mock_tcxo_seen = 0u;
+        mock_dev_err_active = 0u;
+        mock_por_err_active = mock_por_cmd_err ? 1u : 0u;
     }
     mock_reset_count++;
 }
@@ -434,9 +442,13 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
     if (mock_cmd_count < sizeof(mock_cmd_log)) {
         mock_cmd_log[mock_cmd_count++] = op;
     }
-    if (rx && len >= 2u && mock_cmd_status_val != 0u &&
-        (mock_cmd_status_op == 0u || mock_cmd_status_op == op)) {
-        rx[1] = mock_cmd_status_val;
+    if (rx && len >= 2u) {
+        if (mock_por_err_active != 0u) {
+            rx[1] = 0x2Au; /* POR XOSC_START_ERR -> STDBY_RC | CMD_FAILED */
+        } else if (mock_cmd_status_val != 0u &&
+                   (mock_cmd_status_op == 0u || mock_cmd_status_op == op)) {
+            rx[1] = mock_cmd_status_val;
+        }
     }
 
     switch (op) {
@@ -482,20 +494,21 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
     case SX1262_CMD_SET_DIO3_TCXO:
         mock_tcxo_seen = 1u;
         break;
+    case SX1262_CMD_CALIBRATE:
+        if (mock_dev_err_cal != 0u &&
+            ((mock_dev_err_cal & (1u << 5)) == 0u || mock_tcxo_seen != 0u)) {
+            mock_dev_err_active |= mock_dev_err_cal;
+        }
+        break;
     case SX1262_CMD_CLEAR_DEVICE_ERRORS:
         mock_dev_err_clears++;
+        mock_dev_err_active = 0u;
+        mock_por_err_active = 0u;
         break;
     case SX1262_CMD_GET_DEVICE_ERRORS:
         if (rx && len >= 4u) {
-            u16 derr = 0u;
-            if (mock_img_cal_seen != 0u) {
-                derr = mock_dev_err_post;
-            } else if (mock_dev_err_cal != 0u &&
-                       ((mock_dev_err_cal & (1u << 5)) == 0u || mock_tcxo_seen != 0u)) {
-                derr = mock_dev_err_cal;
-            }
-            rx[2] = (u8)(derr >> 8);
-            rx[3] = (u8)derr;
+            rx[2] = (u8)(mock_dev_err_active >> 8);
+            rx[3] = (u8)mock_dev_err_active;
         }
         break;
     case SX1262_CMD_SET_PACKET_TYPE:
@@ -547,6 +560,7 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
     case SX1262_CMD_CALIBRATE_IMAGE:
         if (len >= 3) { mock_img_cal[0] = tx[1]; mock_img_cal[1] = tx[2]; }
         mock_img_cal_seen = 1u;
+        mock_dev_err_active |= mock_dev_err_post;
         break;
     case SX1262_CMD_WRITE_BUFFER:
         if (len > 2) {

@@ -83,7 +83,7 @@ extern u32  mock_rf_freq, mock_reg_rxgain, mock_reg_ocp, mock_tx_len, mock_rx_le
 extern u32  mock_pkt_rssi, mock_pkt_snr, mock_reg_rx_crc;
 extern u8   mock_tx_buf[256], mock_rx_buf[256], mock_reg_sw[4], mock_reg_tx_mod;
 extern u8   mock_img_cal[4], mock_cmd_status_op, mock_cmd_status_val;
-extern u8   mock_img_cal_seen, mock_tcxo_seen;
+extern u8   mock_img_cal_seen, mock_tcxo_seen, mock_por_cmd_err;
 extern u16  mock_dev_err_cal, mock_dev_err_post;
 extern u32  mock_dev_err_clears, mock_busy_stuck, mock_busy_on_sleep;
 extern u8   mock_last_mod[4], mock_tx_mod[4], mock_last_pa[4], mock_last_txp[2];
@@ -1074,7 +1074,25 @@ int test_main(void) {
             mock_cmd_status_op  = SX1262_CMD_WRITE_REGISTER;
             CHECK_EQ(sx1262_init(rp_m4), 2u, "sx1262_m4_write_reg_err_fails");
 
-            /* 12b. TCXO XOSC_START_ERR -> XTAL fallback intact even with CMD_FAILED on GetDeviceErrors */
+            /* 12b. Real-silicon POR CMD_FAILED (Heltec V4 TCXO) before ClearDeviceErrors succeeds */
+            mock_hal_reset_state();
+            mock_por_cmd_err = 1u;
+            CHECK_EQ(sx1262_init(rp_m4), 0u, "sx1262_m4_por_cmd_failed_recovers");
+            CHECK(mock_dev_err_clears >= 2u, "sx1262_m4_por_cleared_errs");
+
+            /* 12b2. Stale IMG_CALIB_ERR|PLL_LOCK_ERR from Calibrate(0x7F) is cleared before CalibrateImage */
+            mock_hal_reset_state();
+            mock_dev_err_cal  = (1u << 4) | (1u << 6); /* sticky until ClearDeviceErrors */
+            mock_dev_err_post = 0u;
+            CHECK_EQ(sx1262_init(rp_m4), 0u, "sx1262_m4_stale_cal_err_cleared_ok");
+
+            /* 12b3. Transient FS (cm==4) during DIO3 TCXO/PLL ramp settles to RX (cm==5) */
+            mock_hal_reset_state();
+            mock_status_byte = 0x42u; /* FS (4) for 3 polls, then settles to RX (5) */
+            mock_status_left = 3u;
+            CHECK_EQ(sx1262_init(rp_m4), 0u, "sx1262_m4_fs_ramp_to_rx_ok");
+
+            /* 12b4. TCXO XOSC_START_ERR -> XTAL fallback intact even with CMD_FAILED on GetDeviceErrors */
             mock_hal_reset_state();
             mock_dev_err_cal    = (1u << 5); /* XOSC_START_ERR */
             mock_cmd_status_op  = SX1262_CMD_GET_DEVICE_ERRORS;
@@ -1087,16 +1105,16 @@ int test_main(void) {
             mock_hal_reset_state();
             mock_dev_err_post = (1u << 4); /* IMG_CALIB_ERR */
             CHECK_EQ(sx1262_init(rp_m4), 2u, "sx1262_m4_img_calib_err_fails");
-            CHECK(mock_dev_err_clears >= 2u, "sx1262_m4_img_calib_cleared");
+            CHECK(mock_dev_err_clears >= 3u, "sx1262_m4_img_calib_cleared");
             mock_hal_reset_state();
             mock_dev_err_post = (1u << 6); /* PLL_LOCK_ERR */
             CHECK_EQ(sx1262_init(rp_m4), 2u, "sx1262_m4_pll_lock_err_fails");
-            CHECK(mock_dev_err_clears >= 2u, "sx1262_m4_pll_lock_cleared");
+            CHECK(mock_dev_err_clears >= 3u, "sx1262_m4_pll_lock_cleared");
             /* Non-fatal error (e.g. RC64K bit 0) is cleared and init succeeds */
             mock_hal_reset_state();
             mock_dev_err_post = (1u << 0);
             CHECK_EQ(sx1262_init(rp_m4), 0u, "sx1262_m4_benign_err_cleared_ok");
-            CHECK(mock_dev_err_clears >= 2u, "sx1262_m4_benign_err_cleared");
+            CHECK(mock_dev_err_clears >= 3u, "sx1262_m4_benign_err_cleared");
 
             /* 12d. sx1262_agc_reset() BUSY failure clears sx_initialized & poll_rx self-heals */
             mock_hal_reset_state();

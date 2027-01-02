@@ -134,12 +134,17 @@ static inline u8 sx_status_cmd_err(u8 st) {
     return (cs >= 3u && cs <= 5u) ? 1u : 0u; /* 3=TIMEOUT, 4=INVALID, 5=FAILED */
 }
 
-static u32 sx_cmd(u8 op, const u8 *args, u32 n) {
+static u32 sx_cmd_raw(u8 op, const u8 *args, u32 n) {
     if (sx_wait_busy() != 0u) return 2u;
     sx_tx_buf[0] = op;
     if (n > 0u && args) memcpy(sx_tx_buf + 1u, args, n);
     hal_spi_xfer(sx_tx_buf, sx_rx_buf, n + 1u);
     sx_mem_barrier();
+    return 0u;
+}
+
+static u32 sx_cmd(u8 op, const u8 *args, u32 n) {
+    if (sx_cmd_raw(op, args, n) != 0u) return 2u;
     if (n > 0u && op != SX1262_CMD_CLEAR_DEVICE_ERRORS &&
         sx_status_cmd_err(sx_rx_buf[1])) {
         return 2u;
@@ -147,7 +152,7 @@ static u32 sx_cmd(u8 op, const u8 *args, u32 n) {
     return 0u;
 }
 
-static u32 sx_cmd_read(u8 op, const u8 *args, u32 n_args, u8 *out, u32 n_out) {
+static u32 sx_cmd_read_raw(u8 op, const u8 *args, u32 n_args, u8 *out, u32 n_out) {
     if (sx_wait_busy() != 0u) return 2u;
     sx_tx_buf[0] = op;
     if (n_args > 0u && args) memcpy(sx_tx_buf + 1u, args, n_args);
@@ -155,10 +160,15 @@ static u32 sx_cmd_read(u8 op, const u8 *args, u32 n_args, u8 *out, u32 n_out) {
     memset(sx_tx_buf + 1u + n_args, 0, 1u + n_out);
     hal_spi_xfer(sx_tx_buf, sx_rx_buf, total);
     sx_mem_barrier();
+    if (n_out > 0u && out) memcpy(out, sx_rx_buf + 2u + n_args, n_out);
+    return 0u;
+}
+
+static u32 sx_cmd_read(u8 op, const u8 *args, u32 n_args, u8 *out, u32 n_out) {
+    if (sx_cmd_read_raw(op, args, n_args, out, n_out) != 0u) return 2u;
     if (op != SX1262_CMD_GET_DEVICE_ERRORS && sx_status_cmd_err(sx_rx_buf[1])) {
         return 2u;
     }
-    if (n_out > 0u && out) memcpy(out, sx_rx_buf + 2u + n_args, n_out);
     return 0u;
 }
 
@@ -172,6 +182,11 @@ static u32 sx_write_reg(u16 addr, const u8 *data, u32 len) {
     sx_mem_barrier();
     if (sx_status_cmd_err(sx_rx_buf[1])) return 2u;
     return 0u;
+}
+
+static u32 sx_read_reg_raw(u16 addr, u8 *out, u32 len) {
+    u8 a[2] = { (u8)(addr >> 8), (u8)(addr & 0xFFu) };
+    return sx_cmd_read_raw(SX1262_CMD_READ_REGISTER, a, 2u, out, len);
 }
 
 static u32 sx_read_reg(u16 addr, u8 *out, u32 len) {
@@ -345,12 +360,19 @@ static __attribute__((noinline)) u32 sx_apply_tx_power(i8 tx_power) {
 static __attribute__((noinline)) u32 sx_set_rx_verified(void) {
     u32 rc = sx1262_set_rx();
     if (rc != 0u) return rc;
-    u8 st = 0u;
-    if (sx_get_status(&st) != 0u || st == 0x00u || st == 0xFFu ||
-        sx_status_cmd_err(st) || sx_status_chip_mode(st) != 5u) {
-        return 2u;
+    /* Allow DIO3 TCXO + PLL ramp through FS (cm == 4) to RX (cm == 5) on real silicon. */
+    for (u32 i = 0u; i < 10u; i++) {
+        u8 st = 0u;
+        if (sx_get_status(&st) != 0u || st == 0x00u || st == 0xFFu ||
+            sx_status_cmd_err(st)) {
+            return 2u;
+        }
+        u8 cm = sx_status_chip_mode(st);
+        if (cm == 5u) return 0u;
+        if (cm != 4u) return 2u;
+        hal_delay_ms(1u);
     }
-    return 0u;
+    return 2u;
 }
 
 u32 sx1262_init(const RadioParams *cfg) {
@@ -421,24 +443,28 @@ u32 sx1262_init(const RadioParams *cfg) {
         hal_radio_reset(1u);
         hal_delay_ms(10u);
         if (sx_wait_busy() != 0u) return 2u;
-        if (sx_set_standby() != 0u) return 2u;
+
+        /* On TCXO boards (Heltec V4), POR XOSC startup fails before SetDio3AsTcxoCtrl
+         * runs, latching XOSC_START_ERR and CMD_FAILED in MISO[1]. Use raw commands
+         * to enter STDBY_RC, clear POR errors, probe sync word, and run Calibrate(0x7F). */
+        u8 stdby_rc = 0x00u;
+        if (sx_cmd_raw(SX1262_CMD_SET_STANDBY, &stdby_rc, 1u) != 0u) return 2u;
+        u8 z2[2] = { 0u, 0u };
+        if (sx_cmd_raw(SX1262_CMD_CLEAR_DEVICE_ERRORS, z2, 2u) != 0u) return 2u;
 
         /* Probe sync word at 0x0740..0x0741 (expect 0x1424 or 0x3444) */
         u8 sw[2] = { 0u, 0u };
-        if (sx_read_reg(SX1262_REG_SYNC_WORD, sw, 2u) != 0u) return 2u;
+        if (sx_read_reg_raw(SX1262_REG_SYNC_WORD, sw, 2u) != 0u) return 2u;
         u16 sw16 = (u16)(((u16)sw[0] << 8) | sw[1]);
         if (sw16 != 0x1424u && sw16 != 0x3444u) return 1u;
 
-        u8 z2[2] = { 0u, 0u };
-        if (sx_cmd(SX1262_CMD_CLEAR_DEVICE_ERRORS, z2, 2u) != 0u) return 2u;
-
         if (use_tcxo) {
             u8 tcxo[4] = { 0x02u, 0x00u, 0x01u, 0x40u }; /* 1.8V, 5ms */
-            if (sx_cmd(SX1262_CMD_SET_DIO3_TCXO, tcxo, 4u) != 0u) return 2u;
+            if (sx_cmd_raw(SX1262_CMD_SET_DIO3_TCXO, tcxo, 4u) != 0u) return 2u;
         }
 
         u8 cal = 0x7Fu;
-        if (sx_cmd(SX1262_CMD_CALIBRATE, &cal, 1u) != 0u) return 2u;
+        if (sx_cmd_raw(SX1262_CMD_CALIBRATE, &cal, 1u) != 0u) return 2u;
         hal_delay_ms(10u);
         if (sx_wait_busy() != 0u) return 2u;
 
@@ -449,6 +475,11 @@ u32 sx1262_init(const RadioParams *cfg) {
             use_tcxo = 0u; /* Retry without TCXO on XOSC_START_ERR */
             continue;
         }
+        /* Clear any sticky POR / pre-frequency Calibrate(0x7F) device errors and
+         * issue a clean STDBY_RC so CmdStatus & DeviceErrors start clean before
+         * CalibrateImage + SetRfFrequency. */
+        if (sx_cmd_raw(SX1262_CMD_CLEAR_DEVICE_ERRORS, z2, 2u) != 0u) return 2u;
+        if (sx_cmd_raw(SX1262_CMD_SET_STANDBY, &stdby_rc, 1u) != 0u) return 2u;
         break;
     }
 
@@ -469,15 +500,16 @@ u32 sx1262_init(const RadioParams *cfg) {
     u8 frf_b[4];
     mc_wr_be32(frf_b, frf);
     if (sx_cmd(SX1262_CMD_SET_RF_FREQUENCY, frf_b, 4u) != 0u) return 2u;
+    if (sx_wait_busy() != 0u) return 2u;
 
-    /* Verify post-calibration device errors after Calibrate + CalibrateImage +
-     * SetRfFrequency (M4): clear any latched error flags and fail cleanly on
-     * IMG_CALIB_ERR (bit 4) or PLL_LOCK_ERR (bit 6). */
+    /* Verify post-calibration device errors after CalibrateImage + SetRfFrequency (M4):
+     * DeviceErrors was cleared after the Calibrate(0x7F) TCXO loop above, so only
+     * genuine CalibrateImage / SetRfFrequency failures appear here. */
     u8 post_derr[2] = { 0u, 0u };
     if (sx_cmd_read(SX1262_CMD_GET_DEVICE_ERRORS, 0, 0u, post_derr, 2u) != 0u) return 2u;
     u16 post_errs = (u16)(((u16)post_derr[0] << 8) | post_derr[1]);
     if (post_errs != 0u) {
-        (void)sx_cmd(SX1262_CMD_CLEAR_DEVICE_ERRORS, z2, 2u);
+        (void)sx_cmd_raw(SX1262_CMD_CLEAR_DEVICE_ERRORS, z2, 2u);
         if (post_errs & (SX1262_DEV_ERR_IMG_CALIB | SX1262_DEV_ERR_PLL_LOCK)) {
             return 2u;
         }
@@ -617,9 +649,10 @@ static u32 sx_tx_common(const u8 *buf, u32 len, u8 cr) {
 
     u32 tx_ok = (irq & SX1262_IRQ_TX_DONE) ? 1u : 0u;
     if (!tx_ok) {
-        /* Timeout or SPI error: force STDBY_RC so SX1262 PA is guaranteed OFF
-         * before switching FEM back to RX/LNA (matches RadioLib finishTransmit()). */
-        if (sx_set_standby() != 0u) {
+        /* Timeout or SPI error: force STDBY_RC (raw, ignoring any stale cmd_err)
+         * so SX1262 PA is guaranteed OFF before switching FEM back to RX/LNA. */
+        u8 stdby_rc = 0x00u;
+        if (sx_cmd_raw(SX1262_CMD_SET_STANDBY, &stdby_rc, 1u) != 0u) {
             sx_reset_rx_activity();
             hal_radio_fem_mode(0u);
             return 2u;
@@ -917,11 +950,15 @@ void sx1262_agc_reset(void) {
     sx_mem_barrier();
     if (sx_wait_busy() != 0u) goto agc_fail;
 
-    if (sx_set_standby() != 0u) goto agc_fail;
+    u8 stdby_rc = 0x00u;
+    u8 z2[2] = { 0u, 0u };
+    if (sx_cmd_raw(SX1262_CMD_SET_STANDBY, &stdby_rc, 1u) != 0u) goto agc_fail;
     u8 cal = 0x7Fu;
-    if (sx_cmd(SX1262_CMD_CALIBRATE, &cal, 1u) != 0u) goto agc_fail;
+    if (sx_cmd_raw(SX1262_CMD_CALIBRATE, &cal, 1u) != 0u) goto agc_fail;
     hal_delay_ms(5u);
     if (sx_wait_busy() != 0u) goto agc_fail;
+    if (sx_cmd_raw(SX1262_CMD_CLEAR_DEVICE_ERRORS, z2, 2u) != 0u) goto agc_fail;
+    if (sx_cmd_raw(SX1262_CMD_SET_STANDBY, &stdby_rc, 1u) != 0u) goto agc_fail;
     if (sx_calibrate_image(sx_cfg.freq_hz) != 0u) goto agc_fail;
     u8 dio2_sw = (sx_cfg.flags & 0x10u) ? 0x00u : 0x01u;
     if (sx_cmd(SX1262_CMD_SET_DIO2_RF_SWITCH, &dio2_sw, 1u) != 0u) goto agc_fail;
