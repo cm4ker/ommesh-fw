@@ -3305,43 +3305,8 @@ hal_wifi_rf_wake:
     l32i    a5, a4, S3_APB_WIFI_CLK_EN
     movi    a6, 0x00FB9FCF
     or      a5, a5, a6
-    /* When BLE is stopped (e.g. wifi on -> ble on -> ble off), gate BT-exclusive
-     * clock bits (14, 18 = 0x00044000) and isolate + power down BT digital domain! */
-    movi    a8, g_s3_ble_running
-    beqz    a8, .Ls3wk_btpd
-    l32i    a8, a8, 0
-    bnez    a8, .Ls3wk_clkw
-.Ls3wk_btpd:
-    movi    a6, ~0x00044000
-    and     a5, a5, a6
     s32i    a5, a4, S3_APB_WIFI_CLK_EN
     memw
-    movi    a8, g_esp_sim_flash_ptr
-    beqz    a8, .Ls3wk_btiso
-    l32i    a8, a8, 0
-    bnez    a8, .Ls3wk_ana
-.Ls3wk_btiso:
-    movi    a4, 0x60008094                  /* RTC_CNTL_DIG_ISO */
-    l32i    a5, a4, 0
-    movi    a6, ~(1 << 23)                  /* clear BT_FORCE_NOISO */
-    and     a5, a5, a6
-    movi    a6, (1 << 22)                   /* set BT_FORCE_ISO */
-    or      a5, a5, a6
-    s32i    a5, a4, 0
-    memw
-    movi    a4, 0x60008090                  /* RTC_CNTL_DIG_PWC */
-    l32i    a5, a4, 0
-    movi    a6, ~(1 << 12)                  /* clear BT_FORCE_PU */
-    and     a5, a5, a6
-    movi    a6, (1 << 11)                   /* set BT_FORCE_PD */
-    or      a5, a5, a6
-    s32i    a5, a4, 0
-    memw
-    j       .Ls3wk_ana
-.Ls3wk_clkw:
-    s32i    a5, a4, S3_APB_WIFI_CLK_EN
-    memw
-.Ls3wk_ana:
 
     /* 2. Power up RTC_CNTL_ANA_CONF RF rails + BB_I2C_FORCE_PU + 20us settle */
     movi    a4, 0x60008034
@@ -3437,6 +3402,46 @@ hal_wifi_rf_wake:
     or      a5, a5, a6
     s32i    a5, a4, S3_WMAC_RX_CTRL
     memw
+    /* Strictly AFTER all I2C_ANA_MST RF/RFPLL wake transactions complete:
+     * when BLE is stopped, gate ONLY BT-exclusive clocks (SYSTEM_BT_BASEBAND_EN
+     * BIT(11) | SYSTEM_BT_LC_EN BIT(16)|BIT(17) = 0x00030800 — NEVER clear POR-1
+     * BIT(18)/BIT(14)/BIT(23)/BIT(5) needed by I2C_ANA_MST!) and, if BT digital
+     * domain was left powered on (wifi on -> ble on -> ble off), isolate & PD it. */
+    movi    a4, g_s3_ble_running
+    beqz    a4, .Ls3wk_bt_off
+    l32i    a4, a4, 0
+    bnez    a4, .Ls3wk_done
+.Ls3wk_bt_off:
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, .Ls3wk_bt_hw
+    l32i    a4, a4, 0
+    bnez    a4, .Ls3wk_done
+.Ls3wk_bt_hw:
+    movi    a4, S3_APB_CTRL
+    l32i    a5, a4, S3_APB_WIFI_CLK_EN
+    movi    a6, ~0x00030800                 /* clear BT_BASEBAND(11) | BT_LC(16..17) only */
+    and     a5, a5, a6
+    s32i    a5, a4, S3_APB_WIFI_CLK_EN
+    memw
+    movi    a4, 0x60008090                  /* RTC_CNTL_DIG_PWC */
+    l32i    a5, a4, 0
+    bbsi    a5, 11, .Ls3wk_done             /* BT_FORCE_PD already 1 (solo Wi-Fi wake) */
+    movi    a4, 0x60008094                  /* RTC_CNTL_DIG_ISO */
+    l32i    a5, a4, 0
+    movi    a6, ~(1 << 23)                  /* clear BT_FORCE_NOISO */
+    and     a5, a5, a6
+    movi    a6, (1 << 22)                   /* set BT_FORCE_ISO */
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+    movi    a4, 0x60008090                  /* RTC_CNTL_DIG_PWC */
+    l32i    a5, a4, 0
+    movi    a6, ~(1 << 12)                  /* clear BT_FORCE_PU */
+    and     a5, a5, a6
+    movi    a6, (1 << 11)                   /* set BT_FORCE_PD */
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
 .Ls3wk_done:
     retw.n
     .size hal_wifi_rf_wake, .-hal_wifi_rf_wake
@@ -3487,8 +3492,10 @@ hal_wifi_deinit:
     call8   hal_wifi_rf_sleep
 .Ls3de_clr:
     /* Both Wi-Fi and BLE are now stopped: isolate & power down BOTH Wi-Fi and BT
-     * digital domains and gate all Wi-Fi/BT/PHY modem clocks (0x00FF5FCF), strictly
-     * preserving BIT(5) I2C_CLK_EN, BIT(13) SDIO_HOST, BIT(15) RNG, and USB clocks. */
+     * digital domains and gate ONLY verified ESP-IDF Wi-Fi/BT/common modem clocks
+     * (0x0078078F common | 0x00030800 BT | BIT(6) Wi-Fi = 0x007B0FCF), strictly
+     * preserving POR-1 BIT(18) (I2C_ANA_MST!), BIT(14) (EMAC), BIT(23), BIT(15)
+     * (RNG), BIT(13) (SDIO), BIT(5) (I2C_CLK_EN), and BIT(4). */
     movi    a4, g_esp_sim_flash_ptr
     beqz    a4, .Ls3de_hw_pd
     l32i    a5, a4, 0
@@ -3512,7 +3519,7 @@ hal_wifi_deinit:
     memw
     movi    a4, S3_APB_CTRL
     l32i    a5, a4, S3_APB_WIFI_CLK_EN
-    movi    a6, ~0x00FF5FCF
+    movi    a6, ~0x007B0FCF
     and     a5, a5, a6
     s32i    a5, a4, S3_APB_WIFI_CLK_EN
     memw

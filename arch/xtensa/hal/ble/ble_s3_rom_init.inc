@@ -1710,12 +1710,13 @@ s3_ble_ctrl_stop:
     s32i    a5, a4, 0
     memw
 
-    /* 5. Gate ALL Wi-Fi/BT/PHY modem clocks (0x00FFDFCF minus BIT(15) RNG & BIT(5) I2C
-     *    = 0x00FF5FCF), strictly preserving SYSTEM_WIFI_CLK_RNG_EN(15), I2C_CLK_EN(5),
-     *    SDIO_HOST(13), and USB clocks. */
+    /* 5. Gate ONLY verified ESP-IDF Wi-Fi/BT/common modem clocks (0x0078078F common |
+     *    0x00030800 BT BIT(11)|BIT(16)|BIT(17) | BIT(6) Wi-Fi = 0x007B0FCF), strictly
+     *    preserving POR-1 BIT(18) (I2C_ANA_MST!), BIT(14) (EMAC), BIT(23), BIT(15)
+     *    (RNG), BIT(13) (SDIO), BIT(5) (I2C_CLK_EN), and BIT(4). */
     movi    a4, 0x60026014                  /* APB_CTRL_WIFI_CLK_EN */
     l32i    a5, a4, 0
-    movi    a6, ~0x00FF5FCF
+    movi    a6, ~0x007B0FCF
     and     a5, a5, a6
     s32i    a5, a4, 0
     memw
